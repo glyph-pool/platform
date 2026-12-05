@@ -83,10 +83,12 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
             None,
         ));
     };
-    if nonce != lease_nonce {
+    let offset = u64::from_be_bytes(nonce[24..].try_into().expect("eight-byte tail"));
+    let base_tail = u64::from_be_bytes(lease_nonce[24..].try_into().expect("eight-byte tail"));
+    if nonce[..24] != lease_nonce[..24] || base_tail != 0 || offset >= lease.nonce_count {
         return Ok(Verdict::rejected_with_claim(
             Reason::Nonce,
-            "nonce_hex differs from the lease nonce",
+            "nonce_hex is outside the lease nonce range",
             None,
             claimed,
             None,
@@ -354,6 +356,7 @@ struct LeaseRow {
     identity: String,
     epoch: i64,
     anchor_tick: i64,
+    nonce_count: u64,
     expires_at_tick: i64,
     task_hash: String,
     task: Value,
@@ -378,6 +381,7 @@ async fn load_lease(pool: &PgPool, lease_id: &str) -> Result<LeaseRow, Failure> 
         identity: row.try_get("identity").map_err(db_not_configured)?,
         epoch: row.try_get("epoch").map_err(db_not_configured)?,
         anchor_tick: row.try_get("anchor_tick").map_err(db_not_configured)?,
+        nonce_count: nonce_count as u64,
         expires_at_tick: row.try_get("expires_at_tick").map_err(db_not_configured)?,
         task_hash: row.try_get("task_hash").map_err(db_not_configured)?,
         task: row.try_get("task").map_err(db_not_configured)?,

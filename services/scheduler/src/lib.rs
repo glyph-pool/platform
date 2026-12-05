@@ -45,6 +45,7 @@ pub struct SchedulerConfig {
     pub database_url: String,
     pub token: String,
     pub staleness: Duration,
+    pub nonce_count: u64,
 }
 
 impl SchedulerConfig {
@@ -67,10 +68,18 @@ impl SchedulerConfig {
             .and_then(|value| value.parse::<u64>().ok())
             .map(Duration::from_secs)
             .unwrap_or_else(|| Duration::from_secs(DEFAULT_STALENESS_SECS));
+        let nonce_count = env::var("LEASE_NONCE_COUNT")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(1)
+            .clamp(1, 1024);
         Ok(Self {
             database_url,
             token,
             staleness,
+            nonce_count,
         })
     }
 }
@@ -81,6 +90,7 @@ pub struct SchedulerState {
     pool: PgPool,
     token: Arc<str>,
     staleness: Duration,
+    nonce_count: u64,
     counter: Arc<AtomicU64>,
     granted: Counter,
     rejected: Counter,
@@ -98,10 +108,18 @@ impl SchedulerState {
             pool,
             token: Arc::from(token.into().into_boxed_str()),
             staleness,
+            nonce_count: 1,
             counter: Arc::new(AtomicU64::new(0)),
             granted: metrics.counter("scheduler_leases_granted"),
             rejected: metrics.counter("scheduler_leases_rejected"),
         }
+    }
+
+    /// Set the number of nonces a lease authorises. The worker may pick any
+    /// offset in `[0, nonce_count)` from the base nonce.
+    pub fn with_nonce_count(mut self, nonce_count: u64) -> Self {
+        self.nonce_count = nonce_count.clamp(1, 1024);
+        self
     }
 }
 
@@ -246,12 +264,8 @@ async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, 
         identity,
         epoch: context.epoch.max(0) as u64,
         anchor_tick: anchor_tick.max(0) as u64,
-        nonce_start: u64::from_be_bytes(
-            nonce[..8]
-                .try_into()
-                .expect("nonce prefix is exactly eight bytes"),
-        ),
-        nonce_count: 1,
+        nonce_start: 0,
+        nonce_count: state.nonce_count,
         task_hash,
         expires_at_tick: (context.tick + LEASE_TTL_TICKS).max(0) as u64,
         task: Some(Box::new(task)),
@@ -397,7 +411,10 @@ fn canonical_nonce(worker_id: &str, lease_id: &str, counter: u64, epoch: i64, l:
     nonce[1] = (l & 0x0f) | (2 << 4);
     // Root-child lease: K = 0 is the only canonical value without a parent.
     nonce[2] = 0;
-    nonce[3..].copy_from_slice(&digest[..29]);
+    nonce[3..24].copy_from_slice(&digest[..21]);
+    // The final eight bytes are the worker-selected offset within
+    // [0, nonce_count); the base value is zero.
+    nonce[24..].copy_from_slice(&0u64.to_be_bytes());
     nonce
 }
 

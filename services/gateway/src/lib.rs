@@ -441,10 +441,23 @@ async fn submit_scheduler_candidate(
             return rejected_candidate(candidate_id_text, "invalid_nonce");
         }
     };
-    if let Some(expected) = task_nonce {
-        if !nonce_hex.eq_ignore_ascii_case(expected) {
+    if let Some(base_nonce) = task_nonce {
+        let base = hex32(base_nonce);
+        let nonce = hex32(&nonce_hex);
+        let valid = match (base, nonce) {
+            (Some(base), Some(nonce)) => {
+                let expected_offset = payload.nonce;
+                nonce[..24] == base[..24]
+                    && u64::from_be_bytes(base[24..].try_into().expect("eight-byte tail")) == 0
+                    && expected_offset < record.lease.nonce_count
+                    && u64::from_be_bytes(nonce[24..].try_into().expect("eight-byte tail"))
+                        == expected_offset
+            }
+            _ => false,
+        };
+        if !valid {
             state.candidates_rejected.inc();
-            return rejected_candidate(candidate_id_text, "nonce_mismatch");
+            return rejected_candidate(candidate_id_text, "nonce_out_of_range");
         }
     }
 
@@ -1009,6 +1022,17 @@ fn parse_bearer_token(value: &str) -> Option<&str> {
         return None;
     }
     parts.next().filter(|token| !token.is_empty())
+}
+
+fn hex32(value: &str) -> Option<[u8; 32]> {
+    if !is_hex_32(value) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (index, pair) in value.as_bytes().chunks(2).enumerate() {
+        out[index] = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(out)
 }
 
 fn is_hex(value: &str) -> bool {
