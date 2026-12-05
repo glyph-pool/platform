@@ -514,7 +514,7 @@ async fn submit_scheduler_candidate(
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
     }
 
-    if verdict.accepted {
+    if verdict.submit_safe() {
         state.candidates_accepted.inc();
         tracing::info!(
             lease_id = %record.lease.lease_id,
@@ -640,13 +640,27 @@ async fn pull_from_scheduler(
 }
 
 struct VerifierVerdict {
+    /// The verifier recomputed matching evidence. This is not the same as
+    /// node/submit admissibility.
     accepted: bool,
+    /// The frame-0 floor and other admission checks passed.
+    admissible: bool,
     reason: Option<String>,
+}
+
+fn default_admissible() -> bool {
+    true
+}
+
+impl VerifierVerdict {
+    fn submit_safe(&self) -> bool {
+        self.accepted && self.admissible
+    }
 }
 
 impl VerifierVerdict {
     fn into_response(self, candidate_id: String) -> CandidateSubmitResponse {
-        if self.accepted {
+        if self.submit_safe() {
             CandidateSubmitResponse {
                 candidate_id,
                 status: CandidateStatus::Accepted,
@@ -656,10 +670,12 @@ impl VerifierVerdict {
             CandidateSubmitResponse {
                 candidate_id,
                 status: CandidateStatus::Rejected,
-                reason: Some(
+                reason: Some(if self.accepted {
+                    "not_admissible".to_owned()
+                } else {
                     self.reason
-                        .unwrap_or_else(|| "verifier_rejected".to_owned()),
-                ),
+                        .unwrap_or_else(|| "verifier_rejected".to_owned())
+                }),
             }
         }
     }
@@ -668,6 +684,8 @@ impl VerifierVerdict {
 #[derive(serde::Deserialize)]
 struct VerifierBody {
     status: String,
+    #[serde(default)]
+    admissible: bool,
     #[serde(default)]
     reason: Option<String>,
 }
@@ -702,11 +720,13 @@ async fn call_verifier(
     if status.is_success() {
         Ok(VerifierVerdict {
             accepted: body.status == "accepted",
+            admissible: body.admissible,
             reason: body.reason,
         })
     } else if status.is_client_error() && body.status == "rejected" {
         Ok(VerifierVerdict {
             accepted: false,
+            admissible: false,
             reason: body.reason,
         })
     } else {
@@ -813,7 +833,7 @@ async fn update_candidate(
           WHERE candidate_id = $1",
     )
     .bind(candidate_id)
-    .bind(if verdict.accepted {
+    .bind(if verdict.submit_safe() {
         "accepted"
     } else {
         "rejected"
@@ -999,6 +1019,25 @@ fn is_hex(value: &str) -> bool {
     !value.is_empty()
         && value.len().is_multiple_of(2)
         && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::VerifierVerdict;
+
+    #[test]
+    fn below_floor_verdict_is_not_submit_safe() {
+        let verdict = VerifierVerdict {
+            accepted: true,
+            admissible: false,
+            reason: Some("S_OK".to_owned()),
+        };
+        assert!(!verdict.submit_safe());
+        assert_eq!(
+            verdict.into_response("c_1".to_owned()).reason.as_deref(),
+            Some("not_admissible")
+        );
+    }
 }
 
 fn is_hex_32(value: &str) -> bool {
