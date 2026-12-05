@@ -90,7 +90,124 @@ pub fn app(state: Arc<Service>) -> Router {
         .route("/v1/payout/{id}/approve", post(approve_handler))
         .route("/v1/payout/{id}/cancel", post(cancel_handler))
         .route("/v1/payout/{id}/instruction", get(instruction_handler))
+        .route(
+            "/v1/payout/recipients",
+            get(recipients_handler).post(upsert_recipient_handler),
+        )
         .with_state(state)
+}
+
+#[derive(Debug, Deserialize)]
+struct RecipientBody {
+    worker_code: String,
+    recipient: String,
+    #[serde(default)]
+    tenant: Option<String>,
+    #[serde(default = "default_active")]
+    active: bool,
+}
+
+fn default_active() -> bool {
+    true
+}
+
+async fn recipients_handler(State(service): State<Arc<Service>>, headers: HeaderMap) -> Response {
+    let pool = match require_internal(&service, &headers) {
+        Ok(pool) => pool,
+        Err(response) => return response,
+    };
+    let rows = sqlx::query(
+        "SELECT w.worker_id, pr.recipient, pr.tenant, pr.network, pr.active, pr.note,
+                pr.updated_at
+           FROM payout_recipients pr
+           JOIN workers w ON w.id = pr.worker_id
+          ORDER BY w.worker_id",
+    )
+    .fetch_all(pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let recipients: Vec<Value> = rows
+                .into_iter()
+                .filter_map(|row| {
+                    Some(json!({
+                        "worker_code": row.try_get::<String, _>("worker_id").ok()?,
+                        "recipient": row.try_get::<String, _>("recipient").ok()?,
+                        "tenant": row.try_get::<Option<String>, _>("tenant").ok().flatten(),
+                        "network": row.try_get::<String, _>("network").ok()?,
+                        "active": row.try_get::<bool, _>("active").ok()?,
+                        "note": row.try_get::<Option<String>, _>("note").ok().flatten(),
+                        "updated_at": row.try_get::<DateTime<Utc>, _>("updated_at").ok()?,
+                    }))
+                })
+                .collect();
+            Json(json!({"recipients": recipients})).into_response()
+        }
+        Err(error) => {
+            tracing::error!(%error, "recipient list failed");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error")
+        }
+    }
+}
+
+async fn upsert_recipient_handler(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(body): Json<RecipientBody>,
+) -> Response {
+    let pool = match require_internal(&service, &headers) {
+        Ok(pool) => pool,
+        Err(response) => return response,
+    };
+    let worker_code = body.worker_code.trim();
+    let recipient = body.recipient.trim();
+    if !valid_identity(recipient) {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_recipient");
+    }
+    let Some(worker_id) =
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM workers WHERE worker_id = $1")
+            .bind(worker_code)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+    else {
+        return api_error(StatusCode::NOT_FOUND, "worker_not_found");
+    };
+    let result = sqlx::query(
+        "INSERT INTO payout_recipients (worker_id, recipient, tenant, active, note)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (worker_id) DO UPDATE SET
+            recipient = EXCLUDED.recipient,
+            tenant = EXCLUDED.tenant,
+            active = EXCLUDED.active,
+            note = EXCLUDED.note,
+            updated_at = now()",
+    )
+    .bind(worker_id)
+    .bind(recipient)
+    .bind(body.tenant.as_deref())
+    .bind(body.active)
+    .bind(None::<&str>)
+    .execute(pool)
+    .await;
+    match result {
+        Ok(_) => {
+            Json(json!({"status": "saved", "worker_code": worker_code, "recipient": recipient}))
+                .into_response()
+        }
+        Err(error) => {
+            tracing::error!(%error, "recipient upsert failed");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error")
+        }
+    }
+}
+
+fn valid_identity(value: &str) -> bool {
+    value.len() == 60
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// Errors from a payout operation. They always carry a stable code so callers
