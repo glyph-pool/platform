@@ -82,6 +82,8 @@ pub struct CandidateSubmitResponse {
 /// Public pool snapshot returned by `GET /v1/pool/summary`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PoolSummary {
+    /// `"demo"` until the indexer feeds real epoch state.
+    pub mode: String,
     pub epoch: u64,
     pub tick: u64,
     pub workers_online: u64,
@@ -223,6 +225,7 @@ mod tests {
     #[test]
     fn pool_summary_round_trips() {
         let summary = PoolSummary {
+            mode: "demo".into(),
             epoch: 228,
             tick: 0,
             workers_online: 2,
@@ -241,6 +244,7 @@ mod tests {
         assert_eq!(
             encoded,
             json!({
+                "mode": "demo",
                 "epoch": 228,
                 "tick": 0,
                 "workers_online": 2,

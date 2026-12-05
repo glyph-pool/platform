@@ -254,6 +254,7 @@ async fn pool_summary(State(state): State<GatewayState>) -> Json<PoolSummary> {
         .filter(|record| record.lease.expires_at_tick > inner.tick)
         .count() as u64;
     Json(PoolSummary {
+        mode: "demo".to_owned(),
         epoch: inner.epoch,
         tick: inner.tick,
         workers_online: inner.workers.len() as u64,
