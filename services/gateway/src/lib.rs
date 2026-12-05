@@ -667,7 +667,9 @@ async fn call_verifier(
     let url = format!("{}/v1/verify", verifier.url.trim_end_matches('/'));
     let response = client
         .post(url)
-        .timeout(Duration::from_secs(10))
+        // A scalar bpp9000 root-child replay is ~25 s on the launch host; the
+        // verifier is internal and bounded, so allow a full 60 s.
+        .timeout(Duration::from_secs(60))
         .json(&serde_json::json!({
             "lease_id": lease_id,
             "nonce_hex": nonce_hex,
