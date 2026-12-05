@@ -812,6 +812,7 @@ async fn submit_db_candidate(
 
     if verdict.submit_safe() {
         state.candidates_accepted.inc();
+        let _ = mark_lease_accepted(&database.pool, record.id).await;
         tracing::info!(
             lease_id = %record.lease.lease_id,
             nonce = payload.nonce,
@@ -1278,6 +1279,17 @@ async fn insert_candidate(
     .execute(pool)
     .await?;
     Ok(result.rows_affected() > 0)
+}
+
+async fn mark_lease_accepted(pool: &PgPool, lease_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE leases SET status = 'accepted'
+          WHERE id = $1 AND status IN ('issued', 'active', 'submitted')",
+    )
+    .bind(lease_id)
+    .execute(pool)
+    .await
+    .map(|_| ())
 }
 
 async fn update_candidate(
