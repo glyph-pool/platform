@@ -31,6 +31,7 @@ use glyph_pool_protocol::{
 };
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
@@ -49,6 +50,10 @@ const LEASE_NONCE_COUNT: u64 = 1_000;
 const LEASE_TTL_TICKS: u64 = 120;
 const NONCE_STRIDE: u64 = 1_000_000;
 const MAX_NAME_CHARS: usize = 128;
+/// A verifier replay is bounded at 60 s. A candidate still pending after three
+/// minutes was abandoned by a crashed or cancelled request.
+const PENDING_REAP_AFTER_SECS: u64 = 180;
+const PENDING_REAP_INTERVAL_SECS: u64 = 60;
 
 /// Cloneable in-memory gateway state.
 #[derive(Clone)]
@@ -59,6 +64,7 @@ pub struct GatewayState {
     verifier: Option<VerifierView>,
     http: reqwest::Client,
     demo_leases: bool,
+    gates: KeyedGate,
     workers_registered: Counter,
     leases_pulled: Counter,
     candidates_accepted: Counter,
@@ -74,6 +80,65 @@ struct SchedulerView {
 #[derive(Clone)]
 struct VerifierView {
     url: String,
+}
+
+/// Process-local single-flight gates. The gateway runs one replica and every
+/// WebSocket frame is forwarded to the local HTTP contract, so HTTP and WS
+/// requests share these gates. A gate with one permit serializes work for a
+/// key; duplicate candidate POSTs wait for the in-flight verification and then
+/// return its stored verdict, and pulls serialize per worker so a retried pull
+/// cannot grant a second identity.
+#[derive(Clone, Default)]
+struct KeyedGate {
+    inner: Arc<std::sync::Mutex<HashMap<String, Arc<Semaphore>>>>,
+}
+
+struct GateGuard {
+    gate: KeyedGate,
+    key: String,
+    semaphore: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl KeyedGate {
+    async fn acquire(&self, key: String) -> GateGuard {
+        let semaphore = {
+            let mut inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(Semaphore::new(1)))
+                .clone()
+        };
+        let permit = Arc::clone(&semaphore)
+            .acquire_owned()
+            .await
+            .expect("keyed gate semaphore is never closed");
+        GateGuard {
+            gate: self.clone(),
+            key,
+            semaphore,
+            permit: Some(permit),
+        }
+    }
+}
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        drop(self.permit.take());
+        let mut inner = self
+            .gate
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The map and this guard are the only owners once nobody waits. A
+        // waiting request keeps the entry alive and cleans it up itself.
+        if Arc::strong_count(&self.semaphore) == 2 {
+            inner.remove(&self.key);
+        }
+    }
 }
 
 struct Inner {
@@ -99,14 +164,23 @@ struct LeaseRecord {
 struct AuthenticatedWorker {
     worker_id: String,
     worker_key: String,
+    /// Canonical `workers.id`; present only in database mode.
+    worker_uuid: Option<Uuid>,
 }
 
-/// A canonical lease loaded from Postgres.
+/// A canonical lease loaded from Postgres, with the epoch tick used to judge
+/// its expiry so a candidate request needs one lease read and no extra query.
 struct DbLease {
     /// `leases.id` (uuid) used by candidate foreign keys.
     id: Uuid,
     /// `leases.worker_id` (uuid).
     worker_id: Uuid,
+    /// `leases.status`: `issued`, `active`, `submitted`, `accepted`,
+    /// `released` or `expired`.
+    status: String,
+    /// `epoch_contexts.tick` for the lease epoch; `None` when the context is
+    /// missing and the lease cannot be judged.
+    tick: Option<u64>,
     lease: Lease,
 }
 
@@ -137,6 +211,7 @@ impl GatewayState {
             verifier: None,
             http: reqwest::Client::new(),
             demo_leases: true,
+            gates: KeyedGate::default(),
             inner: Arc::new(RwLock::new(Inner {
                 epoch: DEFAULT_EPOCH,
                 tick: 0,
@@ -667,6 +742,15 @@ async fn submit_db_candidate(
         None => return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"),
     };
 
+    // One verifier replay per (lease, nonce). A retry after a client timeout
+    // waits here and then returns the stored verdict instead of replaying the
+    // same candidate a second time. The gate is taken before the lease read so
+    // the tick and lease state are re-read, never stale after a wait.
+    let _gate = state
+        .gates
+        .acquire(format!("candidate:{}:{}", payload.lease_id, payload.nonce))
+        .await;
+
     let record = match load_db_lease(&database.pool, &payload.lease_id, &worker.worker_key).await {
         Ok(Some(record)) => record,
         Ok(None) => {
@@ -678,24 +762,32 @@ async fn submit_db_candidate(
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
         }
     };
+    let tick = record.tick;
+    let closed = !lease_accepts_candidates(&record.status)
+        || tick.is_some_and(|tick| record.lease.expires_at_tick <= tick);
+    if closed {
+        // Released, expired and revoked leases take no new work. A replay of
+        // an already recorded (lease, nonce) still gets its stored verdict:
+        // the work was admitted while the lease was open, and a client that
+        // timed out must be able to recover that answer after the close.
+        match stored_candidate_response(database, &record, &payload).await {
+            Ok(Some(response)) => return response,
+            Ok(None) => {}
+            Err(response) => return response,
+        }
+        state.candidates_rejected.inc();
+        return rejected_candidate(candidate_id, "lease_expired");
+    }
 
     if let Some(reason) = validate_db_candidate(&payload) {
         state.candidates_rejected.inc();
         return rejected_candidate(candidate_id, reason);
     }
 
-    let tick = match epoch_tick(&database.pool, record.lease.epoch).await {
-        Ok(Some(tick)) => tick,
-        Ok(None) => return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"),
-        Err(error) => {
-            tracing::warn!(%error, "failed to read the lease epoch tick");
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
-        }
+    let Some(tick) = tick else {
+        // The lease epoch has no indexed context, so expiry cannot be judged.
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
     };
-    if record.lease.expires_at_tick <= tick {
-        state.candidates_rejected.inc();
-        return rejected_candidate(candidate_id, "lease_expired");
-    }
 
     let nonce_hex = match validate_nonce_range(&record.lease, &payload) {
         Ok(nonce_hex) => nonce_hex,
@@ -727,65 +819,10 @@ async fn submit_db_candidate(
         }
     };
     if !inserted {
-        // A worker may retry after its client timeout while the verifier is
-        // still replaying. Recover the existing row instead of reporting a
-        // dead duplicate; a pending row is reverified and updated in place.
-        let existing = match load_existing_candidate(&database.pool, record.id, payload.nonce).await
-        {
-            Ok(Some(existing)) => existing,
-            Ok(None) => {
-                state.candidates_rejected.inc();
-                return rejected_candidate(candidate_id, "duplicate_candidate");
-            }
-            Err(error) => {
-                tracing::warn!(%error, "failed to load the duplicate candidate");
-                return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
-            }
-        };
-        if existing.status != "pending" {
-            state.candidates_rejected.inc();
-            return if existing.status == "accepted" {
-                (
-                    StatusCode::OK,
-                    Json(CandidateSubmitResponse {
-                        candidate_id: existing.candidate_id,
-                        status: CandidateStatus::Accepted,
-                        reason: None,
-                    }),
-                )
-                    .into_response()
-            } else {
-                rejected_candidate(existing.candidate_id, "duplicate_candidate")
-            };
-        }
-
-        let verdict = match call_verifier(
-            &state.http,
-            verifier,
-            &record.lease.lease_id,
-            &nonce_hex,
-            &payload,
+        return recover_existing_candidate(
+            state, database, verifier, &record, &payload, tick, &nonce_hex,
         )
-        .await
-        {
-            Ok(verdict) => verdict,
-            Err(code) => return api_error(StatusCode::SERVICE_UNAVAILABLE, code),
-        };
-        if let Err(error) = update_candidate(&database.pool, &existing.candidate_id, &verdict).await
-        {
-            tracing::warn!(%error, "failed to record the recovered verifier verdict");
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
-        }
-        if verdict.submit_safe() {
-            state.candidates_accepted.inc();
-        } else {
-            state.candidates_rejected.inc();
-        }
-        return (
-            StatusCode::OK,
-            Json(verdict.into_response(existing.candidate_id)),
-        )
-            .into_response();
+        .await;
     }
 
     let verdict = match call_verifier(
@@ -793,7 +830,8 @@ async fn submit_db_candidate(
         verifier,
         &record.lease.lease_id,
         &nonce_hex,
-        &payload,
+        payload.score,
+        payload.child_ann_hash.as_deref(),
     )
     .await
     {
@@ -806,24 +844,164 @@ async fn submit_db_candidate(
         }
     };
 
+    finish_candidate(state, database, record.id, candidate_id, verdict).await
+}
+
+/// Record a verifier verdict and, for an admissible candidate, close the lease
+/// as accepted. The lease update is conditional, so a concurrent release or
+/// expiry always wins and an accepted lease is never reopened.
+async fn finish_candidate(
+    state: &GatewayState,
+    database: &DatabaseView,
+    lease_uuid: Uuid,
+    candidate_id: String,
+    verdict: VerifierVerdict,
+) -> Response {
     if let Err(error) = update_candidate(&database.pool, &candidate_id, &verdict).await {
         tracing::warn!(%error, "failed to record the verifier verdict");
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
     }
-
     if verdict.submit_safe() {
         state.candidates_accepted.inc();
-        let _ = mark_lease_accepted(&database.pool, record.id).await;
-        tracing::info!(
-            lease_id = %record.lease.lease_id,
-            nonce = payload.nonce,
-            %candidate_id,
-            "candidate accepted by verifier"
-        );
+        if let Err(error) = mark_lease_accepted(&database.pool, lease_uuid).await {
+            tracing::warn!(%error, "failed to mark the lease accepted");
+        }
+        tracing::info!(%candidate_id, "candidate accepted by verifier");
     } else {
         state.candidates_rejected.inc();
     }
     (StatusCode::OK, Json(verdict.into_response(candidate_id))).into_response()
+}
+
+/// Resolve a `(lease_id, nonce)` replay while holding the single-flight gate.
+///
+/// A finished row returns its stored verdict without another verifier call. A
+/// row still `pending` was abandoned (crash, cancellation, or a lost database
+/// round trip) because no other request in this process can be verifying it
+/// under the same gate; it is verified from its stored evidence and updated in
+/// place. A replay that changes the claimed evidence is rejected instead of
+/// overwriting the stored candidate.
+async fn recover_existing_candidate(
+    state: &GatewayState,
+    database: &DatabaseView,
+    verifier: &VerifierView,
+    record: &DbLease,
+    payload: &CandidateSubmitRequest,
+    tick: u64,
+    nonce_hex: &str,
+) -> Response {
+    let existing = match load_existing_candidate(&database.pool, record.id, payload.nonce).await {
+        Ok(Some(existing)) => existing,
+        Ok(None) => {
+            // The row vanished between the conflict and the read; let the
+            // client retry rather than inventing a verdict.
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to load the duplicate candidate");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
+    };
+
+    if existing.payload_hash != payload.payload_hash
+        || existing.score != saturating_i64(payload.score)
+    {
+        // Same nonce, different claimed evidence: keep the first row intact.
+        state.candidates_rejected.inc();
+        return rejected_candidate(existing.candidate_id, "duplicate_candidate");
+    }
+
+    if existing.status != "pending" {
+        return stored_verdict_response(&existing);
+    }
+
+    if record.lease.expires_at_tick <= tick {
+        let _ = reject_candidate(&database.pool, &existing.candidate_id, "lease_expired").await;
+        state.candidates_rejected.inc();
+        return rejected_candidate(existing.candidate_id, "lease_expired");
+    }
+
+    let stored_nonce = existing.nonce_hex.as_deref().unwrap_or(nonce_hex);
+    let stored_score = u64::try_from(existing.score).unwrap_or(payload.score);
+    let verdict = match call_verifier(
+        &state.http,
+        verifier,
+        &record.lease.lease_id,
+        stored_nonce,
+        stored_score,
+        existing.child_ann_hash.as_deref(),
+    )
+    .await
+    {
+        Ok(verdict) => verdict,
+        Err(code) => {
+            // Recovery is retryable: drop the abandoned pending evidence so a
+            // later replay starts clean instead of inheriting it.
+            let _ = delete_candidate(&database.pool, &existing.candidate_id).await;
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, code);
+        }
+    };
+    finish_candidate(state, database, record.id, existing.candidate_id, verdict).await
+}
+
+fn lease_accepts_candidates(status: &str) -> bool {
+    matches!(status, "issued" | "active" | "submitted" | "accepted")
+}
+
+/// Turn a stored candidate row into the same wire response a fresh
+/// verification produced.
+fn stored_verdict_response(existing: &ExistingCandidate) -> Response {
+    if existing.status == "accepted" {
+        return (
+            StatusCode::OK,
+            Json(CandidateSubmitResponse {
+                candidate_id: existing.candidate_id.clone(),
+                status: CandidateStatus::Accepted,
+                reason: None,
+            }),
+        )
+            .into_response();
+    }
+    rejected_candidate(
+        existing.candidate_id.clone(),
+        existing.reason.as_deref().unwrap_or("duplicate_candidate"),
+    )
+}
+
+/// Look up an already recorded `(lease, nonce)` and answer from it without a
+/// verifier call. `Ok(None)` means there is no matching verdict to replay: the
+/// nonce is new, the row vanished, or the stored claim differs from this one.
+async fn stored_candidate_response(
+    database: &DatabaseView,
+    record: &DbLease,
+    payload: &CandidateSubmitRequest,
+) -> Result<Option<Response>, Response> {
+    let existing = match load_existing_candidate(&database.pool, record.id, payload.nonce).await {
+        Ok(Some(existing)) => existing,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            tracing::warn!(%error, "failed to load the stored candidate");
+            return Err(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database_unavailable",
+            ));
+        }
+    };
+    if existing.payload_hash != payload.payload_hash
+        || existing.score != saturating_i64(payload.score)
+    {
+        return Ok(None);
+    }
+    if existing.status == "pending" {
+        // The lease closed while the attempt was pending; close the evidence
+        // rather than leaving it stranded.
+        let _ = reject_candidate(&database.pool, &existing.candidate_id, "lease_expired").await;
+        return Ok(Some(rejected_candidate(
+            existing.candidate_id,
+            "lease_expired",
+        )));
+    }
+    Ok(Some(stored_verdict_response(&existing)))
 }
 
 fn validate_db_candidate(payload: &CandidateSubmitRequest) -> Option<&'static str> {
@@ -889,52 +1067,52 @@ async fn release_lease(
     let Some(database) = state.database.as_ref() else {
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
     };
-    let worker_uuid = match worker_uuid(&database.pool, &worker.worker_id).await {
-        Ok(Some(worker_uuid)) => worker_uuid,
-        Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "invalid_token"),
-        Err(error) => {
-            tracing::warn!(%error, "failed to resolve the releasing worker");
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
-        }
+    let Some(worker_uuid) = worker.worker_uuid else {
+        return api_error(StatusCode::UNAUTHORIZED, "invalid_token");
     };
-    let updated = match sqlx::query(
-        "UPDATE leases SET status = 'released'
-          WHERE lease_id = $1 AND worker_id = $2
-            AND status IN ('issued', 'active', 'submitted')",
+    // Serialize with pulls for the same worker so a release and a pull cannot
+    // interleave their lease reads.
+    let _gate = state
+        .gates
+        .acquire(format!("worker:{}", worker.worker_id))
+        .await;
+    // One statement: release an open lease owned by this worker and clear only
+    // that lease's reservation. A worker that does not own the id changes
+    // nothing (including the reservation) and gets 404. Releasing an already
+    // released or accepted lease stays idempotent.
+    let status: Option<String> = match sqlx::query_scalar::<_, String>(
+        "WITH target AS (
+             SELECT l.id, l.lease_id, l.status
+               FROM leases l
+              WHERE l.lease_id = $1 AND l.worker_id = $2
+         ), released AS (
+             UPDATE leases l
+                SET status = 'released'
+               FROM target t
+              WHERE l.id = t.id
+                AND l.status IN ('issued', 'active', 'submitted')
+             RETURNING l.id
+         ), cleared AS (
+             DELETE FROM lease_reservations r
+              USING target t
+              WHERE r.lease_id = t.lease_id
+             RETURNING 1
+         )
+         SELECT status FROM target",
     )
     .bind(&lease_id)
     .bind(worker_uuid)
-    .execute(&database.pool)
+    .fetch_optional(&database.pool)
     .await
     {
-        Ok(result) => result.rows_affected(),
+        Ok(status) => status,
         Err(error) => {
             tracing::warn!(%error, "failed to release lease");
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
         }
     };
-    if let Err(error) = sqlx::query("DELETE FROM lease_reservations WHERE lease_id = $1")
-        .bind(&lease_id)
-        .execute(&database.pool)
-        .await
-    {
-        tracing::warn!(%error, "failed to clear released lease reservation");
-    }
-    if updated == 0 {
-        // Idempotent for an already released/accepted lease; still 404 when the
-        // worker does not own the id.
-        let exists: Option<i64> = sqlx::query_scalar(
-            "SELECT 1::bigint FROM leases WHERE lease_id = $1 AND worker_id = $2",
-        )
-        .bind(&lease_id)
-        .bind(worker_uuid)
-        .fetch_optional(&database.pool)
-        .await
-        .ok()
-        .flatten();
-        if exists.is_none() {
-            return api_error(StatusCode::NOT_FOUND, "lease_unknown");
-        }
+    if status.is_none() {
+        return api_error(StatusCode::NOT_FOUND, "lease_unknown");
     }
     (
         StatusCode::OK,
@@ -952,6 +1130,36 @@ async fn pull_from_scheduler(
         Some(database) => database,
         None => return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"),
     };
+    let Some(worker_uuid) = worker.worker_uuid else {
+        return api_error(StatusCode::UNAUTHORIZED, "invalid_token");
+    };
+    // One pull in flight per worker. A retried pull (client timeout, lost
+    // response) must not ask the scheduler for a second identity while the
+    // stored lease is still open; it returns that lease instead.
+    let _gate = state
+        .gates
+        .acquire(format!("worker:{}", worker.worker_id))
+        .await;
+    match load_open_worker_lease(&database.pool, worker_uuid).await {
+        Ok(Some(lease)) => {
+            // A retried pull also finishes the previous attempt's cleanup: a
+            // crash between the lease insert and the reservation delete would
+            // otherwise keep the identity reserved until the tick TTL.
+            clear_reservation(&database.pool, &lease.lease_id).await;
+            tracing::debug!(
+                worker_id = %worker.worker_id,
+                lease_id = %lease.lease_id,
+                "returning the worker's open lease"
+            );
+            return (StatusCode::OK, Json(LeasePullResponse { lease })).into_response();
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(%error, "failed to read the worker's open lease");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
+    }
+
     let url = format!("{}/v1/leases:grant", scheduler.url.trim_end_matches('/'));
     let response = state
         .http
@@ -977,6 +1185,9 @@ async fn pull_from_scheduler(
             .get("error")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("scheduler_unavailable");
+        // A 409 is the scheduler's reservation race (`lease_conflict`); it is
+        // transient, so keep it retryable as a 503, not a terminal client
+        // error. Only a typed 404 is forwarded as such.
         let mapped = if status == reqwest::StatusCode::NOT_FOUND {
             StatusCode::NOT_FOUND
         } else {
@@ -996,14 +1207,6 @@ async fn pull_from_scheduler(
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "scheduler_malformed_lease");
     };
 
-    let worker_uuid = match worker_uuid(&database.pool, &worker.worker_id).await {
-        Ok(Some(worker_uuid)) => worker_uuid,
-        Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "invalid_token"),
-        Err(error) => {
-            tracing::warn!(%error, "failed to resolve the worker");
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
-        }
-    };
     if let Err(error) = persist_lease(
         &database.pool,
         worker_uuid,
@@ -1014,17 +1217,14 @@ async fn pull_from_scheduler(
     .await
     {
         tracing::warn!(%error, lease_id = %lease.lease_id, "failed to persist lease");
+        // The lease was never stored, so its reservation must not keep the
+        // identity blocked until the reservation TTL.
+        clear_reservation(&database.pool, &lease.lease_id).await;
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
     }
     // The scheduler reservation is a short-lived selection lock. The persisted
     // lease is now the authoritative one-in-flight row.
-    if let Err(error) = sqlx::query("DELETE FROM lease_reservations WHERE lease_id = $1")
-        .bind(&lease.lease_id)
-        .execute(&database.pool)
-        .await
-    {
-        tracing::warn!(%error, lease_id = %lease.lease_id, "failed to release lease reservation");
-    }
+    clear_reservation(&database.pool, &lease.lease_id).await;
 
     // The stored task is authoritative: return exactly what Postgres holds so
     // a restart cannot lose or mutate the lease payload.
@@ -1042,6 +1242,43 @@ async fn pull_from_scheduler(
     state.leases_pulled.inc();
     tracing::info!(worker_id = %worker.worker_id, lease_id = %lease.lease_id, "lease pulled from scheduler");
     (StatusCode::OK, Json(LeasePullResponse { lease })).into_response()
+}
+
+/// Load the worker's open, unexpired lease. This is the one-in-flight guard on
+/// the pull path: issued/active/submitted leases are still the worker's work;
+/// accepted, released and expired leases are closed.
+async fn load_open_worker_lease(
+    pool: &PgPool,
+    worker_id: Uuid,
+) -> Result<Option<Lease>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT l.lease_id, l.identity, l.epoch, l.anchor_tick, l.nonce_start,
+                l.nonce_count, l.task_hash, l.expires_at_tick, l.parent_tick,
+                l.parent_index, l.task
+           FROM leases l
+           JOIN epoch_contexts c ON c.epoch = l.epoch
+          WHERE l.worker_id = $1
+            AND l.status IN ('issued', 'active', 'submitted')
+            AND l.expires_at_tick > c.tick
+          ORDER BY l.created_at DESC, l.lease_id DESC
+          LIMIT 1",
+    )
+    .bind(worker_id)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(lease_from_row).transpose()
+}
+
+/// Clear the scheduler's selection lock for a lease. Best effort: an
+/// unreachable database leaves the reservation to expire with its tick TTL.
+async fn clear_reservation(pool: &PgPool, lease_id: &str) {
+    if let Err(error) = sqlx::query("DELETE FROM lease_reservations WHERE lease_id = $1")
+        .bind(lease_id)
+        .execute(pool)
+        .await
+    {
+        tracing::warn!(%error, lease_id, "failed to clear lease reservation");
+    }
 }
 
 struct VerifierVerdict {
@@ -1107,7 +1344,8 @@ async fn call_verifier(
     verifier: &VerifierView,
     lease_id: &str,
     nonce_hex: &str,
-    payload: &CandidateSubmitRequest,
+    claimed_score: u64,
+    claimed_ann_hash: Option<&str>,
 ) -> Result<VerifierVerdict, &'static str> {
     let url = format!("{}/v1/verify", verifier.url.trim_end_matches('/'));
     let response = client
@@ -1118,8 +1356,8 @@ async fn call_verifier(
         .json(&serde_json::json!({
             "lease_id": lease_id,
             "nonce_hex": nonce_hex,
-            "claimed_score": payload.score,
-            "claimed_ann_hash": payload.child_ann_hash,
+            "claimed_score": claimed_score,
+            "claimed_ann_hash": claimed_ann_hash,
         }))
         .send()
         .await
@@ -1158,13 +1396,6 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
-}
-
-async fn worker_uuid(pool: &PgPool, worker_id: &str) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("SELECT id FROM workers WHERE worker_id = $1 AND status = 'active'")
-        .bind(worker_id)
-        .fetch_optional(pool)
-        .await
 }
 
 async fn persist_lease(
@@ -1262,11 +1493,16 @@ async fn load_db_lease(
     lease_id: &str,
     worker_key: &str,
 ) -> Result<Option<DbLease>, sqlx::Error> {
+    // One read for the lease, its state and the epoch tick used to judge
+    // expiry. The previous flow issued a second query just for the tick.
     let row = sqlx::query(
-        "SELECT id, worker_id, lease_id, identity, epoch, anchor_tick, nonce_start,
-                nonce_count, task_hash, expires_at_tick, parent_tick, parent_index, task
-           FROM leases
-          WHERE lease_id = $1 AND worker_key = $2",
+        "SELECT l.id, l.worker_id, l.status, l.lease_id, l.identity, l.epoch,
+                l.anchor_tick, l.nonce_start, l.nonce_count, l.task_hash,
+                l.expires_at_tick, l.parent_tick, l.parent_index, l.task,
+                c.tick AS epoch_tick
+           FROM leases l
+           LEFT JOIN epoch_contexts c ON c.epoch = l.epoch
+          WHERE l.lease_id = $1 AND l.worker_key = $2",
     )
     .bind(lease_id)
     .bind(worker_key)
@@ -1278,23 +1514,22 @@ async fn load_db_lease(
     Ok(Some(DbLease {
         id: row.try_get("id")?,
         worker_id: row.try_get("worker_id")?,
+        status: row.try_get("status")?,
+        tick: row
+            .try_get::<Option<i64>, _>("epoch_tick")?
+            .map(|tick| tick.max(0) as u64),
         lease: lease_from_row(&row)?,
     }))
-}
-
-async fn epoch_tick(pool: &PgPool, epoch: u64) -> Result<Option<u64>, sqlx::Error> {
-    let row = sqlx::query("SELECT tick FROM epoch_contexts WHERE epoch = $1")
-        .bind(saturating_i64(epoch))
-        .fetch_optional(pool)
-        .await?;
-    Ok(row
-        .and_then(|row| row.try_get::<i64, _>("tick").ok())
-        .map(|tick| tick.max(0) as u64))
 }
 
 struct ExistingCandidate {
     candidate_id: String,
     status: String,
+    payload_hash: String,
+    score: i64,
+    nonce_hex: Option<String>,
+    child_ann_hash: Option<String>,
+    reason: Option<String>,
 }
 
 async fn load_existing_candidate(
@@ -1303,7 +1538,8 @@ async fn load_existing_candidate(
     nonce: u64,
 ) -> Result<Option<ExistingCandidate>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT candidate_id, status
+        "SELECT candidate_id, status, payload_hash, score, nonce_hex,
+                child_ann_hash, reason
            FROM candidates
           WHERE lease_id = $1 AND nonce = $2",
     )
@@ -1315,6 +1551,11 @@ async fn load_existing_candidate(
         Ok(ExistingCandidate {
             candidate_id: row.try_get("candidate_id")?,
             status: row.try_get("status")?,
+            payload_hash: row.try_get("payload_hash")?,
+            score: row.try_get("score")?,
+            nonce_hex: row.try_get("nonce_hex")?,
+            child_ann_hash: row.try_get("child_ann_hash")?,
+            reason: row.try_get("reason")?,
         })
     })
     .transpose()
@@ -1390,6 +1631,59 @@ async fn delete_candidate(pool: &PgPool, candidate_id: &str) -> Result<(), sqlx:
         .execute(pool)
         .await
         .map(|_| ())
+}
+
+/// Close an abandoned pending candidate with a terminal reason.
+async fn reject_candidate(
+    pool: &PgPool,
+    candidate_id: &str,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE candidates
+            SET status = 'rejected', reason = $2, updated_at = now()
+          WHERE candidate_id = $1 AND status = 'pending'",
+    )
+    .bind(candidate_id)
+    .bind(reason)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Mark candidates whose verifier call died with the request. The verifier
+/// allows a 60 s replay, so a row pending for longer than that cannot still be
+/// live; storing the terminal state keeps `candidates` free of stranded
+/// pending rows after a crash or cancellation.
+pub async fn reap_stale_pending(pool: &PgPool, max_age: Duration) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE candidates
+            SET status = 'rejected',
+                reason = COALESCE(reason, 'verification_abandoned'),
+                updated_at = now()
+          WHERE status = 'pending'
+            AND updated_at < now() - make_interval(secs => $1)",
+    )
+    .bind(max_age.as_secs_f64())
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Spawn the pending-candidate reaper for a database-backed gateway.
+pub fn spawn_pending_reaper(pool: PgPool) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(PENDING_REAP_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            match reap_stale_pending(&pool, Duration::from_secs(PENDING_REAP_AFTER_SECS)).await {
+                Ok(0) => {}
+                Ok(count) => tracing::warn!(count, "rejected abandoned pending candidates"),
+                Err(error) => tracing::warn!(%error, "failed to reap pending candidates"),
+            }
+        }
+    });
 }
 
 fn saturating_i64(value: u64) -> i64 {
@@ -1565,7 +1859,7 @@ async fn authenticate(
         let row = sqlx::query(
             "UPDATE workers SET last_seen_at = now()
               WHERE token_hash = $1 AND status = 'active'
-              RETURNING worker_id",
+              RETURNING id, worker_id",
         )
         .bind(&token_hash)
         .fetch_optional(&database.pool)
@@ -1581,9 +1875,14 @@ async fn authenticate(
             tracing::warn!(%error, "worker authentication row is malformed");
             api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable")
         })?;
+        let worker_uuid: Uuid = row.try_get("id").map_err(|error| {
+            tracing::warn!(%error, "worker authentication row is malformed");
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable")
+        })?;
         return Ok(AuthenticatedWorker {
             worker_id,
             worker_key: token_hash,
+            worker_uuid: Some(worker_uuid),
         });
     }
 
@@ -1596,6 +1895,7 @@ async fn authenticate(
     Ok(AuthenticatedWorker {
         worker_id,
         worker_key: token.to_owned(),
+        worker_uuid: None,
     })
 }
 

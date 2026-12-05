@@ -7,20 +7,20 @@
 //! its index is a typed 503.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub mod policy;
 
 pub use policy::{
-    clamp_explore_percent, clamp_frontier_top_n, ParentReason, SeatMode, DEFAULT_EXPLORE_PERCENT,
-    DEFAULT_FRONTIER_TOP_N,
+    clamp_explore_percent, clamp_frontier_top_n, AntColonyConfig, ParentReason, SeatMode,
+    DEFAULT_EXPLORE_PERCENT, DEFAULT_FRONTIER_TOP_N,
 };
 use policy::{CandidateFacts, LaneFacts, SeatCandidate};
 
@@ -82,6 +82,7 @@ pub struct SchedulerConfig {
     pub seat_mode: SeatMode,
     pub explore_percent: u8,
     pub frontier_top_n: usize,
+    pub ant_colony: AntColonyConfig,
 }
 
 impl SchedulerConfig {
@@ -211,6 +212,22 @@ impl SchedulerConfig {
             .and_then(|value| value.parse::<usize>().ok())
             .map(clamp_frontier_top_n)
             .unwrap_or(DEFAULT_FRONTIER_TOP_N);
+        let ant_colony = AntColonyConfig {
+            pheromone_min: env_f64("SCHEDULER_PHEROMONE_MIN", 0.05, 0.0, 1.0),
+            pheromone_max: env_f64("SCHEDULER_PHEROMONE_MAX", 16.0, 1.0, 1_000.0),
+            pheromone_weight: env_f64("SCHEDULER_PHEROMONE_WEIGHT", 0.4, 0.0, 1.0),
+            pheromone_half_life_secs: env_i64(
+                "SCHEDULER_PHEROMONE_HALF_LIFE_SECS",
+                21_600,
+                60,
+                864_000,
+            ),
+            pheromone_scale: env_i64("SCHEDULER_PHEROMONE_SCALE", 1_000, 1, 1_000_000),
+            arm_ucb_c: env_f64("SCHEDULER_ARM_UCB_C", 0.7, 0.0, 10.0),
+            plateau_ticks: env_i64("SCHEDULER_PLATEAU_TICKS", 3_600, 0, 1_000_000),
+            archive_bins: env_i64("SCHEDULER_ARCHIVE_BINS", 6, 1, 32) as usize,
+            stats_refresh_secs: env_i64("SCHEDULER_STATS_REFRESH_SECS", 60, 0, 3_600) as u64,
+        };
         Ok(Self {
             database_url,
             token,
@@ -232,8 +249,30 @@ impl SchedulerConfig {
             seat_mode,
             explore_percent,
             frontier_top_n,
+            ant_colony,
         })
     }
+}
+
+fn env_f64(name: &str, default: f64, min: f64, max: f64) -> f64 {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .map(|value| value.clamp(min, max))
+        .unwrap_or(default)
+}
+
+fn env_i64(name: &str, default: i64, min: i64, max: i64) -> i64 {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<i64>().ok())
+        .map(|value| value.clamp(min, max))
+        .unwrap_or(default)
 }
 
 /// Cloneable scheduler state.
@@ -260,6 +299,8 @@ pub struct SchedulerState {
     seat_mode: SeatMode,
     explore_percent: u8,
     frontier_top_n: usize,
+    ant_colony: AntColonyConfig,
+    last_stats_refresh: Arc<Mutex<Option<Instant>>>,
     last_selection: Arc<Mutex<Option<Value>>>,
     counter: Arc<AtomicU64>,
     granted: Counter,
@@ -298,6 +339,8 @@ impl SchedulerState {
             seat_mode: SeatMode::default(),
             explore_percent: DEFAULT_EXPLORE_PERCENT,
             frontier_top_n: DEFAULT_FRONTIER_TOP_N,
+            ant_colony: AntColonyConfig::default(),
+            last_stats_refresh: Arc::new(Mutex::new(None)),
             last_selection: Arc::new(Mutex::new(None)),
             counter: Arc::new(AtomicU64::new(0)),
             granted: metrics.counter("scheduler_leases_granted"),
@@ -366,8 +409,45 @@ impl SchedulerState {
         self
     }
 
+    /// Set the ant-colony / bandit layer. Weights are clamped so a bad
+    /// environment value cannot invert the score reward or the trace floor.
+    pub fn with_ant_colony(mut self, ant_colony: AntColonyConfig) -> Self {
+        let pheromone_min = ant_colony.pheromone_min.clamp(0.0, 1.0);
+        self.ant_colony = AntColonyConfig {
+            pheromone_min,
+            pheromone_max: ant_colony.pheromone_max.max(pheromone_min),
+            pheromone_weight: ant_colony.pheromone_weight.clamp(0.0, 1.0),
+            pheromone_half_life_secs: ant_colony.pheromone_half_life_secs.max(1),
+            pheromone_scale: ant_colony.pheromone_scale.max(1),
+            arm_ucb_c: ant_colony.arm_ucb_c.max(0.0),
+            plateau_ticks: ant_colony.plateau_ticks.max(0),
+            archive_bins: ant_colony.archive_bins.clamp(1, 32),
+            stats_refresh_secs: ant_colony.stats_refresh_secs,
+        };
+        self
+    }
+
     fn explore_this_lease(&self, ordinal: u64) -> bool {
         self.explore_percent > 0 && ordinal % 100 < u64::from(self.explore_percent)
+    }
+
+    /// Rate-limit the persisted arm/pheromone refresh. The flag is set before
+    /// the query runs, so a failing migration cannot turn every grant into a
+    /// 503 or a retry storm.
+    fn stats_refresh_due(&self) -> bool {
+        if self.ant_colony.stats_refresh_secs == 0 {
+            return false;
+        }
+        let Ok(mut last) = self.last_stats_refresh.lock() else {
+            return false;
+        };
+        let due = last.is_none_or(|at: Instant| {
+            at.elapsed() >= Duration::from_secs(self.ant_colony.stats_refresh_secs)
+        });
+        if due {
+            *last = Some(Instant::now());
+        }
+        due
     }
 }
 
@@ -396,6 +476,14 @@ async fn status(State(state): State<SchedulerState>) -> Json<Value> {
         "seat_mode": state.seat_mode.as_str(),
         "explore_percent": state.explore_percent,
         "frontier_top_n": state.frontier_top_n,
+        "ant_colony": {
+            "pheromone_min": state.ant_colony.pheromone_min,
+            "pheromone_weight": state.ant_colony.pheromone_weight,
+            "pheromone_half_life_secs": state.ant_colony.pheromone_half_life_secs,
+            "arm_ucb_c": state.ant_colony.arm_ucb_c,
+            "plateau_ticks": state.ant_colony.plateau_ticks,
+            "archive_bins": state.ant_colony.archive_bins,
+        },
         "last_selection": last_selection,
     }))
 }
@@ -575,10 +663,17 @@ async fn grant(
             seat_reason,
         }) => {
             state.granted.inc();
+            let search_plan = lease
+                .task
+                .as_ref()
+                .and_then(|task| task.search_plan.as_ref());
             let record = json!({
                 "identity": lease.identity,
                 "parent_tick": lease.parent_tick,
-                "parent_index": if parent_reason == ParentReason::BootstrapRoot {
+                "parent_index": if matches!(
+                    parent_reason,
+                    ParentReason::BootstrapRoot | ParentReason::Reroot
+                ) {
                     Value::Null
                 } else {
                     json!(lease.parent_index)
@@ -586,6 +681,10 @@ async fn grant(
                 "parent_reason": parent_reason.as_str(),
                 "seat_reason": seat_reason,
                 "seat_mode": state.seat_mode.as_str(),
+                "phase": search_plan.map(|plan| plan.phase.clone()),
+                "reroot": search_plan.map(|plan| plan.reroot),
+                "arm_l": search_plan.map(|plan| plan.arm_l),
+                "arm_k": search_plan.map(|plan| plan.arm_k),
             });
             if let Ok(mut selection) = state.last_selection.lock() {
                 *selection = Some(record);
@@ -664,14 +763,18 @@ struct ContextRow {
 }
 
 /// A verified indexed tree node usable as the new lease's parent.
+#[derive(Clone)]
 struct ParentNode {
     tick: i64,
     index: i64,
     anchor_tick: i64,
+    depth: i64,
     ann: String,
     shift: u32,
     score: u32,
     attempts: i64,
+    pheromone: f64,
+    last_improvement_tick: Option<i64>,
 }
 
 struct SelectedLease {
@@ -776,35 +879,50 @@ async fn load_focus(
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT a.identity, MIN(t.score) AS best_score,
-                EXISTS (
-                    SELECT 1
-                      FROM tree_nodes f
-                      JOIN parent_anns p
-                        ON p.epoch = f.epoch
-                       AND p.tick = f.self_tick
-                       AND p.index = f.self_index
-                     WHERE f.epoch = a.epoch
-                       AND f.identity = a.identity
-                       AND f.anchor_tick >= $4
-                       AND f.anchor_tick <= $5
-                       AND f.shift IS NOT NULL
-                       AND f.score IS NOT NULL
-                       AND p.status = 'ok'
-                       AND p.ann_hex IS NOT NULL
-                ) AS fresh_parent
-           FROM pool_assignments a
-           LEFT JOIN tree_nodes t
-             ON t.epoch = a.epoch
-            AND t.identity = a.identity
-            AND t.score IS NOT NULL
-          WHERE a.epoch = $1
-            AND a.live
-            AND a.should_mine_for
-          GROUP BY a.identity, a.epoch
-         HAVING MIN(t.score) IS NULL OR MIN(t.score) > $2
-          ORDER BY fresh_parent DESC, MIN(t.score) ASC NULLS LAST, a.identity
-          LIMIT $3",
+        "SELECT identity FROM (
+            SELECT a.identity, MIN(t.score) AS best_score,
+                   (SELECT MIN(n.score)
+                      FROM tree_nodes n
+                     WHERE n.epoch = a.epoch
+                       AND n.identity = a.identity
+                       AND n.score IS NOT NULL
+                       AND (
+                           (n.depth IS NOT NULL AND n.depth <= 1)
+                           OR (n.self_tick = 0 AND n.self_index = 4294967295)
+                       )
+                   ) AS root_score,
+                   EXISTS (
+                       SELECT 1
+                         FROM tree_nodes f
+                         JOIN parent_anns p
+                           ON p.epoch = f.epoch
+                          AND p.tick = f.self_tick
+                          AND p.index = f.self_index
+                        WHERE f.epoch = a.epoch
+                          AND f.identity = a.identity
+                          AND f.anchor_tick >= $4
+                          AND f.anchor_tick <= $5
+                          AND f.shift IS NOT NULL
+                          AND f.score IS NOT NULL
+                          AND p.status = 'ok'
+                          AND p.ann_hex IS NOT NULL
+                   ) AS fresh_parent
+              FROM pool_assignments a
+              LEFT JOIN tree_nodes t
+                ON t.epoch = a.epoch
+               AND t.identity = a.identity
+               AND t.score IS NOT NULL
+             WHERE a.epoch = $1
+               AND a.live
+               AND a.should_mine_for
+             GROUP BY a.identity, a.epoch
+            HAVING MIN(t.score) IS NULL OR MIN(t.score) > $2
+         ) frontier
+         ORDER BY best_score ASC NULLS LAST,
+                  fresh_parent DESC,
+                  COALESCE(root_score, best_score) ASC NULLS LAST,
+                  identity
+         LIMIT $3",
     )
     .bind(epoch)
     .bind(safe_line)
@@ -827,6 +945,15 @@ async fn select_lease(
     // One monotonic counter drives both the exploration share, the nonce
     // offset, and the anchor portfolio.
     let ordinal = state.counter.fetch_add(1, Ordering::Relaxed);
+    // Persisted arm/pheromone statistics are a cache of observed candidates.
+    // Refresh on a bounded cadence; a failure only weakens adaptation and is
+    // logged, never turned into a grant failure.
+    if state.stats_refresh_due() {
+        if let Err(error) = refresh_search_stats(state, context.epoch, context.tick).await {
+            tracing::warn!(%error, "scheduler search statistics refresh failed");
+        }
+    }
+    let arm_stats = load_arm_stats(state, context.epoch).await;
     let latest_task = load_task(
         state,
         context.epoch,
@@ -870,7 +997,7 @@ async fn select_lease(
     // is indexed, alive within the anchor freshness window, readable by this
     // task's shift limit, below the child cap, and without an active child
     // lease. If none qualifies, the lease stays a virtual-root child.
-    let (parent, parent_reason) = load_parent_node(
+    let (parent, parent_reason, plateau_signal) = load_parent_node(
         state,
         context.epoch,
         &seat.identity,
@@ -887,7 +1014,7 @@ async fn select_lease(
     // Anchor after parent: a child must never be anchored before its parent's
     // task. Root leases can rotate through older recent anchors; parent leases
     // take the newest eligible anchor.
-    let task = choose_task(state, context.epoch, ordinal, parent.as_ref()).await?;
+    let task = choose_task(state, context.epoch, ordinal, parent.as_ref(), &arm_stats).await?;
     let anchor_tick = task.anchor_tick;
     let shift_limit = task.shift_limit;
     let target_bytes = targets_from_bits(&task.targets, shift_limit).map_err(|reason| {
@@ -925,13 +1052,32 @@ async fn select_lease(
     // once benchmarked on the live task.
     let (lease_l, lease_k) = if !state.arms.is_empty() {
         let attempt = parent.as_ref().map_or(0, |node| node.attempts);
-        let arm = if parent.is_some() {
-            // Tune L/K after each pair of plateau attempts on the same parent.
-            state.arms[(attempt.max(0) as usize / 2) % state.arms.len()]
+        // Until every configured arm has a persisted pull, this tie break
+        // reproduces the old deterministic cycle; afterwards UCB decides.
+        let tie_break = if parent.is_some() {
+            (attempt.max(0) as u64) / 2
         } else {
-            // Root screening rotates the arm portfolio.
-            state.arms[(ordinal as usize / 4) % state.arms.len()]
+            ordinal / 4
         };
+        let stats: Vec<policy::ArmStat> = state
+            .arms
+            .iter()
+            .map(|(l, k)| {
+                arm_stats
+                    .get(&("lk".to_owned(), format!("{l}:{k}")))
+                    .copied()
+                    .unwrap_or_default()
+            })
+            .collect();
+        let index = policy::arm_ucb_choose(&stats, state.ant_colony.arm_ucb_c, tie_break);
+        let arm = state.arms[index];
+        (
+            arm.0.clamp(l_min as u8, l_max as u8),
+            arm.1.clamp(k_min as u8, k_max as u8),
+        )
+    } else if let Some(arm) = observed_lk_choice(&arm_stats, state.ant_colony.arm_ucb_c, ordinal) {
+        // No operator portfolio: follow the L/K arms that actually produced
+        // accepted improvements for this epoch.
         (
             arm.0.clamp(l_min as u8, l_max as u8),
             arm.1.clamp(k_min as u8, k_max as u8),
@@ -973,16 +1119,22 @@ async fn select_lease(
         lease_k,
         seed_nonce.as_ref(),
     );
+    let parent_attempts = parent.as_ref().map_or(0, |node| node.attempts.max(0));
+    let ticks_since_improvement = parent
+        .as_ref()
+        .and_then(|node| node.last_improvement_tick)
+        .map(|improved| context.tick.saturating_sub(improved));
     let lease_nonce_count = if parent.is_some() {
         let full = state.parent_nonce_count;
         if state.successive_halving {
-            // ASHA-style promotion: small probes first, full range only after
-            // a parent has survived two successive child attempts.
-            match parent.as_ref().map_or(0, |node| node.attempts) {
-                0 => (full / 4).max(1),
-                1 => (full / 2).max(1),
-                _ => full,
-            }
+            // ASHA-style promotion: small probes first, then the full range
+            // as attempts or stalled ticks raise the fidelity rung.
+            policy::halving_nonce_count(
+                full,
+                parent_attempts,
+                ticks_since_improvement,
+                state.ant_colony.plateau_ticks,
+            )
         } else {
             full
         }
@@ -992,11 +1144,15 @@ async fn select_lease(
     let targets = hex(&target_bytes);
     let task_hash = sha256_hex(&target_bytes);
 
-    let attempts = parent
-        .as_ref()
-        .map_or(0, |node| node.attempts.max(0) as u32);
+    let attempts = parent_attempts.min(u32::MAX as i64) as u32;
     let phase = if parent.is_none() {
-        "root"
+        if plateau_signal {
+            "reroot"
+        } else {
+            "root"
+        }
+    } else if plateau_signal {
+        "reroot"
     } else if attempts < 2 {
         "descend"
     } else if attempts < state.parent_attempts.max(1) as u32 {
@@ -1004,12 +1160,13 @@ async fn select_lease(
     } else {
         "reroot"
     };
+    let reroot = phase == "reroot" || plateau_signal || (parent.is_none() && attempts > 0);
     let search_plan = SearchPlan {
         phase: phase.to_owned(),
         arm_l: lease_l as u32,
         arm_k: lease_k as u32,
         attempts,
-        reroot: phase == "reroot" || (parent.is_none() && attempts > 0),
+        reroot,
         reason: parent_reason.as_str().to_owned(),
     };
     let task = LeaseTask {
@@ -1072,6 +1229,7 @@ async fn load_identity(
                 a.next_epoch_position AS assignment_position,
                 a.effective_bc_score, a.priority,
                 b.balance_qu::text AS balance_text,
+                rf.root_score,
                 p.qualified AS prediction_qualified,
                 p.next_epoch_position AS prediction_position,
                 (
@@ -1087,6 +1245,16 @@ async fn load_identity(
              ON p.epoch = a.epoch AND p.identity = a.identity
            LEFT JOIN identity_balances b
              ON b.epoch = a.epoch AND b.identity = a.identity
+           LEFT JOIN LATERAL (
+                SELECT MIN(n.score) FILTER (
+                           WHERE (n.depth IS NOT NULL AND n.depth <= 1)
+                              OR (n.self_tick = 0 AND n.self_index = 4294967295)
+                       ) AS root_score
+                  FROM tree_nodes n
+                 WHERE n.epoch = a.epoch
+                   AND n.identity = a.identity
+                   AND n.score IS NOT NULL
+           ) rf ON true
           WHERE a.epoch = $1
             AND a.live
             AND a.should_mine_for
@@ -1157,6 +1325,7 @@ async fn load_identity(
                 effective_bc_score: row.try_get("effective_bc_score").map_err(db_error)?,
                 priority: row.try_get("priority").map_err(db_error)?,
                 live: true,
+                root_score: row.try_get("root_score").map_err(db_error)?,
                 balance,
             },
             candidate: CandidateFacts {
@@ -1248,16 +1417,32 @@ async fn load_parent_node(
     ordinal: u64,
     top_n: usize,
     parent_attempts: i64,
-) -> Result<(Option<ParentNode>, ParentReason), GrantError> {
+) -> Result<(Option<ParentNode>, ParentReason, bool), GrantError> {
     let min_anchor = tick.saturating_sub(freshness_window.max(0));
+    // Fetch parents up to twice the plateau budget so Rust can label an
+    // exhausted parent as a reroot instead of silently treating it as an
+    // identity with no tree at all.
+    let hard_attempt_cap = if parent_attempts > 0 {
+        parent_attempts.saturating_mul(2)
+    } else {
+        0
+    };
     let rows = sqlx::query(
-        "SELECT n.self_tick, n.self_index, n.anchor_tick, n.shift, n.score,
+        "SELECT n.self_tick, n.self_index, n.anchor_tick, n.depth, n.shift, n.score,
                 p.ann_hex, p.ann_bytes, p.ann_sha256,
                 (SELECT count(*)
                    FROM leases attempted
                   WHERE attempted.epoch = n.epoch
                     AND attempted.parent_tick = n.self_tick
-                    AND attempted.parent_index = n.self_index) AS attempts
+                    AND attempted.parent_index = n.self_index) AS attempts,
+                (SELECT max(child.self_tick)
+                   FROM tree_nodes child
+                  WHERE child.epoch = n.epoch
+                    AND child.identity = n.identity
+                    AND child.parent_tick = n.self_tick
+                    AND child.parent_index = n.self_index
+                    AND child.score IS NOT NULL
+                    AND child.score < n.score) AS last_improvement_tick
            FROM tree_nodes n
            JOIN parent_anns p
              ON p.epoch = n.epoch
@@ -1312,13 +1497,14 @@ async fn load_parent_node(
     .bind(shift_limit)
     .bind(max_children)
     .bind(PARENT_ROW_LIMIT)
-    .bind(parent_attempts)
+    .bind(hard_attempt_cap)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
 
-    let top_n = clamp_frontier_top_n(top_n);
-    let mut nodes = Vec::with_capacity(top_n);
+    let pheromone = load_pheromone(state, epoch, identity).await;
+    let capacity = clamp_frontier_top_n(top_n);
+    let mut nodes = Vec::with_capacity(PARENT_ROW_LIMIT as usize);
     let mut skipped_before_choice = false;
     for row in rows {
         let ann: String = row.try_get("ann_hex").map_err(db_error)?;
@@ -1349,54 +1535,107 @@ async fn load_parent_node(
         let self_tick: i64 = row.try_get("self_tick").map_err(db_error)?;
         let self_index: i64 = row.try_get("self_index").map_err(db_error)?;
         let anchor_tick: i64 = row.try_get("anchor_tick").map_err(db_error)?;
+        let depth: Option<i64> = row.try_get("depth").map_err(db_error)?;
         let attempts: i64 = row.try_get("attempts").map_err(db_error)?;
+        let last_improvement_tick: Option<i64> =
+            row.try_get("last_improvement_tick").map_err(db_error)?;
         let score: i64 = row.try_get("score").map_err(db_error)?;
         let Ok(score) = u32::try_from(score) else {
             skipped_before_choice |= nodes.is_empty();
             continue;
         };
+        let trace = pheromone
+            .get(&(self_tick, self_index))
+            .copied()
+            .unwrap_or(state.ant_colony.pheromone_min);
         nodes.push(ParentNode {
             tick: self_tick,
             index: self_index,
             anchor_tick,
+            depth: depth.unwrap_or(0),
             ann,
             shift,
             score,
             attempts,
+            pheromone: policy::clamp_pheromone(
+                trace,
+                state.ant_colony.pheromone_min,
+                state.ant_colony.pheromone_max,
+            ),
+            last_improvement_tick,
         });
-        if nodes.len() >= top_n {
-            break;
-        }
     }
     if nodes.is_empty() {
-        return Ok((None, ParentReason::BootstrapRoot));
+        return Ok((None, ParentReason::BootstrapRoot, false));
     }
-    let (index, reason) = if state.uct_c > 0.0 && nodes.len() > 1 {
-        // UCT over persisted tree visits: exploit low-error nodes, but keep
-        // exploring parents that have received few attempts.
-        let total: f64 = nodes.iter().map(|node| (node.attempts + 1) as f64).sum();
-        let log_total = total.ln().max(0.0);
-        let min_score = nodes.iter().map(|node| node.score).min().unwrap_or(0);
-        let max_score = nodes.iter().map(|node| node.score).max().unwrap_or(0);
-        let span = (max_score.saturating_sub(min_score)).max(1) as f64;
-        let mut best = (f64::NEG_INFINITY, 0usize);
-        for (position, node) in nodes.iter().enumerate() {
-            let reward = (max_score.saturating_sub(node.score) as f64) / span;
-            let visits = (node.attempts + 1) as f64;
-            let value = reward + state.uct_c * (log_total / visits).sqrt();
-            if value > best.0 {
-                best = (value, position);
+
+    // Smart reroot: drop parents that have consumed their attempt budget or
+    // have not improved for the plateau tick window. If every candidate is
+    // stale, the lease becomes a fresh virtual-root child instead of looping
+    // on the same exhausted node.
+    let mut plateau_signal = false;
+    let mut viable = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let ticks_since_improvement = node
+            .last_improvement_tick
+            .map(|improved| tick.saturating_sub(improved));
+        if policy::plateaued(
+            node.attempts,
+            parent_attempts,
+            ticks_since_improvement,
+            state.ant_colony.plateau_ticks,
+        ) {
+            plateau_signal = true;
+        } else {
+            viable.push(node);
+        }
+    }
+    if viable.is_empty() {
+        return Ok((None, ParentReason::Reroot, true));
+    }
+
+    // Quality-diversity shortlist: one best node per score/anchor/depth cell,
+    // then fill the frontier. UCT and pheromone only ever race over this
+    // shortlist, so one strong subtree cannot crowd out the rest.
+    let archive: Vec<policy::ArchiveCandidate> = viable
+        .iter()
+        .map(|node| policy::ArchiveCandidate {
+            score: node.score as i64,
+            anchor: node.anchor_tick,
+            depth: node.depth,
+        })
+        .collect();
+    let kept = policy::diversity_archive(&archive, capacity, state.ant_colony.archive_bins);
+    let mut nodes: Vec<ParentNode> = kept
+        .into_iter()
+        .map(|index| viable[index].clone())
+        .collect();
+
+    let (index, reason) =
+        if nodes.len() > 1 && (state.uct_c > 0.0 || state.ant_colony.pheromone_weight > 0.0) {
+            // UCT over persisted tree visits, with the pheromone trace as a prior:
+            // exploit low-error nodes, but keep exploring parents that have
+            // received few attempts and reward paths that produced improvements.
+            let stats: Vec<policy::ParentStat> = nodes
+                .iter()
+                .map(|node| policy::ParentStat {
+                    score: node.score as i64,
+                    attempts: node.attempts,
+                    pheromone: node.pheromone,
+                })
+                .collect();
+            (
+                policy::uct_choose(&stats, state.uct_c, state.ant_colony.pheromone_weight),
+                ParentReason::Uct,
+            )
+        } else {
+            let (index, mut chosen) = policy::choose_parent(explore, ordinal, nodes.len());
+            if chosen == ParentReason::Best && skipped_before_choice {
+                chosen = ParentReason::Rescue;
             }
-        }
-        (best.1, ParentReason::Uct)
-    } else {
-        let (index, mut chosen) = policy::choose_parent(explore, ordinal, nodes.len());
-        if chosen == ParentReason::Best && skipped_before_choice {
-            chosen = ParentReason::Rescue;
-        }
-        (index, chosen)
-    };
-    Ok((Some(nodes.swap_remove(index)), reason))
+            (index, chosen)
+        };
+    Ok((Some(nodes.swap_remove(index)), reason, plateau_signal))
 }
 
 async fn load_context(state: &SchedulerState) -> Result<ContextRow, GrantError> {
@@ -1498,6 +1737,7 @@ async fn choose_task(
     epoch: i64,
     ordinal: u64,
     parent: Option<&ParentNode>,
+    arm_stats: &HashMap<(String, String), policy::ArmStat>,
 ) -> Result<TaskRow, GrantError> {
     let rows = sqlx::query(
         "SELECT t.anchor_tick, t.shift_limit, t.targets, a.digest
@@ -1545,8 +1785,27 @@ async fn choose_task(
             return Err(miss(StatusCode::NOT_FOUND, "no_task_data"));
         }
     }
-    let index = if parent.is_none() && eligible.len() > 1 && ordinal.is_multiple_of(4) {
-        1 + ((ordinal / 4) as usize % (eligible.len() - 1))
+    let index = if parent.is_none() && eligible.len() > 1 {
+        let anchor_stats: Vec<policy::ArmStat> = eligible
+            .iter()
+            .map(|row| {
+                let anchor: i64 = row.try_get("anchor_tick").unwrap_or(0);
+                arm_stats
+                    .get(&("anchor".to_owned(), anchor.to_string()))
+                    .copied()
+                    .unwrap_or_default()
+            })
+            .collect();
+        if anchor_stats.iter().any(|stat| stat.pulls > 0) {
+            // Root leases are free to pick the anchor whose outcomes have been
+            // best for this epoch. A parent lease must stay on the newest
+            // eligible anchor because a child cannot precede its parent.
+            policy::arm_ucb_choose(&anchor_stats, state.ant_colony.arm_ucb_c, ordinal)
+        } else if ordinal.is_multiple_of(4) {
+            1 + ((ordinal / 4) as usize % (eligible.len() - 1))
+        } else {
+            0
+        }
     } else {
         0
     };
@@ -1566,6 +1825,237 @@ async fn choose_task(
         targets,
         anchor,
     })
+}
+
+fn observed_lk_choice(
+    stats: &HashMap<(String, String), policy::ArmStat>,
+    exploration: f64,
+    tie_break: u64,
+) -> Option<(u8, u8)> {
+    let mut arms: Vec<((u8, u8), policy::ArmStat)> = stats
+        .iter()
+        .filter(|((kind, _), _)| kind == "lk")
+        .filter_map(|((_, arm), stat)| policy::parse_lk_arm(arm).map(|parsed| (parsed, *stat)))
+        .collect();
+    if arms.is_empty() {
+        return None;
+    }
+    arms.sort_by_key(|(arm, _)| *arm);
+    let ordered: Vec<policy::ArmStat> = arms.iter().map(|(_, stat)| *stat).collect();
+    let index = policy::arm_ucb_choose(&ordered, exploration, tie_break);
+    Some(arms[index].0)
+}
+
+async fn load_arm_stats(
+    state: &SchedulerState,
+    epoch: i64,
+) -> HashMap<(String, String), policy::ArmStat> {
+    let rows = match sqlx::query(
+        "SELECT arm_kind, arm, pulls, reward_sum
+           FROM scheduler_arm_stats
+          WHERE epoch = $1",
+    )
+    .bind(epoch)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, "scheduler arm statistics unavailable");
+            return HashMap::new();
+        }
+    };
+    let mut stats = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let Ok(kind) = row.try_get::<String, _>("arm_kind") else {
+            continue;
+        };
+        let Ok(arm) = row.try_get::<String, _>("arm") else {
+            continue;
+        };
+        let pulls = row.try_get::<i64, _>("pulls").unwrap_or(0).max(0) as u64;
+        let reward_sum = row.try_get::<f64, _>("reward_sum").unwrap_or(0.0);
+        stats.insert((kind, arm), policy::ArmStat { pulls, reward_sum });
+    }
+    stats
+}
+
+async fn load_pheromone(
+    state: &SchedulerState,
+    epoch: i64,
+    identity: &str,
+) -> HashMap<(i64, i64), f64> {
+    let rows = match sqlx::query(
+        "SELECT parent_tick, parent_index, pheromone
+           FROM scheduler_pheromone
+          WHERE epoch = $1 AND identity = $2",
+    )
+    .bind(epoch)
+    .bind(identity)
+    .fetch_all(&state.pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(%error, %identity, "scheduler pheromone unavailable");
+            return HashMap::new();
+        }
+    };
+    let mut traces = HashMap::with_capacity(rows.len());
+    for row in rows {
+        let Ok(tick) = row.try_get::<i64, _>("parent_tick") else {
+            continue;
+        };
+        let Ok(index) = row.try_get::<i64, _>("parent_index") else {
+            continue;
+        };
+        let value = row.try_get::<f64, _>("pheromone").unwrap_or(0.0);
+        traces.insert((tick, index), value);
+    }
+    traces
+}
+
+/// Recompute the persisted bandit and pheromone caches from observed candidate
+/// outcomes. Deposits only come from accepted children that improved on their
+/// parent; evaporation is the exact exponential decay from the candidate's
+/// update time, so recomputation is idempotent.
+async fn refresh_search_stats(
+    state: &SchedulerState,
+    epoch: i64,
+    tick: i64,
+) -> Result<(), sqlx::Error> {
+    let scale = state.ant_colony.pheromone_scale.max(1);
+    let half_life = state.ant_colony.pheromone_half_life_secs.max(1);
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("DELETE FROM scheduler_arm_stats WHERE epoch = $1")
+        .bind(epoch)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM scheduler_pheromone WHERE epoch = $1")
+        .bind(epoch)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "WITH observed AS (
+            SELECT l.epoch, 'lk' AS arm_kind,
+                   CASE WHEN l.task->>'nonce' ~ '^[0-9a-fA-F]{64}$'
+                        THEN (get_byte(decode(l.task->>'nonce', 'hex'), 1) & 15)::text
+                             || ':' ||
+                             get_byte(decode(l.task->>'nonce', 'hex'), 2)::text
+                   END AS arm,
+                   c.status, c.score, pn.score AS parent_score
+              FROM leases l
+              JOIN candidates c ON c.lease_id = l.id
+              LEFT JOIN tree_nodes pn
+                ON pn.epoch = l.epoch
+               AND pn.identity = l.identity
+               AND pn.self_tick = l.parent_tick
+               AND pn.self_index = l.parent_index
+             WHERE l.epoch = $1
+               AND l.task ? 'nonce'
+            UNION ALL
+            SELECT l.epoch, 'anchor', l.anchor_tick::text,
+                   c.status, c.score, pn.score
+              FROM leases l
+              JOIN candidates c ON c.lease_id = l.id
+              LEFT JOIN tree_nodes pn
+                ON pn.epoch = l.epoch
+               AND pn.identity = l.identity
+               AND pn.self_tick = l.parent_tick
+               AND pn.self_index = l.parent_index
+             WHERE l.epoch = $1
+         )
+         INSERT INTO scheduler_arm_stats (
+             epoch, arm_kind, arm, pulls, accepted, reward_sum, updated_tick
+         )
+         SELECT epoch, arm_kind, arm,
+                count(*),
+                count(*) FILTER (WHERE status = 'accepted'),
+                COALESCE(sum(CASE WHEN status = 'accepted' THEN
+                    1.0 + LEAST(
+                        GREATEST(COALESCE(parent_score - score, 0), 0)::float8 / $3,
+                        1.0
+                    )
+                ELSE 0.0 END), 0)::float8,
+                $2
+           FROM observed
+          WHERE arm IS NOT NULL
+          GROUP BY epoch, arm_kind, arm
+         ON CONFLICT (epoch, arm_kind, arm) DO UPDATE SET
+             pulls = EXCLUDED.pulls,
+             accepted = EXCLUDED.accepted,
+             reward_sum = EXCLUDED.reward_sum,
+             updated_tick = EXCLUDED.updated_tick,
+             updated_at = now()",
+    )
+    .bind(epoch)
+    .bind(tick)
+    .bind(scale)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "WITH child AS (
+            SELECT l.epoch, l.identity, l.parent_tick, l.parent_index,
+                   count(*) AS visits,
+                   count(*) FILTER (WHERE c.status = 'accepted') AS accepted_children,
+                   COALESCE(
+                       max(GREATEST(COALESCE(pn.score - c.score, 0), 0))
+                           FILTER (WHERE c.status = 'accepted'),
+                       0
+                   ) AS best_improvement,
+                   COALESCE(sum(CASE
+                       WHEN c.status = 'accepted'
+                        AND pn.score IS NOT NULL
+                        AND c.score < pn.score
+                       THEN (1.0 + LEAST((pn.score - c.score)::float8 / $3, 1.0))
+                            * power(
+                                0.5::float8,
+                                (
+                                    EXTRACT(EPOCH FROM (
+                                        now() - COALESCE(c.updated_at, c.created_at)
+                                    )) / $4
+                                )::float8
+                            )
+                       ELSE 0.0
+                   END), 0) AS deposit
+              FROM leases l
+              JOIN candidates c ON c.lease_id = l.id
+              LEFT JOIN tree_nodes pn
+                ON pn.epoch = l.epoch
+               AND pn.identity = l.identity
+               AND pn.self_tick = l.parent_tick
+               AND pn.self_index = l.parent_index
+             WHERE l.epoch = $1
+               AND l.parent_tick IS NOT NULL
+               AND l.parent_tick > 0
+               AND l.parent_index IS NOT NULL
+             GROUP BY l.epoch, l.identity, l.parent_tick, l.parent_index
+         )
+         INSERT INTO scheduler_pheromone (
+             epoch, identity, parent_tick, parent_index, pheromone,
+             visits, accepted_children, best_improvement, updated_tick
+         )
+         SELECT epoch, identity, parent_tick, parent_index,
+                LEAST($6, GREATEST($5, deposit))::float8,
+                visits, accepted_children, best_improvement, $2
+           FROM child
+         ON CONFLICT (epoch, identity, parent_tick, parent_index) DO UPDATE SET
+             pheromone = EXCLUDED.pheromone,
+             visits = EXCLUDED.visits,
+             accepted_children = EXCLUDED.accepted_children,
+             best_improvement = EXCLUDED.best_improvement,
+             updated_tick = EXCLUDED.updated_tick,
+             updated_at = now()",
+    )
+    .bind(epoch)
+    .bind(tick)
+    .bind(scale)
+    .bind(half_life)
+    .bind(state.ant_colony.pheromone_min)
+    .bind(state.ant_colony.pheromone_max)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 fn nonce_rules(rules: &Value) -> Option<(i64, i64, i64, i64)> {

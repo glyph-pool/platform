@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use glyph_pool_common::{service_name, Metrics};
 use glyph_pool_gateway::{
-    router, scheduler_from_env, staleness_from_env, verifier_from_env, GatewayState,
+    router, scheduler_from_env, spawn_pending_reaper, staleness_from_env, verifier_from_env,
+    GatewayState,
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -22,6 +23,7 @@ async fn main() -> anyhow::Result<()> {
                 .max_connections(5)
                 .acquire_timeout(Duration::from_secs(2))
                 .connect_lazy(database_url.trim())?;
+            spawn_pending_reaper(pool.clone());
             state = state.with_database(pool, staleness_from_env());
         }
     }

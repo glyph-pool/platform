@@ -34,6 +34,7 @@ async fn main() -> anyhow::Result<()> {
             config.seat_mode,
             config.explore_percent,
             config.frontier_top_n,
-        );
+        )
+        .with_ant_colony(config.ant_colony);
     glyph_pool_common::serve_with_metrics(service, router(state), metrics).await
 }

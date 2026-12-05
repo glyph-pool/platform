@@ -18,7 +18,7 @@
 //! The database query still excludes parents at the child cap or with an
 //! active child lease.
 
-use std::{env, str::FromStr};
+use std::{collections::HashSet, env, str::FromStr};
 
 /// A lane is "near cutoff" when its next-epoch position is within this many
 /// places of the highest qualified position the current lane set reports.
@@ -79,6 +79,9 @@ pub struct LaneFacts {
     pub effective_bc_score: i64,
     pub priority: i64,
     pub live: bool,
+    /// Best indexed score among the identity's virtual root and root children.
+    /// Lower is better; `None` means the tree has no root-scored node yet.
+    pub root_score: Option<i64>,
     /// Indexed balance in qus. `None` means the provider did not report one.
     pub balance: Option<i64>,
 }
@@ -149,6 +152,11 @@ fn position_key(position: Option<i64>) -> i64 {
     position.filter(|value| *value >= 0).unwrap_or(i64::MAX)
 }
 
+/// Lower indexed root score ranks first; an unknown frontier ranks last.
+fn root_score_key(score: Option<i64>) -> i64 {
+    score.filter(|value| *value >= 0).unwrap_or(i64::MAX)
+}
+
 fn bootstrap_order(lanes: &[SeatCandidate]) -> Vec<RankedLane> {
     let cutoff = cutoff_position(lanes);
     let mut ranked: Vec<(_, RankedLane)> = lanes
@@ -178,6 +186,7 @@ fn bootstrap_order(lanes: &[SeatCandidate]) -> Vec<RankedLane> {
                 },
                 class,
                 if candidate.lane.qualified { 1 } else { 0 },
+                root_score_key(candidate.lane.root_score),
                 position_key(candidate.lane.next_epoch_position),
                 candidate.lane.effective_bc_score.saturating_neg(),
                 candidate.lane.priority.saturating_neg(),
@@ -220,6 +229,7 @@ fn incumbent_order(lanes: &[SeatCandidate]) -> Vec<RankedLane> {
                     1
                 },
                 class,
+                root_score_key(candidate.lane.root_score),
                 position_key(candidate.lane.next_epoch_position),
                 candidate.lane.effective_bc_score.saturating_neg(),
                 candidate.lane.priority.saturating_neg(),
@@ -304,6 +314,8 @@ pub enum ParentReason {
     BootstrapRoot,
     /// The highest-ranked parent failed validation and the next one was used.
     Rescue,
+    /// Every candidate parent plateaued; this lease is a fresh root child.
+    Reroot,
 }
 
 impl ParentReason {
@@ -314,6 +326,7 @@ impl ParentReason {
             Self::ExploreTopN => "explore_top_n",
             Self::BootstrapRoot => "bootstrap_root",
             Self::Rescue => "rescue",
+            Self::Reroot => "reroot",
         }
     }
 }
@@ -344,6 +357,316 @@ pub fn clamp_explore_percent(value: u64) -> u8 {
     value.min(100) as u8
 }
 
+/// Knobs for the ant-colony and bandit layer.
+///
+/// `SchedulerState` starts with the adaptive exploration terms off so the
+/// existing deterministic seat/parent policy stays the default; the service
+/// configuration enables them from the environment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AntColonyConfig {
+    pub pheromone_min: f64,
+    pub pheromone_max: f64,
+    pub pheromone_weight: f64,
+    /// Wall-clock half-life of a deposited pheromone trace.
+    pub pheromone_half_life_secs: i64,
+    /// Score-point improvement that doubles a deposit (1 + min(improvement/scale, 1)).
+    pub pheromone_scale: i64,
+    pub arm_ucb_c: f64,
+    /// Tick age with no improvement that counts as a plateau.
+    pub plateau_ticks: i64,
+    pub archive_bins: usize,
+    /// Minimum seconds between persisted arm/pheromone refreshes.
+    pub stats_refresh_secs: u64,
+}
+
+impl Default for AntColonyConfig {
+    fn default() -> Self {
+        Self {
+            pheromone_min: 0.05,
+            pheromone_max: 16.0,
+            pheromone_weight: 0.0,
+            pheromone_half_life_secs: 21_600,
+            pheromone_scale: 1_000,
+            arm_ucb_c: 0.0,
+            plateau_ticks: 0,
+            archive_bins: 6,
+            stats_refresh_secs: 60,
+        }
+    }
+}
+
+/// Positive deposit produced by an accepted child that improved on its parent.
+/// A non-improvement deposits nothing, so the colony only reinforces paths that
+/// actually moved the frontier.
+pub fn pheromone_deposit(improvement: i64, scale: i64) -> f64 {
+    if improvement <= 0 {
+        return 0.0;
+    }
+    if scale <= 0 {
+        return 1.0;
+    }
+    let scale = scale as f64;
+    1.0 + (improvement as f64 / scale).min(1.0)
+}
+
+/// Exponential evaporation of one deposit over wall-clock age.
+pub fn pheromone_decay(value: f64, age_secs: f64, half_life_secs: f64) -> f64 {
+    if value <= 0.0 || !value.is_finite() {
+        return 0.0;
+    }
+    if half_life_secs <= 0.0 {
+        return value;
+    }
+    value * 0.5_f64.powf(age_secs.max(0.0) / half_life_secs)
+}
+
+/// Clamp an accumulated trace into `[min, max]`. The floor keeps a small
+/// chance for every valid parent, so evaporation cannot freeze the colony.
+pub fn clamp_pheromone(value: f64, min: f64, max: f64) -> f64 {
+    let max = max.max(min);
+    if !value.is_finite() {
+        return min;
+    }
+    value.max(min).min(max)
+}
+
+/// Facts for one parent in the UCT/pheromone race.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParentStat {
+    pub score: i64,
+    pub attempts: i64,
+    pub pheromone: f64,
+}
+
+/// UCT with an optional pheromone prior.
+///
+/// Score reward is normalized so the lowest-error parent gets 1.0. Pheromone
+/// is normalized across the candidate set and blends in with `weight`; the
+/// exploration term still depends on the persisted attempt count, which keeps
+/// a single reinforced parent from monopolizing every grant.
+pub fn uct_choose(stats: &[ParentStat], exploration: f64, pheromone_weight: f64) -> usize {
+    if stats.is_empty() {
+        return 0;
+    }
+    if stats.len() == 1 {
+        return 0;
+    }
+    let weight = pheromone_weight.clamp(0.0, 1.0);
+    let total: f64 = stats
+        .iter()
+        .map(|stat| (stat.attempts.max(0) + 1) as f64)
+        .sum();
+    let log_total = total.ln().max(0.0);
+    let min_score = stats.iter().map(|stat| stat.score).min().unwrap_or(0);
+    let max_score = stats.iter().map(|stat| stat.score).max().unwrap_or(0);
+    let score_span = (max_score.saturating_sub(min_score)).max(1) as f64;
+    let min_pheromone = stats
+        .iter()
+        .filter(|stat| stat.pheromone.is_finite())
+        .map(|stat| stat.pheromone)
+        .fold(f64::INFINITY, f64::min);
+    let max_pheromone = stats
+        .iter()
+        .filter(|stat| stat.pheromone.is_finite())
+        .map(|stat| stat.pheromone)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let pheromone_span = if min_pheromone.is_finite() && max_pheromone.is_finite() {
+        max_pheromone - min_pheromone
+    } else {
+        0.0
+    };
+
+    let mut best_value = f64::NEG_INFINITY;
+    let mut best_position = 0;
+    let mut best_score = i64::MAX;
+    for (position, stat) in stats.iter().enumerate() {
+        let reward = (max_score - stat.score) as f64 / score_span;
+        let pheromone = if pheromone_span > f64::EPSILON && stat.pheromone.is_finite() {
+            (stat.pheromone - min_pheromone) / pheromone_span
+        } else {
+            0.0
+        };
+        let visits = (stat.attempts.max(0) + 1) as f64;
+        let value = (1.0 - weight) * reward
+            + weight * pheromone
+            + exploration.max(0.0) * (log_total / visits).sqrt();
+        if value > best_value + f64::EPSILON
+            || ((value - best_value).abs() <= f64::EPSILON
+                && (stat.score < best_score
+                    || (stat.score == best_score && position < best_position)))
+        {
+            best_value = value;
+            best_position = position;
+            best_score = stat.score;
+        }
+    }
+    best_position
+}
+
+/// One parent's diversity cell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveCandidate {
+    pub score: i64,
+    pub anchor: i64,
+    pub depth: i64,
+}
+
+/// Quality-diversity archive: keep the best candidate per `(score bin, anchor,
+/// depth)` cell, then fill unused capacity in input order.
+///
+/// The input must already be ranked best-first. The archive prevents the parent
+/// shortlist from collapsing onto one region of the tree while still retaining
+/// the globally best node.
+pub fn diversity_archive(
+    candidates: &[ArchiveCandidate],
+    capacity: usize,
+    bins: usize,
+) -> Vec<usize> {
+    let capacity = capacity.min(candidates.len());
+    if capacity == 0 {
+        return Vec::new();
+    }
+    let bins = bins.clamp(1, 32) as i64;
+    let min_score = candidates
+        .iter()
+        .map(|candidate| candidate.score)
+        .min()
+        .unwrap_or(0);
+    let max_score = candidates
+        .iter()
+        .map(|candidate| candidate.score)
+        .max()
+        .unwrap_or(0);
+    let span = max_score.saturating_sub(min_score).max(1);
+    let mut seen = HashSet::new();
+    let mut selected = Vec::with_capacity(capacity);
+    for (index, candidate) in candidates.iter().enumerate() {
+        let bin = ((candidate.score - min_score) * bins / span).clamp(0, bins - 1);
+        if seen.insert((bin, candidate.anchor, candidate.depth)) {
+            selected.push(index);
+            if selected.len() == capacity {
+                return selected;
+            }
+        }
+    }
+    for (index, _) in candidates.iter().enumerate() {
+        if selected.len() == capacity {
+            break;
+        }
+        if !selected.contains(&index) {
+            selected.push(index);
+        }
+    }
+    selected
+}
+
+/// Minimal persisted arm statistics: pulls and accumulated reward.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ArmStat {
+    pub pulls: u64,
+    pub reward_sum: f64,
+}
+
+impl ArmStat {
+    pub fn mean(self) -> f64 {
+        if self.pulls == 0 {
+            0.0
+        } else {
+            self.reward_sum / self.pulls as f64
+        }
+    }
+}
+
+/// UCB1 over bandit arms. Every unpulled arm is tried first (deterministically
+/// rotated by `tie_break`); afterwards the arm with the best optimistic mean
+/// wins, so a high-reward arm still gets re-tested as its pull count grows.
+pub fn arm_ucb_choose(stats: &[ArmStat], exploration: f64, tie_break: u64) -> usize {
+    if stats.is_empty() {
+        return 0;
+    }
+    let untried: Vec<usize> = stats
+        .iter()
+        .enumerate()
+        .filter(|(_, stat)| stat.pulls == 0)
+        .map(|(index, _)| index)
+        .collect();
+    if !untried.is_empty() {
+        return untried[(tie_break as usize) % untried.len()];
+    }
+    let total: f64 = stats.iter().map(|stat| stat.pulls as f64).sum();
+    let log_total = total.ln().max(0.0);
+    let mut best = (f64::NEG_INFINITY, 0usize);
+    for (position, stat) in stats.iter().enumerate() {
+        let pulls = stat.pulls.max(1) as f64;
+        let mean = if stat.reward_sum.is_finite() {
+            stat.reward_sum / pulls
+        } else {
+            0.0
+        };
+        let value = mean + exploration.max(0.0) * (log_total / pulls).sqrt();
+        if value > best.0 + f64::EPSILON {
+            best = (value, position);
+        }
+    }
+    best.1
+}
+
+/// Parse a persisted `l:k` arm key.
+pub fn parse_lk_arm(value: &str) -> Option<(u8, u8)> {
+    let (l, k) = value.trim().split_once(':')?;
+    let l = l.parse::<u8>().ok()?;
+    let k = k.parse::<u8>().ok()?;
+    (1..=15).contains(&l).then_some((l, k))
+}
+
+/// Plateau detection for smart reroot.
+///
+/// A parent is abandoned when it has been attempted `plateau_attempts` times,
+/// or when at least two attempts have not improved it for `plateau_ticks`.
+/// Fresh parents (zero or one attempt) are never rerooted.
+pub fn plateaued(
+    attempts: i64,
+    plateau_attempts: i64,
+    ticks_since_improvement: Option<i64>,
+    plateau_ticks: i64,
+) -> bool {
+    if attempts < 2 {
+        return false;
+    }
+    if plateau_attempts > 0 && attempts >= plateau_attempts {
+        return true;
+    }
+    matches!(
+        ticks_since_improvement,
+        Some(ticks) if plateau_ticks > 0 && ticks >= plateau_ticks
+    )
+}
+
+/// Successive-halving fidelity from attempts and time stalled.
+///
+/// The nonce budget is a quarter, then a half, then the full range. Tick age
+/// without an improvement counts as an extra fidelity step so a parent that
+/// stops producing cannot sit on the small-probe rung forever.
+pub fn halving_nonce_count(
+    full: u64,
+    attempts: i64,
+    ticks_since_improvement: Option<i64>,
+    plateau_ticks: i64,
+) -> u64 {
+    let full = full.max(1);
+    let mut fidelity = attempts.max(0);
+    if plateau_ticks > 0 {
+        if let Some(ticks) = ticks_since_improvement {
+            fidelity += (ticks.max(0) / plateau_ticks).min(2);
+        }
+    }
+    match fidelity {
+        0 => (full / 4).max(1),
+        1 => (full / 2).max(1),
+        _ => full,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,6 +690,7 @@ mod tests {
                 effective_bc_score: score,
                 priority,
                 live: true,
+                root_score: None,
                 balance,
             },
             candidate: CandidateFacts {
@@ -460,5 +784,139 @@ mod tests {
         assert_eq!(choose_parent(true, 0, 1), (0, ParentReason::Best));
         assert_eq!(choose_parent(true, 0, 0), (0, ParentReason::BootstrapRoot));
         assert_eq!(ParentReason::Rescue.as_str(), "rescue");
+    }
+
+    #[test]
+    fn root_score_breaks_qualified_seat_ties() {
+        let mut lanes = vec![
+            lane("deeper", true, Some(10), 100, 1, Some(50), true, true),
+            lane("frontier", true, Some(10), 100, 1, Some(50), true, true),
+        ];
+        lanes[1].lane.root_score = Some(3_800);
+        let order = rank_lanes(SeatMode::Incumbent, &lanes);
+        assert_eq!(order[0].identity(&lanes), "frontier");
+    }
+
+    #[test]
+    fn pheromone_deposits_only_for_improvements() {
+        assert_eq!(pheromone_deposit(0, 1_000), 0.0);
+        assert_eq!(pheromone_deposit(-50, 1_000), 0.0);
+        assert_eq!(pheromone_deposit(500, 1_000), 1.5);
+        assert_eq!(pheromone_deposit(5_000, 1_000), 2.0);
+        assert_eq!(pheromone_deposit(500, 0), 1.0);
+    }
+
+    #[test]
+    fn pheromone_evaporates_and_keeps_a_minimum() {
+        let fresh = pheromone_decay(2.0, 0.0, 3_600.0);
+        let half = pheromone_decay(2.0, 3_600.0, 3_600.0);
+        assert!((fresh - 2.0).abs() < 1e-9);
+        assert!((half - 1.0).abs() < 1e-9);
+        assert!(pheromone_decay(2.0, 10_000.0, 3_600.0) < half);
+        assert_eq!(clamp_pheromone(0.0, 0.05, 16.0), 0.05);
+        assert_eq!(clamp_pheromone(99.0, 0.05, 16.0), 16.0);
+    }
+
+    #[test]
+    fn uct_blends_pheromone_with_exploration() {
+        let stats = [
+            ParentStat {
+                score: 4_000,
+                attempts: 5,
+                pheromone: 0.05,
+            },
+            ParentStat {
+                score: 4_000,
+                attempts: 5,
+                pheromone: 3.0,
+            },
+        ];
+        assert_eq!(uct_choose(&stats, 0.0, 1.0), 1);
+        // Without pheromone the tie stays deterministic.
+        assert_eq!(uct_choose(&stats, 0.0, 0.0), 0);
+        // A large exploration term still respects a much stronger trace.
+        assert_eq!(uct_choose(&stats, 0.01, 1.0), 1);
+        assert_eq!(uct_choose(&[], 1.0, 1.0), 0);
+    }
+
+    #[test]
+    fn ucb_tries_unpulled_arms_then_exploits_reward() {
+        let all_new = [ArmStat::default(); 3];
+        assert_eq!(arm_ucb_choose(&all_new, 0.7, 5), 2);
+        let stats = [
+            ArmStat {
+                pulls: 20,
+                reward_sum: 18.0,
+            },
+            ArmStat {
+                pulls: 20,
+                reward_sum: 2.0,
+            },
+            ArmStat::default(),
+        ];
+        // The unpulled arm is still tried before exploitation.
+        assert_eq!(arm_ucb_choose(&stats, 0.7, 0), 2);
+        let played = &stats[..2];
+        assert_eq!(arm_ucb_choose(played, 0.7, 0), 0);
+    }
+
+    #[test]
+    fn archive_keeps_distinct_cells_before_duplicates() {
+        let candidates = [
+            ArchiveCandidate {
+                score: 3_800,
+                anchor: 1,
+                depth: 1,
+            },
+            ArchiveCandidate {
+                score: 3_850,
+                anchor: 1,
+                depth: 1,
+            },
+            ArchiveCandidate {
+                score: 4_000,
+                anchor: 2,
+                depth: 1,
+            },
+            ArchiveCandidate {
+                score: 4_100,
+                anchor: 1,
+                depth: 3,
+            },
+        ];
+        let kept = diversity_archive(&candidates, 3, 4);
+        assert_eq!(kept.len(), 3);
+        assert!(kept.contains(&0));
+        assert!(kept.contains(&2));
+        assert!(kept.contains(&3));
+        assert!(!kept.contains(&1));
+        assert_eq!(diversity_archive(&candidates, 0, 4), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn plateau_needs_attempts_or_stale_improvement() {
+        assert!(!plateaued(1, 2, None, 3_600));
+        assert!(plateaued(2, 2, None, 3_600));
+        assert!(!plateaued(3, 6, Some(100), 3_600));
+        assert!(plateaued(3, 6, Some(4_000), 3_600));
+        assert!(!plateaued(3, 6, None, 0));
+    }
+
+    #[test]
+    fn successive_halving_uses_attempts_and_stalled_ticks() {
+        assert_eq!(halving_nonce_count(512, 0, None, 3_600), 128);
+        assert_eq!(halving_nonce_count(512, 1, None, 3_600), 256);
+        assert_eq!(halving_nonce_count(512, 2, None, 3_600), 512);
+        assert_eq!(halving_nonce_count(512, 0, Some(3_600), 3_600), 256);
+        assert_eq!(halving_nonce_count(512, 0, Some(7_200), 3_600), 512);
+        assert_eq!(halving_nonce_count(1, 0, None, 3_600), 1);
+    }
+
+    #[test]
+    fn arm_keys_parse_only_canonical_lk_pairs() {
+        assert_eq!(parse_lk_arm("5:128"), Some((5, 128)));
+        assert_eq!(parse_lk_arm("0:0"), None);
+        assert_eq!(parse_lk_arm("16:8"), None);
+        assert_eq!(parse_lk_arm("x:8"), None);
     }
 }

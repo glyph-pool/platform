@@ -16,7 +16,9 @@ use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower::ServiceExt;
 
-use crate::{policy::SeatMode, router, targets_from_bits, SchedulerState, WINDOW_WIDTH};
+use crate::{
+    policy::SeatMode, router, targets_from_bits, AntColonyConfig, SchedulerState, WINDOW_WIDTH,
+};
 
 const TOKEN: &str = "sched-secret";
 
@@ -59,6 +61,7 @@ async fn test_pool() -> Option<PgPool> {
         include_str!("../../../migrations/0003_dry_run.sql"),
         include_str!("../../../migrations/0004_control_plane.sql"),
         include_str!("../../../migrations/0010_lease_singleton.sql"),
+        include_str!("../../../migrations/0014_scheduler_ant_colony.sql"),
     ] {
         sqlx::raw_sql(migration).execute(&pool).await.ok()?;
     }
@@ -189,6 +192,34 @@ fn app_with_policy(
     )
 }
 
+fn app_with_ant_colony(
+    pool: PgPool,
+    focus_size: usize,
+    parent_attempts: i64,
+    arms: Vec<(u8, u8)>,
+    ant_colony: AntColonyConfig,
+) -> Router {
+    router(
+        SchedulerState::new(
+            pool,
+            TOKEN,
+            Duration::from_secs(180),
+            &Metrics::new("scheduler"),
+        )
+        .with_focus(
+            None,
+            196,
+            focus_size,
+            parent_attempts,
+            arms,
+            0.0,
+            false,
+            false,
+        )
+        .with_ant_colony(ant_colony),
+    )
+}
+
 async fn grant(app: &Router, token: Option<&str>, worker_id: &str) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method("POST")
@@ -287,6 +318,34 @@ async fn seed_parent(
     child_count: i64,
     ann: &str,
 ) {
+    seed_parent_full(
+        pool,
+        identity,
+        tick,
+        index,
+        shift,
+        score,
+        child_count,
+        ann,
+        92_900_000,
+        1,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_parent_full(
+    pool: &PgPool,
+    identity: &str,
+    tick: i64,
+    index: i64,
+    shift: i64,
+    score: i64,
+    child_count: i64,
+    ann: &str,
+    anchor_tick: i64,
+    depth: i64,
+) {
     let sha = super::sha256_hex(&hex_decode(ann));
     sqlx::query(
         "INSERT INTO parent_anns (
@@ -307,16 +366,51 @@ async fn seed_parent(
             epoch, identity, self_tick, self_index, parent_tick, parent_index,
             anchor_tick, depth, score, shift, child_count, nonce,
             raw, raw_bytes, raw_sha256
-         ) VALUES (242, $1, $2, $3, 400, 2, 92900000, 1, $4, $5, $6, 'aa',
-                   '{}'::jsonb, '{}'::bytea, $7)",
+         ) VALUES (242, $1, $2, $3, 400, 2, $4, $5, $6, $7, $8, 'aa',
+                   '{}'::jsonb, '{}'::bytea, $9)",
     )
     .bind(identity)
     .bind(tick)
     .bind(index)
+    .bind(anchor_tick)
+    .bind(depth)
     .bind(score)
     .bind(shift)
     .bind(child_count)
     .bind(hex32("ee"))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_expired_lease(
+    pool: &PgPool,
+    lease_id: &str,
+    identity: &str,
+    parent_tick: i64,
+    parent_index: i64,
+) {
+    sqlx::query(
+        "INSERT INTO workers (worker_id, name, version, token_hash)
+         VALUES ('w_plateau', 'worker', '0.1.0', 'hash-plateau')
+         ON CONFLICT (worker_id) DO NOTHING",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO leases (
+            lease_id, worker_id, identity, epoch, anchor_tick, nonce_start,
+            nonce_count, task_hash, status, expires_at_tick, parent_tick,
+            parent_index, task
+         ) SELECT $1, id, $2, 242, 1000, 0, 16, 'task', 'expired', 1, $3, $4,
+                  '{}'::jsonb
+             FROM workers WHERE worker_id = 'w_plateau'",
+    )
+    .bind(lease_id)
+    .bind(identity)
+    .bind(parent_tick)
+    .bind(parent_index)
     .execute(pool)
     .await
     .unwrap();
@@ -803,6 +897,270 @@ async fn an_invalid_best_parent_is_rescued_by_the_next_one() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["lease"]["parent_tick"], 509);
     assert_eq!(body["lease"]["parent_reason"], "rescue");
+}
+
+#[tokio::test]
+async fn focus_starts_from_the_lowest_tree_score() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    let b = "B".repeat(60);
+    seed_identity(&pool, 242, &b, true).await;
+    seed_root(&pool, 242, &b).await;
+    // A has the lower best node (3_710) but a weak root (4_100); B only has
+    // a 3_800 root child. Root screening starts from the lowest observed
+    // score, so A wins despite the weaker root.
+    seed_parent(&pool, &a, 500, 1, 5, 4_100, 0, "aa").await;
+    seed_parent_full(&pool, &a, 501, 2, 4, 3_710, 0, "bb", 92_900_000, 3).await;
+    seed_parent(&pool, &b, 600, 1, 5, 3_800, 0, "cc").await;
+    let (root_score, root_child_score): (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT root_score, root_child_score
+           FROM scheduler_root_frontier
+          WHERE epoch = 242 AND identity = $1",
+    )
+    .bind(&a)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(root_score, None);
+    assert_eq!(root_child_score, Some(4_100));
+
+    let app = app_with_ant_colony(pool, 1, 0, Vec::new(), AntColonyConfig::default());
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["identity"], a);
+}
+
+#[tokio::test]
+async fn focus_breaks_equal_best_scores_by_root() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    let b = "B".repeat(60);
+    seed_identity(&pool, 242, &b, true).await;
+    seed_root(&pool, 242, &b).await;
+    // Both identities bottom out at 3_710, so the root frontier decides: B's
+    // 3_800 root child beats A's 4_100.
+    seed_parent(&pool, &a, 500, 1, 5, 4_100, 0, "aa").await;
+    seed_parent_full(&pool, &a, 501, 2, 4, 3_710, 0, "bb", 92_900_000, 3).await;
+    seed_parent(&pool, &b, 600, 1, 5, 3_800, 0, "cc").await;
+    seed_parent_full(&pool, &b, 601, 2, 4, 3_710, 0, "dd", 92_900_000, 3).await;
+
+    let app = app_with_ant_colony(pool, 1, 0, Vec::new(), AntColonyConfig::default());
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["identity"], b);
+}
+
+#[tokio::test]
+async fn pheromone_breaks_a_parent_tie() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    seed_parent(&pool, &a, 500, 1, 5, 5_000, 0, "aa").await;
+    seed_parent(&pool, &a, 501, 2, 5, 5_000, 0, "bb").await;
+    sqlx::query(
+        "INSERT INTO scheduler_pheromone (
+            epoch, identity, parent_tick, parent_index, pheromone,
+            visits, accepted_children, best_improvement, updated_tick
+         ) VALUES
+            (242, $1, 500, 1, 0.05, 0, 0, 0, 92_900_000),
+            (242, $1, 501, 2, 3.0, 4, 2, 400, 92_900_000)",
+    )
+    .bind(&a)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ant_colony = AntColonyConfig {
+        pheromone_weight: 1.0,
+        stats_refresh_secs: 0,
+        ..AntColonyConfig::default()
+    };
+    let app = app_with_ant_colony(pool, 0, 0, Vec::new(), ant_colony);
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 501);
+    assert_eq!(body["lease"]["parent_index"], 2);
+}
+
+#[tokio::test]
+async fn persisted_arm_stats_drive_the_lk_bandit() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    sqlx::query(
+        "INSERT INTO scheduler_arm_stats (
+            epoch, arm_kind, arm, pulls, accepted, reward_sum, updated_tick
+         ) VALUES
+            (242, 'lk', '5:128', 10, 8, 9.0, 92_900_000),
+            (242, 'lk', '3:64', 10, 1, 1.0, 92_900_000)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let ant_colony = AntColonyConfig {
+        stats_refresh_secs: 0,
+        ..AntColonyConfig::default()
+    };
+    let app = app_with_ant_colony(pool, 0, 0, vec![(5, 128), (3, 64)], ant_colony);
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    let plan = &body["lease"]["task"]["search_plan"];
+    assert_eq!(plan["arm_l"], 5);
+    assert_eq!(plan["arm_k"], 128);
+}
+
+#[tokio::test]
+async fn a_stale_parent_plateau_triggers_a_reroot() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    seed_parent(&pool, &a, 500, 1, 5, 5_000, 0, "aa").await;
+    seed_parent(&pool, &a, 501, 2, 5, 5_000, 0, "bb").await;
+    // An old improving child makes parent 500 stale by tick age, while it is
+    // still below the hard attempt cap.
+    sqlx::query(
+        "INSERT INTO tree_nodes (
+            epoch, identity, self_tick, self_index, parent_tick, parent_index,
+            anchor_tick, depth, score, shift, child_count, nonce,
+            raw, raw_bytes, raw_sha256
+         ) VALUES (242, $1, 100, 1, 500, 1, 92_900_000, 2, 4_000, 5, 0, 'aa',
+                   '{}'::jsonb, '{}'::bytea, $2)",
+    )
+    .bind(&a)
+    .bind(hex32("ef"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    seed_expired_lease(&pool, "l_plateau_1", &a, 500, 1).await;
+    seed_expired_lease(&pool, "l_plateau_2", &a, 500, 1).await;
+
+    let ant_colony = AntColonyConfig {
+        plateau_ticks: 1,
+        stats_refresh_secs: 0,
+        ..AntColonyConfig::default()
+    };
+    let app = app_with_ant_colony(pool, 0, 6, Vec::new(), ant_colony);
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 501);
+    assert_eq!(body["lease"]["parent_index"], 2);
+    assert_eq!(body["lease"]["task"]["search_plan"]["phase"], "reroot");
+    assert_eq!(body["lease"]["task"]["search_plan"]["reroot"], true);
+}
+
+#[tokio::test]
+async fn refresh_derives_pheromone_and_arm_stats_from_accepted_children() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    seed_parent(&pool, &a, 500, 1, 5, 5_000, 0, "aa").await;
+    sqlx::query(
+        "INSERT INTO workers (worker_id, name, version, token_hash)
+         VALUES ('w_aco', 'worker', '0.1.0', 'hash-aco')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Canonical nonce bytes: algo 1, mode 2 + L=5, K=128.
+    let nonce = format!("012580{}", "00".repeat(29));
+    sqlx::query(
+        "INSERT INTO leases (
+            lease_id, worker_id, identity, epoch, anchor_tick, nonce_start,
+            nonce_count, task_hash, status, expires_at_tick, parent_tick,
+            parent_index, task
+         ) SELECT 'l_aco', id, $1, 242, 1000, 0, 16, 'task', 'accepted', 1,
+                  500, 1, jsonb_build_object('nonce', $2)
+             FROM workers WHERE worker_id = 'w_aco'",
+    )
+    .bind(&a)
+    .bind(&nonce)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO candidates (
+            candidate_id, lease_id, worker_id, nonce, score, payload_hash,
+            status, updated_at
+         ) SELECT 'c_aco', l.id, l.worker_id, 1, 4_000, 'payload', 'accepted',
+                  now() - interval '1 minute'
+             FROM leases l WHERE l.lease_id = 'l_aco'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = app(pool.clone());
+    let (status, _) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (pheromone, visits, accepted, best): (f64, i64, i64, i64) = sqlx::query_as(
+        "SELECT pheromone, visits, accepted_children, best_improvement
+           FROM scheduler_pheromone
+          WHERE epoch = 242 AND identity = $1
+            AND parent_tick = 500 AND parent_index = 1",
+    )
+    .bind(&a)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(pheromone > 1.5, "pheromone was {pheromone}");
+    assert_eq!(visits, 1);
+    assert_eq!(accepted, 1);
+    assert_eq!(best, 1_000);
+
+    let (pulls, accepted_arms, reward): (i64, i64, f64) = sqlx::query_as(
+        "SELECT pulls, accepted, reward_sum
+           FROM scheduler_arm_stats
+          WHERE epoch = 242 AND arm_kind = 'lk' AND arm = '5:128'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(pulls, 1);
+    assert_eq!(accepted_arms, 1);
+    assert!((reward - 2.0).abs() < 1e-6, "reward was {reward}");
+}
+
+#[tokio::test]
+async fn an_exhausted_parent_cap_triggers_a_root_reroot() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    seed_parent(&pool, &a, 500, 1, 5, 5_000, 0, "aa").await;
+    for index in 0..6 {
+        seed_expired_lease(&pool, &format!("l_cap_{index}"), &a, 500, 1).await;
+    }
+
+    let app = app_with_ant_colony(pool, 0, 6, Vec::new(), AntColonyConfig::default());
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 0);
+    assert_eq!(body["lease"]["parent_reason"], "reroot");
+    assert_eq!(body["lease"]["task"]["search_plan"]["phase"], "reroot");
+    assert_eq!(body["lease"]["task"]["search_plan"]["reroot"], true);
 }
 
 fn hex_decode(value: &str) -> Vec<u8> {
