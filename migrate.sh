@@ -21,9 +21,12 @@ for migration in migrations/*.sql; do
         continue
     fi
     echo "apply $version"
-    psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -v version="$version" \
-        -f "$migration" \
-        -c "INSERT INTO schema_migrations (version) VALUES (:'version');"
+    # Apply the migration and its bookkeeping row in one psql transaction.
+    # psql -c does not expand :variables, so feed the combined SQL on stdin.
+    {
+        cat "$migration"
+        printf "\nINSERT INTO schema_migrations (version) VALUES ('%s');\n" "$version"
+    } | psql "$DATABASE_URL" -v ON_ERROR_STOP=1 --single-transaction -f -
 done
 
 echo "migrations up to date"
