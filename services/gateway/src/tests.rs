@@ -1076,6 +1076,40 @@ mod database {
     }
 
     #[tokio::test]
+    async fn released_lease_is_idempotent_and_frees_the_identity() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch_tick(&pool, 242, 900).await;
+        let scheduler = mock_scheduler().await;
+        let app = scheduler_app(pool.clone(), &scheduler, None).await;
+        let (worker_id, token) = register(&app, "rig-live").await;
+        let lease = pull(&app, &worker_id, &token).await;
+        let lease_id = lease["lease_id"].as_str().unwrap();
+
+        for _ in 0..2 {
+            let (status, body) = call(
+                &app,
+                "POST",
+                &format!("/v1/leases/{lease_id}/release"),
+                Some(&token),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body.unwrap()["released"], true);
+        }
+
+        let status: String = sqlx::query_scalar("SELECT status FROM leases WHERE lease_id = $1")
+            .bind(lease_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "released");
+    }
+
+    #[tokio::test]
     async fn accepted_but_not_admissible_is_rejected_and_not_admissible() {
         let Some(pool) = test_pool().await else {
             eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");

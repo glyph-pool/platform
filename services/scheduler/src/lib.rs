@@ -68,6 +68,7 @@ pub struct SchedulerConfig {
     pub nonce_l: Option<u8>,
     pub nonce_k: Option<u8>,
     pub randomize_nonce: bool,
+    pub identity_allowlist: Vec<String>,
     pub lease_ttl_ticks: i64,
     pub seat_mode: SeatMode,
     pub explore_percent: u8,
@@ -126,6 +127,17 @@ impl SchedulerConfig {
         let randomize_nonce = env::var("SCHEDULER_NONCE_PROFILE")
             .ok()
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("random"));
+        let identity_allowlist = env::var("SCHEDULER_IDENTITY_ALLOWLIST")
+            .ok()
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         let lease_ttl_ticks = env::var("LEASE_TTL_TICKS")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -157,6 +169,7 @@ impl SchedulerConfig {
             nonce_l,
             nonce_k,
             randomize_nonce,
+            identity_allowlist,
             lease_ttl_ticks,
             seat_mode,
             explore_percent,
@@ -176,6 +189,7 @@ pub struct SchedulerState {
     nonce_l: Option<u8>,
     nonce_k: Option<u8>,
     randomize_nonce: bool,
+    identity_allowlist: Vec<String>,
     lease_ttl_ticks: i64,
     draining: bool,
     seat_mode: SeatMode,
@@ -204,6 +218,7 @@ impl SchedulerState {
             nonce_l: None,
             nonce_k: None,
             randomize_nonce: false,
+            identity_allowlist: Vec::new(),
             lease_ttl_ticks: LEASE_TTL_TICKS,
             draining: std::env::var("SCHEDULER_DRAIN")
                 .ok()
@@ -836,6 +851,7 @@ async fn load_identity(
                    AND r.identity = a.identity
                    AND r.expires_at_tick > $2
             )
+            AND (cardinality($5::text[]) = 0 OR a.identity = ANY($5))
           ORDER BY a.identity
           LIMIT $4",
     )
@@ -843,6 +859,7 @@ async fn load_identity(
     .bind(tick)
     .bind(freshness_window.max(0))
     .bind(SEAT_LANE_LIMIT)
+    .bind(&state.identity_allowlist)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;

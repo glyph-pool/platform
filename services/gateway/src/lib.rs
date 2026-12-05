@@ -15,7 +15,7 @@ use std::{
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        Path, State,
     },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
@@ -273,6 +273,7 @@ pub fn router(state: GatewayState) -> Router {
     Router::new()
         .route("/v1/workers/register", post(register_worker))
         .route("/v1/leases:pull", post(pull_lease))
+        .route("/v1/leases/{lease_id}/release", post(release_lease))
         .route("/v1/candidates", post(submit_candidate))
         .route("/ws/miner", get(ws_miner))
         .route("/v1/pool/summary", get(pool_summary))
@@ -872,6 +873,72 @@ fn rejected_candidate(candidate_id: String, reason: &str) -> Response {
             status: CandidateStatus::Rejected,
             reason: Some(reason.to_owned()),
         }),
+    )
+        .into_response()
+}
+
+async fn release_lease(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    Path(lease_id): Path<String>,
+) -> Response {
+    let worker = match authenticate(&state, &headers).await {
+        Ok(worker) => worker,
+        Err(response) => return response,
+    };
+    let Some(database) = state.database.as_ref() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+    };
+    let worker_uuid = match worker_uuid(&database.pool, &worker.worker_id).await {
+        Ok(Some(worker_uuid)) => worker_uuid,
+        Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "invalid_token"),
+        Err(error) => {
+            tracing::warn!(%error, "failed to resolve the releasing worker");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
+    };
+    let updated = match sqlx::query(
+        "UPDATE leases SET status = 'released'
+          WHERE lease_id = $1 AND worker_id = $2
+            AND status IN ('issued', 'active', 'submitted')",
+    )
+    .bind(&lease_id)
+    .bind(worker_uuid)
+    .execute(&database.pool)
+    .await
+    {
+        Ok(result) => result.rows_affected(),
+        Err(error) => {
+            tracing::warn!(%error, "failed to release lease");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
+    };
+    if let Err(error) = sqlx::query("DELETE FROM lease_reservations WHERE lease_id = $1")
+        .bind(&lease_id)
+        .execute(&database.pool)
+        .await
+    {
+        tracing::warn!(%error, "failed to clear released lease reservation");
+    }
+    if updated == 0 {
+        // Idempotent for an already released/accepted lease; still 404 when the
+        // worker does not own the id.
+        let exists: Option<i64> = sqlx::query_scalar(
+            "SELECT 1::bigint FROM leases WHERE lease_id = $1 AND worker_id = $2",
+        )
+        .bind(&lease_id)
+        .bind(worker_uuid)
+        .fetch_optional(&database.pool)
+        .await
+        .ok()
+        .flatten();
+        if exists.is_none() {
+            return api_error(StatusCode::NOT_FOUND, "lease_unknown");
+        }
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "released": true })),
     )
         .into_response()
 }
