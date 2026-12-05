@@ -3,7 +3,11 @@ name = "glyph-pool-payout"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Glyph Pool payout service (scaffold)"
+description = "Glyph Pool payout control plane: intents, two-person approval, unsigned instructions and reconciliation"
+
+[lib]
+name = "glyph_pool_payout"
+path = "src/lib.rs"
 
 [[bin]]
 name = "payout"
@@ -13,5 +17,16 @@ path = "src/main.rs"
 glyph-pool-common.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+chrono.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+http-body-util.workspace = true
+sha2.workspace = true
+tower.workspace = true

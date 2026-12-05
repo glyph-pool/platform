@@ -10,7 +10,7 @@ selects a fresh indexed epoch plus a live hosted identity, anchor, task and
 virtual root, and returns a task-bearing lease the real bpp9000 miner can run.
 The indexer is real: it polls a read-only upstream provider, persists the epoch
 context, hosted assignments, tenant float and anchors/task data in Postgres,
-and the gateway reports `mode: "live"` from that snapshot when it is fresh. The verifier has a real bpp9000 scorer core (`crates/scorer`) and replays pinned golden fixtures. When `DATABASE_URL` is set it also replays a live root-child candidate from the canonical `leases` table plus indexed epoch/task/anchor/root state; missing or inconsistent state returns `not_configured`. Submission and payouts remain placeholders.
+and the gateway reports `mode: "live"` from that snapshot when it is fresh. The verifier has a real bpp9000 scorer core (`crates/scorer`) and replays pinned golden fixtures. When `DATABASE_URL` is set it also replays a live root-child candidate from the canonical `leases` table plus indexed epoch/task/anchor/root state; missing or inconsistent state returns `not_configured`. Submission remains a placeholder; payouts have a control plane that plans, approves and freezes unsigned instructions but never signs, stores a key or broadcasts.
 
 ## Layout
 
@@ -25,7 +25,9 @@ services/verifier   POST /v1/verify              -> fixture replay + DB-bound li
 services/indexer    live provider indexer: GET /v1/indexer/status
 services/submitter  GET  /v1/submitter/status
 services/accounting GET  /v1/accounting/summary, POST /v1/accounting/close (internal)
-services/payout     GET  /v1/payout/status
+services/payout     GET  /v1/payout/status, POST /v1/payout/plan, POST /v1/payout/reconcile,
+                    POST /v1/payout/{id}/approve, POST /v1/payout/{id}/cancel,
+                    GET  /v1/payout/{id}/instruction (all but status are internal)
 services/governance GET  /v1/governance/status
 openapi/            gateway contract
 migrations/         Postgres schema for the production path
@@ -36,6 +38,28 @@ is internal: set `ACCOUNTING_TOKEN` and send it as a bearer token (or
 `x-accounting-token`); `POOL_FEE_PERCENT` is the fallback pool fee when the
 epoch row has no `pool_fee_percent`. Accounting reads `POOL_FEE_PERCENT` and
 `OMEGA_MAX`; it never signs or broadcasts a payout.
+
+Payout is a separate internal control plane: set `PAYOUT_TOKEN` and send it as a
+bearer token (or `x-payout-token`). `POST /v1/payout/plan` reads the closed
+epoch's `L:MINER:UNPAID:*` ledger liabilities, maps each worker through the
+trusted `payout_recipients` table and writes one `planned` intent per worker.
+Recipients are never accepted from the request; an unmapped or inactive worker
+is reported as an exclusion. A second distinct `pool_accounts` approver (header
+`x-approver-id`, resolved to a `pool_accounts` id by id, username or email
+when known, otherwise recorded verbatim) moves an intent to `approved`.
+`GET /v1/payout/{id}/instruction` then freezes a deterministic unsigned JSON
+instruction with its tick hint, nonce, reference and SHA-256 for an
+HSM/custodian. The service holds no key, produces no signature and has no
+provider write or broadcast path. Reconciliation stores a hashed report and
+never rewrites on-chain truth. Seed the mapping directly, for example:
+
+```sql
+INSERT INTO payout_recipients (worker_id, recipient, tenant)
+SELECT id, 'RECIPIENT_ADDRESS', 'tenant-a'
+FROM workers WHERE worker_id = 'w_000001'
+ON CONFLICT (worker_id) DO UPDATE
+SET recipient = EXCLUDED.recipient, tenant = EXCLUDED.tenant, active = true;
+```
 
 ## Standard endpoints and environment
 
@@ -89,6 +113,9 @@ Environment:
 - `VERIFIER_URL` — verifier base URL used for scheduler-issued candidates.
 - `SCHEDULER_STALENESS_SECS` — age after which the scheduler refuses to grant
   from the indexed epoch, default `180`.
+- `PAYOUT_TOKEN` — internal bearer for payout plan/approve/cancel/instruction
+  and reconcile. The payout service is DB-only: no seed, key or provider
+  write path.
 
 ## Run locally
 
@@ -281,6 +308,10 @@ payloads and worker keys, candidate nonce/ANN/admissibility/verifier evidence,
 submissions, accounts and accounting tables). `migrations/0005_accounting.sql`
 adds post-donation `revenue_observations`, frozen per-candidate evidence on
 `share_weights`, and the fee/reserve counts stored by a close.
+`migrations/0008_payout.sql` adds the trusted `payout_recipients` mapping,
+`payout_approvals`, hashed `payout_reconciliation_reports` and the intent
+instruction/cancellation columns. Intents are unique per `(epoch, worker)` so a
+recompute or a changed mapping cannot produce a duplicate payout.
 `migrations/0003_dry_run.sql`
 retains the Phase 1A `dry_run_*` tables as historical evidence only; the live
 gateway path does not read or write them. `migrations/0002_live_index.sql` adds the read-only index: `identities`, `epoch_contexts`, `pool_snapshots`,
@@ -334,6 +365,8 @@ to GHCR with the workflow token via stdin.
 - Token rotation/revocation, rate limiting and audit.
 - Real epoch/tick/seat accounting and on-chain identity validation.
 - bpp9000 replay verification and candidate scoring.
-- Transparent, idempotent submission and payout pipelines with reconciliation.
+- Transparent, idempotent submission pipeline.
+- HSM/custodian execution of the unsigned payout instruction, on-chain receipt
+  matching and duplicate-send detection beyond the local reconciliation report.
 - Metrics/alerting beyond process counters, distributed tracing, retries and
   rolling-deploy health gates.
