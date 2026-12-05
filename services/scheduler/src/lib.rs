@@ -1527,7 +1527,23 @@ async fn choose_task(
         })
         .collect();
     if eligible.is_empty() {
-        return Err(miss(StatusCode::NOT_FOUND, "no_eligible_anchor"));
+        // Provider task snapshots can lag a just-accepted node. Fail open to
+        // the newest snapshot; the verifier still rejects a stale parent.
+        eligible = sqlx::query(
+            "SELECT t.anchor_tick, t.shift_limit, t.targets, a.digest
+               FROM task_data t
+               JOIN anchors a ON a.epoch = t.epoch AND a.tick = t.anchor_tick
+              WHERE t.epoch = $1 AND t.valid AND t.shift_limit IS NOT NULL
+                AND t.targets IS NOT NULL AND a.digest IS NOT NULL
+              ORDER BY t.anchor_tick DESC LIMIT 1",
+        )
+        .bind(epoch)
+        .fetch_all(&state.pool)
+        .await
+        .map_err(db_error)?;
+        if eligible.is_empty() {
+            return Err(miss(StatusCode::NOT_FOUND, "no_task_data"));
+        }
     }
     let index = if parent.is_none() && eligible.len() > 1 && ordinal.is_multiple_of(4) {
         1 + ((ordinal / 4) as usize % (eligible.len() - 1))
