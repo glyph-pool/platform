@@ -5,17 +5,18 @@
 //! structurally read-only, so no submit/claim/release path exists here.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, RwLock},
     time::Duration,
 };
 
-use axum::{extract::State, routing::get, Json, Router};
+use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
 use chrono::Utc;
 use glyph_pool_common::{Counter, Gauge, Metrics};
 use glyph_pool_provider::{
-    Anchor, Context, Fetched, FetchedOrNotModified, PoolAssignments, PredictionIdentities,
-    ProviderClient, ProviderError, RootAnn, TaskData, Tenant,
+    Anchor, Balance, ComputorMine, Context, Fetched, FetchedOrNotModified, IdsBatches, ParentAnn,
+    PoolAssignments, PredictionIdentities, ProviderClient, ProviderError, RootAnn, Solution,
+    TaskData, Tenant, Tree,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
@@ -118,8 +119,26 @@ struct PersistBundle<'a> {
     task: Option<(&'a TaskData, &'a [u8])>,
     prediction: Option<(&'a PredictionIdentities, &'a [u8])>,
     roots: &'a [Fetched<RootAnn>],
+    balances: &'a [Fetched<Balance>],
+    computors: Option<&'a Fetched<ComputorMine>>,
+    trees: &'a [TreeFetch],
+    parent_anns: &'a [Fetched<ParentAnn>],
+    receipts: &'a [Fetched<Solution>],
+    tree_sync: &'a [TreeSync],
     success: bool,
     error: Option<&'a str>,
+}
+
+struct TreeFetch {
+    identity: String,
+    pages: Vec<Fetched<Tree>>,
+}
+
+struct TreeSync {
+    identity: String,
+    next_cursor: Option<i64>,
+    fetched: bool,
+    error: Option<String>,
 }
 
 impl IndexerState {
@@ -332,21 +351,209 @@ impl IndexerState {
         let mut anchor_data: Option<Fetched<Anchor>> = None;
         let mut task_data: Option<Fetched<TaskData>> = None;
         let mut roots: Vec<Fetched<RootAnn>> = Vec::new();
+        let mut balances: Vec<Fetched<Balance>> = Vec::new();
+        let mut computors: Option<Fetched<ComputorMine>> = None;
+        let mut batches: Option<Fetched<IdsBatches>> = None;
+        let mut trees: Vec<TreeFetch> = Vec::new();
+        let mut parent_anns: Vec<Fetched<ParentAnn>> = Vec::new();
+        let mut receipts: Vec<Fetched<Solution>> = Vec::new();
+        let mut tree_sync: Vec<TreeSync> = Vec::new();
+        let mut inventory_errors: Vec<String> = Vec::new();
+
         if problem.is_none() {
-            let limit = if self.config.root_sample == 0 {
-                seeds.len()
+            // The scheduler leases join provider_roots with `should_mine_for`;
+            // fetch every eligible root by default so coverage never caps
+            // scheduler work silently.
+            let eligible: Vec<&glyph_pool_provider::PoolSeed> =
+                seeds.iter().filter(|seed| seed.should_mine_for).collect();
+            let root_candidates = if eligible.is_empty() {
+                seeds.iter().collect::<Vec<_>>()
             } else {
-                self.config.root_sample.min(seeds.len())
+                eligible
             };
-            for seed in seeds.iter().take(limit) {
+            let limit = if self.config.root_sample == 0 {
+                root_candidates.len()
+            } else {
+                self.config.root_sample.min(root_candidates.len())
+            };
+            for seed in root_candidates.into_iter().take(limit) {
                 match self.provider.root_ann(&seed.identity).await {
                     Ok(fetched) => {
                         self.counters.roots_fetched.inc();
                         roots.push(fetched);
                     }
-                    Err(error) if error.is_unauthorized() => break,
+                    Err(error) if error.is_unauthorized() => {
+                        note_optional_error(&mut inventory_errors, provider_error_code(&error));
+                        break;
+                    }
                     Err(error) => {
+                        note_optional_error(&mut inventory_errors, provider_error_code(&error));
                         tracing::debug!(identity = %seed.identity, %error, "root ANN fetch failed");
+                    }
+                }
+            }
+
+            let limit = if self.config.balance_sample == 0 {
+                seeds.len()
+            } else {
+                self.config.balance_sample.min(seeds.len())
+            };
+            let batch = self.config.balance_batch.max(1);
+            for (index, seed) in seeds.iter().take(limit).enumerate() {
+                match self.provider.balance(&seed.identity).await {
+                    Ok(fetched) => balances.push(fetched),
+                    Err(error) if error.is_unauthorized() => {
+                        note_optional_error(&mut inventory_errors, provider_error_code(&error));
+                        break;
+                    }
+                    Err(error) => {
+                        note_optional_error(&mut inventory_errors, provider_error_code(&error));
+                        tracing::debug!(identity = %seed.identity, %error, "balance fetch failed");
+                    }
+                }
+                if (index + 1) % batch == 0 && index + 1 < limit {
+                    tokio::time::sleep(self.config.balance_pause).await;
+                }
+            }
+
+            match self.provider.computors_mine().await {
+                Ok(fetched) => computors = Some(fetched),
+                Err(error) => {
+                    note_optional_error(&mut inventory_errors, provider_error_code(&error));
+                    tracing::debug!(%error, "computor feed unavailable");
+                }
+            }
+            match self.provider.ids_batches().await {
+                Ok(fetched) => batches = Some(fetched),
+                Err(error) => {
+                    note_optional_error(&mut inventory_errors, provider_error_code(&error));
+                    tracing::debug!(%error, "id batches feed unavailable");
+                }
+            }
+
+            // Bounded recent tree pages; the cursor comes from `tree_sync` so
+            // each poll continues where the previous one stopped.
+            let tree_targets: Vec<_> = seeds
+                .iter()
+                .filter(|seed| seed.should_mine_for)
+                .take(if self.config.tree_sample == 0 {
+                    usize::MAX
+                } else {
+                    self.config.tree_sample
+                })
+                .collect();
+            let tree_ids: Vec<String> = tree_targets
+                .iter()
+                .map(|seed| seed.identity.clone())
+                .collect();
+            let cursors = match self.load_tree_cursors(context.epoch, &tree_ids).await {
+                Ok(cursors) => cursors,
+                Err(error) => {
+                    note_optional_error(&mut inventory_errors, "database_error");
+                    tracing::debug!(%error, "tree cursor load failed");
+                    HashMap::new()
+                }
+            };
+            for seed in &tree_targets {
+                let mut cursor = cursors.get(&seed.identity).copied().flatten();
+                let mut pages: Vec<Fetched<Tree>> = Vec::new();
+                let mut tree_error: Option<String> = None;
+                for _ in 0..self.config.tree_pages.max(1) {
+                    match self.provider.tree(&seed.identity, cursor, None).await {
+                        Ok(FetchedOrNotModified::Fetched(fetched)) => {
+                            let next = fetched.value.next_cursor;
+                            let empty = fetched
+                                .value
+                                .nodes
+                                .as_ref()
+                                .is_none_or(|nodes| nodes.is_empty());
+                            let last = next.is_none() || empty || next == cursor;
+                            cursor = if last { None } else { next };
+                            pages.push(fetched);
+                            if last {
+                                break;
+                            }
+                        }
+                        Ok(FetchedOrNotModified::NotModified { .. }) => break,
+                        Err(error) => {
+                            let code = provider_error_code(&error);
+                            note_optional_error(&mut inventory_errors, code);
+                            tree_error = Some(code.to_owned());
+                            tracing::debug!(identity = %seed.identity, %error, "tree fetch failed");
+                            break;
+                        }
+                    }
+                }
+                let fetched = !pages.is_empty();
+                if fetched {
+                    trees.push(TreeFetch {
+                        identity: seed.identity.clone(),
+                        pages,
+                    });
+                }
+                tree_sync.push(TreeSync {
+                    identity: seed.identity.clone(),
+                    next_cursor: cursor,
+                    fetched,
+                    error: tree_error,
+                });
+            }
+
+            // Parent ANN evidence for the nodes just read, capped per poll.
+            let mut parents: HashSet<(i64, i64)> = HashSet::new();
+            for tree in &trees {
+                for page in &tree.pages {
+                    for node in page.value.nodes.iter().flatten() {
+                        if node.parent_index == u32::MAX as i64 || node.parent_tick <= 0 {
+                            continue;
+                        }
+                        parents.insert((node.parent_tick, node.parent_index));
+                    }
+                }
+            }
+            let parent_limit = if self.config.parent_ann_sample == 0 {
+                parents.len()
+            } else {
+                self.config.parent_ann_sample
+            };
+            let mut fetched_parents: HashSet<(i64, i64)> = HashSet::new();
+            for (tick, index) in parents.into_iter().take(parent_limit) {
+                match self.provider.parent_ann(tick, index).await {
+                    Ok(fetched) => {
+                        if fetched_parents.insert((tick, index)) {
+                            parent_anns.push(fetched);
+                        }
+                    }
+                    Err(error) if error.is_unauthorized() => {
+                        note_optional_error(&mut inventory_errors, provider_error_code(&error));
+                        break;
+                    }
+                    Err(error) => {
+                        note_optional_error(&mut inventory_errors, provider_error_code(&error));
+                        tracing::debug!(tick, index, %error, "parent ANN fetch failed");
+                    }
+                }
+            }
+
+            if self.config.receipt_sample > 0 {
+                match self.load_receipt_ids(self.config.receipt_sample).await {
+                    Ok(ids) => {
+                        for dedup_id in ids {
+                            match self.provider.solution(&dedup_id).await {
+                                Ok(fetched) => receipts.push(fetched),
+                                Err(error) => {
+                                    note_optional_error(
+                                        &mut inventory_errors,
+                                        provider_error_code(&error),
+                                    );
+                                    tracing::debug!(%dedup_id, %error, "receipt fetch failed");
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        note_optional_error(&mut inventory_errors, "database_error");
+                        tracing::debug!(%error, "receipt id load failed");
                     }
                 }
             }
@@ -369,6 +576,8 @@ impl IndexerState {
         }
 
         let success = problem.is_none();
+        inventory_errors.sort();
+        inventory_errors.dedup();
         let bundle = PersistBundle {
             context: context_persist,
             assignments: &assignments.value,
@@ -389,6 +598,12 @@ impl IndexerState {
                 .as_ref()
                 .map(|fetched| (&fetched.value, fetched.raw.as_slice())),
             roots: &roots,
+            balances: &balances,
+            computors: computors.as_ref(),
+            trees: &trees,
+            parent_anns: &parent_anns,
+            receipts: &receipts,
+            tree_sync: &tree_sync,
             success,
             error: if success {
                 None
@@ -423,6 +638,11 @@ impl IndexerState {
         snapshot.tenant = Some(assignments.value.tenant.clone());
         snapshot.last_attempt_at = Some(now);
         snapshot.context_etag = context_etag;
+        snapshot.batch_count = batches
+            .as_ref()
+            .and_then(|fetched| fetched.value.batches.as_ref())
+            .map_or(0, |batches| batches.len() as i64);
+        snapshot.inventory_errors = inventory_errors.clone();
         if success {
             snapshot.anchor_tick = anchor_data.as_ref().and_then(|fetched| fetched.value.tick);
             snapshot.last_success_at = Some(now);
@@ -508,6 +728,104 @@ impl IndexerState {
             )))
         })?;
         Ok(Some(StoredContext { value, etag }))
+    }
+
+    async fn load_tree_cursors(
+        &self,
+        epoch: i64,
+        identities: &[String],
+    ) -> Result<HashMap<String, Option<i64>>, sqlx::Error> {
+        if identities.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(
+            "SELECT identity, next_cursor FROM tree_sync WHERE epoch = $1 AND identity = ANY($2)",
+        )
+        .bind(epoch)
+        .bind(identities)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>("identity"),
+                    row.get::<Option<i64>, _>("next_cursor"),
+                )
+            })
+            .collect())
+    }
+
+    async fn load_receipt_ids(&self, limit: usize) -> Result<Vec<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT dedup_id FROM submissions
+             WHERE dedup_id IS NOT NULL
+             ORDER BY updated_at DESC
+             LIMIT $1",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await
+    }
+
+    /// Persisted inventory for the current epoch plus optional-feed errors.
+    pub async fn inventory(&self) -> Result<crate::status::IndexerInventory, sqlx::Error> {
+        let snapshot = self.snapshot();
+        let epoch: Option<i64> = sqlx::query_scalar(
+            "SELECT COALESCE(
+                (SELECT epoch FROM indexer_state WHERE singleton),
+                (SELECT max(epoch) FROM pool_assignments)
+             )",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let epoch = epoch.unwrap_or(0);
+        let assignments = sqlx::query(
+            "SELECT count(*) AS total,
+                    count(*) FILTER (WHERE live) AS live,
+                    count(*) FILTER (WHERE should_mine_for) AS should_mine_for,
+                    count(*) FILTER (WHERE qualified) AS qualified
+               FROM pool_assignments WHERE epoch = $1",
+        )
+        .bind(epoch)
+        .fetch_one(&self.pool)
+        .await?;
+        let balances = sqlx::query(
+            "SELECT count(*) FILTER (WHERE balance_qu IS NOT NULL) AS reported,
+                    COALESCE(sum(balance_qu), 0)::bigint AS total
+               FROM identity_balances WHERE epoch = $1",
+        )
+        .bind(epoch)
+        .fetch_one(&self.pool)
+        .await?;
+        let counts = sqlx::query(
+            "SELECT
+                (SELECT count(*) FROM provider_roots WHERE epoch = $1) AS roots,
+                (SELECT count(*) FROM tree_nodes WHERE epoch = $1) AS tree_nodes,
+                (SELECT count(*) FROM parent_anns WHERE epoch = $1) AS parent_anns,
+                (SELECT count(*) FROM computors WHERE epoch = $1) AS computors",
+        )
+        .bind(epoch)
+        .fetch_one(&self.pool)
+        .await?;
+        let assignment_total: i64 = assignments.get("total");
+        let reported: i64 = balances.get("reported");
+        Ok(crate::status::IndexerInventory {
+            epoch,
+            assignments: assignment_total,
+            live: assignments.get("live"),
+            should_mine_for: assignments.get("should_mine_for"),
+            qualified: assignments.get("qualified"),
+            balances_reported: reported,
+            balances_missing: (assignment_total - reported).max(0),
+            total_balance_qu: balances.get("total"),
+            roots_indexed: counts.get("roots"),
+            tree_nodes: counts.get("tree_nodes"),
+            parent_anns: counts.get("parent_anns"),
+            computor_count: counts.get("computors"),
+            batch_count: snapshot.batch_count,
+            last_errors: snapshot.inventory_errors,
+        })
     }
 
     async fn persist(&self, bundle: PersistBundle<'_>) -> Result<(), sqlx::Error> {
@@ -757,7 +1075,7 @@ async fn persist_bundle(
                 base_hour = EXCLUDED.base_hour,
                 shift_limit = EXCLUDED.shift_limit,
                 targets = EXCLUDED.targets,
-                data_hash = EXCLUDED.data_hash,
+                data_hash = COALESCE(EXCLUDED.data_hash, task_data.data_hash),
                 payload_hash = EXCLUDED.payload_hash,
                 raw = EXCLUDED.raw,
                 raw_bytes = EXCLUDED.raw_bytes,
@@ -855,6 +1173,207 @@ async fn persist_bundle(
         .await?;
     }
 
+    for fetched in bundle.balances {
+        let balance = &fetched.value;
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fetched.raw).unwrap_or(serde_json::Value::Null);
+        sqlx::query(
+            "INSERT INTO identity_balances (
+                epoch, identity, balance_qu, deposit_qu, source, raw, raw_sha256, fetched_at
+             ) VALUES ($1,$2,$3,NULL,'provider',$4,$5,now())
+             ON CONFLICT (epoch, identity) DO UPDATE SET
+                balance_qu = EXCLUDED.balance_qu,
+                deposit_qu = COALESCE(EXCLUDED.deposit_qu, identity_balances.deposit_qu),
+                source = EXCLUDED.source,
+                raw = EXCLUDED.raw,
+                raw_sha256 = EXCLUDED.raw_sha256,
+                fetched_at = now()",
+        )
+        .bind(balance.epoch)
+        .bind(&balance.identity)
+        .bind(balance.balance)
+        .bind(raw)
+        .bind(sha256_hex(&fetched.raw))
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    if let Some(fetched) = bundle.computors {
+        let mine = &fetched.value;
+        let identities = mine.identities.as_deref().unwrap_or_default();
+        let ids: Vec<String> = identities
+            .iter()
+            .map(|identity| identity.identity.clone())
+            .collect();
+        sqlx::query("DELETE FROM computors WHERE epoch = $1 AND identity <> ALL($2)")
+            .bind(mine.epoch)
+            .bind(&ids)
+            .execute(&mut **tx)
+            .await?;
+        for identity in identities {
+            let raw = serde_json::to_value(identity).unwrap_or(serde_json::Value::Null);
+            sqlx::query(
+                "INSERT INTO computors (epoch, identity, seat_index, raw, fetched_at)
+                 VALUES ($1,$2,NULL,$3,now())
+                 ON CONFLICT (epoch, identity) DO UPDATE SET
+                    seat_index = EXCLUDED.seat_index,
+                    raw = EXCLUDED.raw,
+                    fetched_at = now()",
+            )
+            .bind(mine.epoch)
+            .bind(&identity.identity)
+            .bind(raw)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+
+    for tree in bundle.trees {
+        for page in &tree.pages {
+            let epoch = page.value.epoch;
+            for node in page.value.nodes.iter().flatten() {
+                let raw = serde_json::to_value(node).unwrap_or(serde_json::Value::Null);
+                let raw_bytes = serde_json::to_vec(node).unwrap_or_else(|_| Vec::new());
+                sqlx::query(
+                    "INSERT INTO tree_nodes (
+                        epoch, identity, self_tick, self_index, parent_tick, parent_index,
+                        anchor_tick, depth, score, shift, child_count, nonce,
+                        raw, raw_bytes, raw_sha256, fetched_at
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,now())
+                     ON CONFLICT (epoch, identity, self_tick, self_index) DO UPDATE SET
+                        parent_tick = EXCLUDED.parent_tick,
+                        parent_index = EXCLUDED.parent_index,
+                        anchor_tick = EXCLUDED.anchor_tick,
+                        depth = EXCLUDED.depth,
+                        score = EXCLUDED.score,
+                        shift = EXCLUDED.shift,
+                        child_count = EXCLUDED.child_count,
+                        nonce = EXCLUDED.nonce,
+                        raw = EXCLUDED.raw,
+                        raw_bytes = EXCLUDED.raw_bytes,
+                        raw_sha256 = EXCLUDED.raw_sha256,
+                        fetched_at = now()",
+                )
+                .bind(epoch)
+                .bind(&tree.identity)
+                .bind(node.self_tick)
+                .bind(node.self_index)
+                .bind(node.parent_tick)
+                .bind(node.parent_index)
+                .bind(node.anchor_tick)
+                .bind(node.depth)
+                .bind(node.score)
+                .bind(node.shift)
+                .bind(node.child_count)
+                .bind(&node.nonce)
+                .bind(raw)
+                .bind(&raw_bytes)
+                .bind(sha256_hex(&raw_bytes))
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+    }
+
+    for fetched in bundle.parent_anns {
+        let ann = &fetched.value;
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fetched.raw).unwrap_or(serde_json::Value::Null);
+        let ann_sha256 = ann
+            .ann_hex
+            .as_deref()
+            .and_then(decode_hex)
+            .map(|bytes| sha256_hex(&bytes));
+        sqlx::query(
+            "INSERT INTO parent_anns (
+                epoch, tick, index, status, ann_bytes, ann_sha256, ann_hex,
+                raw_sha256, raw_bytes, raw, fetched_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,now())
+             ON CONFLICT (epoch, tick, index) DO UPDATE SET
+                status = EXCLUDED.status,
+                ann_bytes = EXCLUDED.ann_bytes,
+                ann_sha256 = EXCLUDED.ann_sha256,
+                ann_hex = EXCLUDED.ann_hex,
+                raw_sha256 = EXCLUDED.raw_sha256,
+                raw_bytes = EXCLUDED.raw_bytes,
+                raw = EXCLUDED.raw,
+                fetched_at = now()",
+        )
+        .bind(ann.epoch)
+        .bind(ann.parent_tick)
+        .bind(ann.parent_index)
+        .bind(&ann.status)
+        .bind(ann.ann_bytes)
+        .bind(ann_sha256)
+        .bind(&ann.ann_hex)
+        .bind(sha256_hex(&fetched.raw))
+        .bind(&fetched.raw)
+        .bind(raw)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    for sync in bundle.tree_sync {
+        sqlx::query(
+            "INSERT INTO tree_sync (
+                epoch, identity, next_cursor, last_success_at, last_error
+             ) VALUES ($1,$2,$3,CASE WHEN $4 THEN now() ELSE NULL END,$5)
+             ON CONFLICT (epoch, identity) DO UPDATE SET
+                next_cursor = EXCLUDED.next_cursor,
+                last_success_at = CASE
+                    WHEN $4 THEN now() ELSE tree_sync.last_success_at END,
+                last_error = EXCLUDED.last_error",
+        )
+        .bind(epoch)
+        .bind(&sync.identity)
+        .bind(sync.next_cursor)
+        .bind(sync.fetched)
+        .bind(&sync.error)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    for fetched in bundle.receipts {
+        let solution = &fetched.value;
+        let raw: serde_json::Value =
+            serde_json::from_slice(&fetched.raw).unwrap_or(serde_json::Value::Null);
+        let onchain = serde_json::to_value(&solution.onchain).unwrap_or(serde_json::Value::Null);
+        sqlx::query(
+            "INSERT INTO solution_receipts (
+                dedup_id, epoch, identity, status, nonce, computed_score,
+                computed_shift, reject_reason, onchain, raw, raw_bytes,
+                raw_sha256, fetched_at
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now())
+             ON CONFLICT (dedup_id) DO UPDATE SET
+                epoch = EXCLUDED.epoch,
+                identity = EXCLUDED.identity,
+                status = EXCLUDED.status,
+                nonce = EXCLUDED.nonce,
+                computed_score = EXCLUDED.computed_score,
+                computed_shift = EXCLUDED.computed_shift,
+                reject_reason = EXCLUDED.reject_reason,
+                onchain = EXCLUDED.onchain,
+                raw = EXCLUDED.raw,
+                raw_bytes = EXCLUDED.raw_bytes,
+                raw_sha256 = EXCLUDED.raw_sha256,
+                fetched_at = now()",
+        )
+        .bind(&solution.dedup_id)
+        .bind(solution.epoch)
+        .bind(&solution.identity)
+        .bind(&solution.status)
+        .bind(&solution.nonce)
+        .bind(solution.computed_score)
+        .bind(solution.computed_shift)
+        .bind(&solution.reject_reason)
+        .bind(onchain)
+        .bind(raw)
+        .bind(&fetched.raw)
+        .bind(sha256_hex(&fetched.raw))
+        .execute(&mut **tx)
+        .await?;
+    }
+
     let (next_epoch, next_tick) = if bundle.success {
         (Some(epoch), context.map(|context| context.value.tick))
     } else {
@@ -933,20 +1452,33 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Record an optional-feed failure as a stable code, bounded for the status
+/// endpoint. Optional feeds never change readiness.
+fn note_optional_error(errors: &mut Vec<String>, code: &'static str) {
+    if errors.len() < 10 && !errors.iter().any(|existing| existing == code) {
+        errors.push(code.to_owned());
+    }
+}
+
+/// Stable, sanitized error code for a provider failure.
+fn provider_error_code(provider: &ProviderError) -> &'static str {
+    match provider {
+        ProviderError::Unauthorized => "provider_unauthorized",
+        ProviderError::Forbidden(_) => "provider_forbidden",
+        ProviderError::Status { status: 429, .. } => "provider_rate_limited",
+        ProviderError::Status { status, .. } if *status >= 500 => "provider_unavailable",
+        ProviderError::Status { .. } => "provider_rejected",
+        ProviderError::Decode(_) => "provider_malformed_json",
+        ProviderError::Transport(_) => "provider_transport",
+        ProviderError::Config(_) => "provider_config",
+        ProviderError::InvalidArgument(_) => "provider_invalid_argument",
+    }
+}
+
 /// Stable, sanitized error code for status and the DB cursor.
 fn error_code(error: &PollFailure) -> &'static str {
     match error {
-        PollFailure::Provider(provider) => match provider {
-            ProviderError::Unauthorized => "provider_unauthorized",
-            ProviderError::Forbidden(_) => "provider_forbidden",
-            ProviderError::Status { status: 429, .. } => "provider_rate_limited",
-            ProviderError::Status { status, .. } if *status >= 500 => "provider_unavailable",
-            ProviderError::Status { .. } => "provider_rejected",
-            ProviderError::Decode(_) => "provider_malformed_json",
-            ProviderError::Transport(_) => "provider_transport",
-            ProviderError::Config(_) => "provider_config",
-            ProviderError::InvalidArgument(_) => "provider_invalid_argument",
-        },
+        PollFailure::Provider(provider) => provider_error_code(provider),
         PollFailure::Database(_) => "database_error",
         PollFailure::Incomplete(_) => "context_incomplete",
     }
@@ -988,9 +1520,19 @@ fn sanitized_failure(error: &PollFailure) -> String {
 pub fn router(state: IndexerState) -> Router {
     Router::new()
         .route("/v1/indexer/status", get(status_handler))
+        .route("/v1/indexer/inventory", get(inventory_handler))
         .with_state(state)
 }
 
 async fn status_handler(State(state): State<IndexerState>) -> Json<crate::status::IndexerStatus> {
     Json(state.status())
+}
+
+async fn inventory_handler(
+    State(state): State<IndexerState>,
+) -> Result<Json<crate::status::IndexerInventory>, StatusCode> {
+    state.inventory().await.map(Json).map_err(|error| {
+        tracing::warn!(%error, "failed to read indexer inventory");
+        StatusCode::SERVICE_UNAVAILABLE
+    })
 }

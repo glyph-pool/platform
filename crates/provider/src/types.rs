@@ -289,6 +289,86 @@ pub struct PredictionIdentity {
     pub updated_at: Option<String>,
 }
 
+/// `GET /v1/ant/balance/{identity}` — spectrum balance of a hosted identity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Balance {
+    pub identity: String,
+    pub epoch: i64,
+    /// Tick the balance was read at.
+    pub tick: i64,
+    /// Spectrum balance in qus.
+    pub balance: i64,
+    /// False when the identity has no spectrum entry (balance 0).
+    pub found: bool,
+}
+
+/// `GET /computors/mine` — every identity with stage and liveness.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputorMine {
+    pub partner: String,
+    #[serde(default)]
+    pub pools: Option<Vec<String>>,
+    pub epoch: i64,
+    pub qualified_indexed: bool,
+    pub count: i64,
+    #[serde(default)]
+    pub identities: Option<Vec<PartnerId>>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// One identity in the computor feed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartnerId {
+    pub identity: String,
+    pub pool: String,
+    /// `issued` | `hosted` | `archived`.
+    pub stage: String,
+    #[serde(default)]
+    pub node: Option<String>,
+    pub live: bool,
+    pub qualified: bool,
+    pub inscribed_this_epoch: i64,
+    #[serde(default)]
+    pub issued_at: Option<String>,
+}
+
+/// `GET /v1/ids/batches` — batches minted or claimed this epoch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdsBatches {
+    pub partner: String,
+    pub epoch: i64,
+    #[serde(default)]
+    pub batches: Option<Vec<IdsBatch>>,
+}
+
+/// One batch summary from `GET /v1/ids/batches`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdsBatch {
+    pub label: String,
+    pub added_at: String,
+    pub ids: i64,
+    pub issued: i64,
+    pub entered: i64,
+    pub archived: i64,
+}
+
+/// `GET /v1/ids/batches/{label}` — one batch's public identities.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdsBatchIdentities {
+    pub partner: String,
+    pub label: String,
+    pub count: i64,
+    #[serde(default)]
+    pub identities: Option<Vec<String>>,
+}
+
 /// `GET /v1/status` — which provider mode answered.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

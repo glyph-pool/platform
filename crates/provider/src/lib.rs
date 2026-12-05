@@ -31,6 +31,9 @@ const TREE_PATH: &str = "v1/ant/tree";
 const PARENTS_PATH: &str = "v1/ant/parents";
 const SOLUTIONS_PATH: &str = "v1/ant/solutions";
 const PREDICTION_IDENTITIES_PATH: &str = "v1/ant/prediction/identities";
+const BALANCE_PATH: &str = "v1/ant/balance";
+const COMPUTORS_MINE_PATH: &str = "computors/mine";
+const IDS_BATCHES_PATH: &str = "v1/ids/batches";
 const STATUS_PATH: &str = "v1/status";
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -337,6 +340,33 @@ impl ProviderClient {
         .await
     }
 
+    /// `GET /v1/ant/balance/{identity}`.
+    pub async fn balance(&self, identity: &str) -> Result<Fetched<Balance>, ProviderError> {
+        let identity = valid_identity(identity)?;
+        self.get_typed(&format!("{BALANCE_PATH}/{identity}"), &[])
+            .await
+    }
+
+    /// `GET /computors/mine` — stage and liveness for every identity.
+    pub async fn computors_mine(&self) -> Result<Fetched<ComputorMine>, ProviderError> {
+        self.get_typed(COMPUTORS_MINE_PATH, &[]).await
+    }
+
+    /// `GET /v1/ids/batches` — batches minted or claimed this epoch.
+    pub async fn ids_batches(&self) -> Result<Fetched<IdsBatches>, ProviderError> {
+        self.get_typed(IDS_BATCHES_PATH, &[]).await
+    }
+
+    /// `GET /v1/ids/batches/{label}` — one batch's public identities.
+    pub async fn ids_batch(
+        &self,
+        label: &str,
+    ) -> Result<Fetched<IdsBatchIdentities>, ProviderError> {
+        let label = valid_batch_label(label)?;
+        self.get_typed(&format!("{IDS_BATCHES_PATH}/{label}"), &[])
+            .await
+    }
+
     /// `GET /v1/ant/solutions/{dedupId}`.
     pub async fn solution(&self, dedup_id: &str) -> Result<Fetched<Solution>, ProviderError> {
         let dedup_id = valid_dedup_id(dedup_id)?;
@@ -592,4 +622,31 @@ fn valid_dedup_id(dedup_id: &str) -> Result<&str, ProviderError> {
             "dedup id must be URL-safe".to_owned(),
         ))
     }
+}
+
+/// Validate and percent-encode a batch label as one path segment. Labels are
+/// provider-owned strings, so anything except control characters is accepted
+/// and encoded; `.` and `..` are refused because they are path navigation.
+fn valid_batch_label(label: &str) -> Result<String, ProviderError> {
+    let label = label.trim();
+    let valid = !label.is_empty()
+        && label.len() <= 200
+        && label != "."
+        && label != ".."
+        && !label.chars().any(char::is_control);
+    if !valid {
+        return Err(ProviderError::InvalidArgument(
+            "batch label must be 1-200 non-control characters".to_owned(),
+        ));
+    }
+    let mut encoded = String::with_capacity(label.len());
+    for byte in label.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    Ok(encoded)
 }

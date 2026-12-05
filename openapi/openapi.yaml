@@ -4,12 +4,14 @@ info:
   version: 0.1.0
   description: |
     Gateway contract. With `SCHEDULER_URL`/`SCHEDULER_TOKEN` set, lease pulls
-    are delegated to the internal scheduler and persisted in
-    `dry_run_leases`; without them the in-memory demo lease path applies
-    (worker tokens are demo-only). The pool summary switches to `mode: live`
-    only when the provider indexer has a fresh persisted snapshot; the
-    indexer status endpoint lives on the indexer service (same path,
-    separate port).
+    are delegated to the internal scheduler and persisted in the canonical
+    `leases` table; without them the in-memory demo lease path applies only
+    when no database is configured (worker tokens are demo-only then). With a
+    database, worker tokens are stored as SHA-256 hashes and the summary
+    counters come from `workers`/`leases`/`candidates`. The pool summary
+    switches to `mode: live` only when the provider indexer has a fresh
+    persisted snapshot; the indexer status endpoint lives on the indexer
+    service (same path, separate port).
 servers:
   - url: http://localhost:8080
     description: Local gateway
@@ -69,7 +71,7 @@ paths:
     post:
       tags: [workers]
       operationId: registerWorker
-      summary: Register a mining worker and receive a demo bearer token
+      summary: Register a mining worker and receive a bearer token
       requestBody:
         required: true
         content:
@@ -91,9 +93,10 @@ paths:
       operationId: pullLease
       summary: Pull a lease of nonce work
       description: |
-        Delegates to the internal scheduler when configured and returns the
-        persisted task-bearing lease; otherwise issues an in-memory demo
-        lease (only when demo leases are enabled).
+        Delegates to the internal scheduler when configured, persists the
+        task-bearing lease in the canonical `leases` table, and returns the
+        stored task. Without a database the in-memory demo lease path applies
+        only when demo leases are enabled.
       security:
         - bearerAuth: []
       requestBody:
@@ -241,6 +244,26 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IndexerStatus'
+  /v1/indexer/inventory:
+    get:
+      tags: [indexer]
+      operationId: getIndexerInventory
+      summary: Read-only identity inventory status (served by the indexer service)
+      description: |
+        Served by the indexer binary, not the gateway. Counts come from the
+        persisted index for the current epoch. Optional provider feeds
+        (balances, computors, batches, trees, receipts) never change
+        readiness; their last failures appear as stable sanitized codes in
+        `last_errors`.
+      responses:
+        '200':
+          description: Indexer inventory
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IndexerInventory'
+        '503':
+          description: The index is not readable
   /v1/governance/proposals:
     get:
       tags: [governance]
@@ -535,11 +558,12 @@ components:
           description: Age of the indexed snapshot in seconds.
         counters_source:
           type: string
-          enum: [in_memory_demo, not_indexed]
+          enum: [in_memory_demo, database]
           description: |
             Provenance of `workers_online`/`leases_active`/
-            `candidates_verified`. `in_memory_demo` only in demo mode;
-            live/stale summaries use `not_indexed` and report 0.
+            `candidates_verified`. `in_memory_demo` only when the gateway runs
+            without a database; `database` means the canonical
+            `workers`/`leases`/`candidates` tables.
         epoch:
           type: integer
           format: int64
@@ -552,20 +576,20 @@ components:
           type: integer
           format: int64
           description: |
-            Demo mode: in-memory workers. Live mode: 0 until worker accounting
-            is DB-backed; demo counters are never mixed into a live summary.
+            Active workers: canonical `workers.status = 'active'` with a
+            database, otherwise in-memory demo workers.
         leases_active:
           type: integer
           format: int64
           description: |
-            Demo mode: in-memory unexpired leases. Live mode: 0 until lease
-            accounting is DB-backed.
+            Canonical `leases` for the summary epoch that have not expired, or
+            in-memory demo leases without a database.
         candidates_verified:
           type: integer
           format: int64
           description: |
-            Demo mode: in-memory accepted candidates. Live mode: 0 until
-            candidate accounting is DB-backed.
+            Canonical `candidates` with status `accepted` for the summary
+            epoch, or in-memory demo candidates without a database.
         seats:
           $ref: '#/components/schemas/Seats'
         fees:
@@ -657,6 +681,76 @@ components:
         source:
           type: string
           example: provider
+    IndexerInventory:
+      type: object
+      required:
+        - epoch
+        - assignments
+        - live
+        - should_mine_for
+        - qualified
+        - balances_reported
+        - balances_missing
+        - total_balance_qu
+        - roots_indexed
+        - tree_nodes
+        - parent_anns
+        - computor_count
+        - batch_count
+        - last_errors
+      properties:
+        epoch:
+          type: integer
+          format: int64
+          description: Epoch whose persisted index these counts describe.
+        assignments:
+          type: integer
+          format: int64
+        live:
+          type: integer
+          format: int64
+        should_mine_for:
+          type: integer
+          format: int64
+        qualified:
+          type: integer
+          format: int64
+        balances_reported:
+          type: integer
+          format: int64
+          description: Assignments with a persisted identity balance for the epoch.
+        balances_missing:
+          type: integer
+          format: int64
+          description: Assignments with no persisted balance yet.
+        total_balance_qu:
+          type: integer
+          format: int64
+          description: Sum of persisted balances in qus.
+        roots_indexed:
+          type: integer
+          format: int64
+        tree_nodes:
+          type: integer
+          format: int64
+        parent_anns:
+          type: integer
+          format: int64
+        computor_count:
+          type: integer
+          format: int64
+        batch_count:
+          type: integer
+          format: int64
+          description: Batch summaries returned by the last successful poll.
+        last_errors:
+          type: array
+          description: |
+            Stable sanitized codes for optional feeds that failed last poll,
+            such as `provider_transport` or `provider_rejected`. Never prose,
+            identities or tokens.
+          items:
+            type: string
     Seats:
       type: object
       required: [target, active]

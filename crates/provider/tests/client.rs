@@ -257,3 +257,134 @@ async fn token_is_redacted_in_debug_output() {
     let client = ProviderClient::new(config).unwrap();
     assert!(!format!("{client:?}").contains("super-secret-token"));
 }
+
+#[tokio::test]
+async fn balance_reads_the_documented_path_and_preserves_raw() {
+    let server = MockServer::start().await;
+    let body = json!({
+        "identity": identity('A'),
+        "epoch": 242,
+        "tick": 92_900_000,
+        "balance": 3_000_000,
+        "found": true
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/v1/ant/balance/{}", identity('A'))))
+        .and(header("authorization", "Bearer tok"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body.clone()))
+        .mount(&server)
+        .await;
+
+    let fetched = client(&server, Some("tok"))
+        .balance(&identity('A'))
+        .await
+        .unwrap();
+    assert_eq!(fetched.value.epoch, 242);
+    assert_eq!(fetched.value.balance, 3_000_000);
+    assert!(fetched.value.found);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fetched.raw).unwrap(),
+        body
+    );
+}
+
+#[tokio::test]
+async fn computors_and_batches_decode_the_inventory_feeds() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/computors/mine"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "partner": "tenant-a",
+            "pools": ["tenant-a"],
+            "epoch": 242,
+            "qualifiedIndexed": true,
+            "count": 1,
+            "identities": [{
+                "identity": identity('A'),
+                "pool": "tenant-a",
+                "stage": "hosted",
+                "node": "leaf-a",
+                "live": true,
+                "qualified": true,
+                "inscribedThisEpoch": 2,
+                "issuedAt": "2026-12-01T00:00:00Z"
+            }],
+            "note": "ok"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/ids/batches"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "partner": "tenant-a",
+            "epoch": 242,
+            "batches": [{
+                "label": "batch one",
+                "addedAt": "2026-12-01T00:00:00Z",
+                "ids": 180,
+                "issued": 0,
+                "entered": 180,
+                "archived": 0
+            }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/ids/batches/batch%20one"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "partner": "tenant-a",
+            "label": "batch one",
+            "count": 1,
+            "identities": [identity('A')]
+        })))
+        .mount(&server)
+        .await;
+
+    let mine = client(&server, Some("tok")).computors_mine().await.unwrap();
+    assert_eq!(mine.value.count, 1);
+    let ids = mine.value.identities.unwrap();
+    assert_eq!(ids[0].stage, "hosted");
+    assert!(ids[0].live);
+
+    let batches = client(&server, Some("tok")).ids_batches().await.unwrap();
+    assert_eq!(batches.value.batches.unwrap()[0].ids, 180);
+
+    let batch = client(&server, Some("tok"))
+        .ids_batch("batch one")
+        .await
+        .unwrap();
+    assert_eq!(batch.value.label, "batch one");
+    assert_eq!(batch.value.identities.unwrap(), vec![identity('A')]);
+}
+
+#[tokio::test]
+async fn identity_and_batch_paths_are_validated_before_any_request() {
+    let server = MockServer::start().await;
+    let client = client(&server, Some("tok"));
+
+    for bad in ["short", "../escape", &format!("{}/extra", identity('A'))] {
+        let error = client.balance(bad).await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::InvalidArgument(_)),
+            "identity {bad:?} gave {error:?}"
+        );
+    }
+    for bad in ["", ".", ".."] {
+        let error = client.ids_batch(bad).await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::InvalidArgument(_)),
+            "label {bad:?} gave {error:?}"
+        );
+    }
+    for bad in ["", "has/slash", "space here", "x".repeat(65).as_str()] {
+        let error = client.solution(bad).await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::InvalidArgument(_)),
+            "dedup {bad:?} gave {error:?}"
+        );
+    }
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "invalid paths must not reach the provider"
+    );
+}

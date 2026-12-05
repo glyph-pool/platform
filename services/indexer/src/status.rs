@@ -30,6 +30,29 @@ pub struct IndexerStatus {
     pub source: String,
 }
 
+/// Response body of `GET /v1/indexer/inventory`.
+///
+/// Counts are read from the persisted index for the current epoch. Optional
+/// provider feeds never decide readiness; their failures surface here as
+/// stable codes instead of prose.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct IndexerInventory {
+    pub epoch: i64,
+    pub assignments: i64,
+    pub live: i64,
+    pub should_mine_for: i64,
+    pub qualified: i64,
+    pub balances_reported: i64,
+    pub balances_missing: i64,
+    pub total_balance_qu: i64,
+    pub roots_indexed: i64,
+    pub tree_nodes: i64,
+    pub parent_anns: i64,
+    pub computor_count: i64,
+    pub batch_count: i64,
+    pub last_errors: Vec<String>,
+}
+
 /// Mutable in-process view, guarded by a lock in the indexer.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
@@ -56,6 +79,10 @@ pub struct Snapshot {
     /// True once a complete context + assignment snapshot has been persisted.
     pub complete: bool,
     pub context_etag: Option<String>,
+    /// Number of batch summaries returned by the last successful poll.
+    pub batch_count: i64,
+    /// Stable codes for optional inventory feeds that failed last poll.
+    pub inventory_errors: Vec<String>,
 }
 
 impl Snapshot {
