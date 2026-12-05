@@ -1,4 +1,5 @@
-//! Public HTTP surface of the governance service.
+//! Public HTTP surface of the governance service. Ballots are advisory; no
+//! on-chain vote instruction is produced here.
 
 use axum::{
     extract::{Path, State},
