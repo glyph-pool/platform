@@ -24,7 +24,7 @@ RUN apt-get update \
     && groupadd --system abyss \
     && useradd --system --gid abyss --uid 10001 --home-dir /app abyss
 
-COPY --from=builder /out/ /usr/local/bin/
+COPY --from=builder /out/ /app/
 COPY migrations /app/migrations
 COPY migrate.sh /app/migrate.sh
 RUN chmod 0755 /app/migrate.sh
@@ -35,4 +35,4 @@ USER abyss
 ENV PORT=8080
 EXPOSE 8080
 
-CMD ["gateway"]
+CMD ["/app/gateway"]

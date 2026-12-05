@@ -116,8 +116,9 @@ docker run --rm -p 8080:8080 abysspool/platform
 ```
 
 The image builds all binaries with `cargo build --release --locked`, runs as
-the non-root `abyss` user, includes `ca-certificates`, `postgresql-client`,
-`migrations/` and `migrate.sh`, and defaults to the gateway.
+the non-root `abyss` user, and places all eight binaries in `/app/` (default
+command `/app/gateway`). It includes `ca-certificates`, `postgresql-client`,
+`/app/migrations` and `/app/migrate.sh`.
 
 ## Checks
 
