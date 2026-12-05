@@ -763,8 +763,8 @@ mod database {
             .and(path("/v1/verify"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "status": "accepted",
-                "reason": "S_OK",
-                "admissible": true
+                "admissible": true,
+                "reason": "S_OK"
             })))
             .expect(1)
             .mount(&verifier)
@@ -881,6 +881,7 @@ mod database {
             .and(path("/v1/verify"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "status": "accepted",
+                "admissible": true,
                 "reason": "S_OK"
             })))
             .expect(1)
