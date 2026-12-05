@@ -372,6 +372,11 @@ impl SchedulerState {
 
     /// Set the number of nonces a lease authorises. The worker may pick any
     /// offset in `[0, nonce_count)` from the base nonce.
+    pub fn with_parent_nonce_count(mut self, parent_nonce_count: u64) -> Self {
+        self.parent_nonce_count = parent_nonce_count.clamp(1, 8192);
+        self
+    }
+
     pub fn with_nonce_count(mut self, nonce_count: u64) -> Self {
         self.nonce_count = nonce_count.clamp(1, 8192);
         self.parent_nonce_count = self.nonce_count;
