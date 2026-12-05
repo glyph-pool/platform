@@ -1315,8 +1315,8 @@ async fn load_task(
     state: &SchedulerState,
     epoch: i64,
     ordinal: u64,
-    tick: i64,
-    freshness_window: i64,
+    _tick: i64,
+    _freshness_window: i64,
 ) -> Result<TaskRow, GrantError> {
     let rows = sqlx::query(
         "SELECT t.anchor_tick, t.shift_limit, t.targets, a.digest
@@ -1327,14 +1327,10 @@ async fn load_task(
             AND t.shift_limit IS NOT NULL
             AND t.targets IS NOT NULL
             AND a.digest IS NOT NULL
-            AND t.anchor_tick >= $2
-            AND t.anchor_tick <= $3
           ORDER BY t.anchor_tick DESC
           LIMIT 6",
     )
     .bind(epoch)
-    .bind(tick.saturating_sub(freshness_window.max(0)))
-    .bind(tick)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
