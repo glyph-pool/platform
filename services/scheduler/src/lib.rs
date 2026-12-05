@@ -67,6 +67,7 @@ pub struct SchedulerConfig {
     pub parent_nonce_count: u64,
     pub nonce_l: Option<u8>,
     pub nonce_k: Option<u8>,
+    pub randomize_nonce: bool,
     pub lease_ttl_ticks: i64,
     pub seat_mode: SeatMode,
     pub explore_percent: u8,
@@ -119,6 +120,12 @@ impl SchedulerConfig {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .and_then(|value| value.parse::<u8>().ok());
+        // Qiner's ant miner draws L/K per canonical nonce. A lease fixes the
+        // nonce prefix, so the pool varies them per lease instead of pinning
+        // every walk to the greedy L=lMin/K=0 corner.
+        let randomize_nonce = env::var("SCHEDULER_NONCE_PROFILE")
+            .ok()
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("random"));
         let lease_ttl_ticks = env::var("LEASE_TTL_TICKS")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -149,6 +156,7 @@ impl SchedulerConfig {
             parent_nonce_count,
             nonce_l,
             nonce_k,
+            randomize_nonce,
             lease_ttl_ticks,
             seat_mode,
             explore_percent,
@@ -167,6 +175,7 @@ pub struct SchedulerState {
     parent_nonce_count: u64,
     nonce_l: Option<u8>,
     nonce_k: Option<u8>,
+    randomize_nonce: bool,
     lease_ttl_ticks: i64,
     draining: bool,
     seat_mode: SeatMode,
@@ -194,6 +203,7 @@ impl SchedulerState {
             parent_nonce_count: 1,
             nonce_l: None,
             nonce_k: None,
+            randomize_nonce: false,
             lease_ttl_ticks: LEASE_TTL_TICKS,
             draining: std::env::var("SCHEDULER_DRAIN")
                 .ok()
@@ -703,14 +713,29 @@ async fn select_lease(
     // changing candidate identity. The defaults preserve the provider rules;
     // operators can set a non-greedy explore profile (for example L=3, K=64)
     // once benchmarked on the live task.
-    let lease_l = state
-        .nonce_l
-        .map(|value| value.clamp(l_min as u8, l_max as u8))
-        .unwrap_or(l_min as u8);
-    let lease_k = state
-        .nonce_k
-        .map(|value| value.clamp(k_min as u8, k_max as u8))
-        .unwrap_or(if parent.is_some() { k as u8 } else { 0 });
+    let (lease_l, lease_k) = if state.randomize_nonce {
+        random_nonce_knobs(
+            worker_id,
+            &lease_id,
+            ordinal,
+            context.epoch,
+            l_min as u8,
+            l_max as u8,
+            k_min as u8,
+            k_max as u8,
+        )
+    } else {
+        (
+            state
+                .nonce_l
+                .map(|value| value.clamp(l_min as u8, l_max as u8))
+                .unwrap_or(l_min as u8),
+            state
+                .nonce_k
+                .map(|value| value.clamp(k_min as u8, k_max as u8))
+                .unwrap_or(if parent.is_some() { k as u8 } else { 0 }),
+        )
+    };
     let nonce = canonical_nonce(
         worker_id,
         &lease_id,
@@ -1145,6 +1170,33 @@ fn max_children_per_parent(raw: &Value) -> i64 {
         .and_then(Value::as_i64)
         .filter(|value| *value > 0)
         .unwrap_or(0)
+}
+
+/// Choose L/K from the live ranges. L and K are excluded from the walk seed,
+/// so this diversifies the anti-attractor without changing candidate identity.
+#[allow(clippy::too_many_arguments)]
+fn random_nonce_knobs(
+    worker_id: &str,
+    lease_id: &str,
+    ordinal: u64,
+    epoch: i64,
+    l_min: u8,
+    l_max: u8,
+    k_min: u8,
+    k_max: u8,
+) -> (u8, u8) {
+    let mut hasher = Sha256::new();
+    hasher.update(worker_id.as_bytes());
+    hasher.update(b"|nonce|");
+    hasher.update(lease_id.as_bytes());
+    hasher.update(ordinal.to_be_bytes());
+    hasher.update(epoch.to_be_bytes());
+    let digest = hasher.finalize();
+    let l_span = (l_max.saturating_sub(l_min) as u16) + 1;
+    let k_span = (k_max.saturating_sub(k_min) as u16) + 1;
+    let l_pick = u16::from_be_bytes([digest[0], digest[1]]) % l_span;
+    let k_pick = u16::from_be_bytes([digest[2], digest[3]]) % k_span;
+    (l_min + l_pick as u8, k_min + k_pick as u8)
 }
 
 /// Canonical nonce bytes: algo 1, mode 2 + L, K, then 29 hash bytes.
