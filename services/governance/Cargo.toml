@@ -3,7 +3,11 @@ name = "glyph-pool-governance"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Glyph Pool governance service (scaffold)"
+description = "Glyph Pool read-only governance ingester (GQMPROP and CCF)"
+
+[lib]
+name = "glyph_pool_governance"
+path = "src/lib.rs"
 
 [[bin]]
 name = "governance"
@@ -13,5 +17,19 @@ path = "src/main.rs"
 glyph-pool-common.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+url.workspace = true
+http-body-util.workspace = true
+tower.workspace = true
+wiremock.workspace = true
