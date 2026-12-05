@@ -228,7 +228,7 @@ struct ContextRow {
 
 async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, GrantError> {
     let context = load_context(state).await?;
-    let (identity, public_key) = load_identity(state, context.epoch).await?;
+    let (identity, public_key) = load_identity(state, context.epoch, context.tick).await?;
     let task = load_task(state, context.epoch).await?;
     let anchor_tick = task.anchor_tick;
     let shift_limit = task.shift_limit;
@@ -328,6 +328,7 @@ async fn load_context(state: &SchedulerState) -> Result<ContextRow, GrantError> 
 async fn load_identity(
     state: &SchedulerState,
     epoch: i64,
+    tick: i64,
 ) -> Result<(String, [u8; 32]), GrantError> {
     let rows = sqlx::query(
         "SELECT a.identity, a.public_key
@@ -339,10 +340,18 @@ async fn load_identity(
             AND a.should_mine_for
             AND a.public_key IS NOT NULL
             AND r.ann_hex IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM leases l
+                 WHERE l.epoch = a.epoch
+                   AND l.identity = a.identity
+                   AND l.status IN ('issued', 'active', 'submitted', 'settled')
+                   AND l.expires_at_tick > $2
+            )
           ORDER BY a.qualified DESC, a.priority DESC, a.identity
           LIMIT 16",
     )
     .bind(epoch)
+    .bind(tick)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
