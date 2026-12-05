@@ -60,6 +60,7 @@ struct MetricsInner {
     started: Instant,
     ready: AtomicBool,
     counters: RwLock<BTreeMap<String, Arc<AtomicU64>>>,
+    gauges: RwLock<BTreeMap<String, Arc<AtomicU64>>>,
 }
 
 impl Metrics {
@@ -71,6 +72,7 @@ impl Metrics {
                 started: Instant::now(),
                 ready: AtomicBool::new(false),
                 counters: RwLock::new(BTreeMap::new()),
+                gauges: RwLock::new(BTreeMap::new()),
             }),
         }
     }
@@ -97,6 +99,22 @@ impl Metrics {
             .entry(name.to_owned())
             .or_insert_with(|| Arc::new(AtomicU64::new(0)));
         Counter {
+            value: Arc::clone(value),
+        }
+    }
+
+    /// Get (or create) a gauge. Gauge names are sanitized and prefixed with
+    /// `glyph_pool_` when rendered.
+    pub fn gauge(&self, name: &str) -> Gauge {
+        let mut gauges = self
+            .inner
+            .gauges
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let value = gauges
+            .entry(name.to_owned())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)));
+        Gauge {
             value: Arc::clone(value),
         }
     }
@@ -144,6 +162,19 @@ impl Metrics {
                 value.load(Ordering::Relaxed)
             ));
         }
+
+        let gauges = self
+            .inner
+            .gauges
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for (name, value) in gauges.iter() {
+            let metric = metric_name(name);
+            out.push_str(&format!(
+                "# HELP {metric} Current value of {name}.\n# TYPE {metric} gauge\n{metric} {}\n",
+                value.load(Ordering::Relaxed)
+            ));
+        }
         out
     }
 }
@@ -171,6 +202,24 @@ impl Counter {
     }
 }
 
+/// Handle to a single gauge.
+#[derive(Clone)]
+pub struct Gauge {
+    value: Arc<AtomicU64>,
+}
+
+impl Gauge {
+    /// Set the gauge to `value`.
+    pub fn set(&self, value: u64) {
+        self.value.store(value, Ordering::Relaxed);
+    }
+
+    /// Current value.
+    pub fn get(&self) -> u64 {
+        self.value.load(Ordering::Relaxed)
+    }
+}
+
 /// Run a service with standard endpoints and no custom counters.
 pub async fn serve(service_name: impl Into<String>, router: Router) -> Result<()> {
     let name = service_name.into();
@@ -188,6 +237,26 @@ pub async fn serve_with_metrics(
     router: Router,
     metrics: Metrics,
 ) -> Result<()> {
+    serve_inner(service_name, router, metrics, true).await
+}
+
+/// Like [`serve_with_metrics`], but the caller owns readiness: the service
+/// starts unready and must call [`Metrics::set_ready`] once it can serve.
+/// Used by the indexer, whose readiness depends on the first successful poll.
+pub async fn serve_with_metrics_managed(
+    service_name: impl Into<String>,
+    router: Router,
+    metrics: Metrics,
+) -> Result<()> {
+    serve_inner(service_name, router, metrics, false).await
+}
+
+async fn serve_inner(
+    service_name: impl Into<String>,
+    router: Router,
+    metrics: Metrics,
+    ready_on_start: bool,
+) -> Result<()> {
     init_tracing();
 
     let name = service_name.into();
@@ -200,7 +269,9 @@ pub async fn serve_with_metrics(
     let listener = tokio::net::TcpListener::bind(address)
         .await
         .with_context(|| format!("failed to bind {address}"))?;
-    metrics.set_ready(true);
+    if ready_on_start {
+        metrics.set_ready(true);
+    }
 
     tracing::info!(
         service = %name,
