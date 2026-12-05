@@ -231,7 +231,10 @@ jobs:
           set -euo pipefail
           IFS= read -r TOKEN
           printf '%s' "$TOKEN" | docker login ghcr.io -u __ACTOR__ --password-stdin
-          cd /opt/glyph-pool/app && ./scripts/deploy.sh services __SHA__ "__SERVICES__"
+          cd /opt/glyph-pool/app
+          git fetch --prune origin
+          git reset --hard origin/main
+          ./scripts/deploy.sh services __SHA__ "__SERVICES__"
           REMOTE
           )
           REMOTE_CMD="${REMOTE_CMD//__ACTOR__/$GHCR_ACTOR}"
