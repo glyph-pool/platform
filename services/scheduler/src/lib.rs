@@ -474,7 +474,15 @@ async fn load_identity(
                    AND l.status IN ('issued', 'active', 'submitted', 'settled')
                    AND l.expires_at_tick > $2
             )
-          ORDER BY a.qualified DESC, a.priority DESC, a.identity
+          ORDER BY
+            EXISTS (
+                SELECT 1
+                  FROM tree_nodes n
+                  JOIN parent_anns p
+                    ON p.epoch = n.epoch AND p.tick = n.self_tick AND p.index = n.self_index
+                 WHERE n.epoch = a.epoch AND n.identity = a.identity AND p.ann_hex IS NOT NULL
+            ) DESC,
+            a.qualified DESC, a.priority DESC, a.identity
           LIMIT 16",
     )
     .bind(epoch)
