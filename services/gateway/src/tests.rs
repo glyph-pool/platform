@@ -1021,7 +1021,7 @@ mod database {
     }
 
     #[tokio::test]
-    async fn duplicate_candidate_is_rejected_without_a_second_verify() {
+    async fn duplicate_candidate_returns_the_existing_verdict() {
         let Some(pool) = test_pool().await else {
             eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
             return;
@@ -1052,7 +1052,8 @@ mod database {
             Some(candidate.clone()),
         )
         .await;
-        assert_eq!(first.unwrap()["status"], "accepted");
+        let first = first.unwrap();
+        assert_eq!(first["status"], "accepted");
 
         let (status, second) = call(
             &app,
@@ -1064,8 +1065,8 @@ mod database {
         .await;
         assert_eq!(status, StatusCode::OK);
         let second = second.unwrap();
-        assert_eq!(second["status"], "rejected");
-        assert_eq!(second["reason"], "duplicate_candidate");
+        assert_eq!(second["status"], "accepted");
+        assert_eq!(second["candidate_id"], first["candidate_id"]);
 
         let count: i64 = sqlx::query_scalar("SELECT count(*) FROM candidates")
             .fetch_one(&pool)
