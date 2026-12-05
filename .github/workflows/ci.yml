@@ -15,9 +15,67 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  IMAGE: ghcr.io/glyph-pool/platform
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.matrix.outputs.services }}
+      deploy_services: ${{ steps.matrix.outputs.deploy_services }}
+      migrate: ${{ steps.matrix.outputs.migrate }}
+      auth: ${{ steps.filter.outputs.auth }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            common:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'crates/**'
+              - 'Dockerfile'
+              - '.github/workflows/ci.yml'
+            gateway: ['services/gateway/**']
+            scheduler: ['services/scheduler/**']
+            verifier: ['services/verifier/**']
+            indexer: ['services/indexer/**']
+            submitter: ['services/submitter/**']
+            accounting: ['services/accounting/**']
+            payout: ['services/payout/**']
+            governance: ['services/governance/**']
+            migrations: ['migrations/**', 'migrate.sh', 'migrate.Dockerfile']
+            auth: ['auth/**']
+      - id: matrix
+        shell: bash
+        run: |
+          set -euo pipefail
+          services=()
+          if [[ "${{ steps.filter.outputs.common }}" == "true" ]]; then
+            services=(gateway scheduler verifier indexer submitter accounting payout governance)
+          else
+            while IFS=: read -r name changed; do
+              [[ "$changed" == "true" ]] && services+=("$name")
+            done <<EOF
+          gateway:${{ steps.filter.outputs.gateway }}
+          scheduler:${{ steps.filter.outputs.scheduler }}
+          verifier:${{ steps.filter.outputs.verifier }}
+          indexer:${{ steps.filter.outputs.indexer }}
+          submitter:${{ steps.filter.outputs.submitter }}
+          accounting:${{ steps.filter.outputs.accounting }}
+          payout:${{ steps.filter.outputs.payout }}
+          governance:${{ steps.filter.outputs.governance }}
+          EOF
+          fi
+          json="$(printf '%s\n' "${services[@]}" | jq -R . | jq -s -c 'map(select(length > 0))')"
+          deploy="${json}"
+          if [[ "${{ steps.filter.outputs.auth }}" == "true" ]]; then
+            deploy="$(jq -c '. + ["auth"]' <<< "$json")"
+          fi
+          echo "services=$json" >> "$GITHUB_OUTPUT"
+          echo "deploy_services=$deploy" >> "$GITHUB_OUTPUT"
+          echo "migrate=${{ steps.filter.outputs.migrations }}" >> "$GITHUB_OUTPUT"
+
   test:
     runs-on: ubuntu-latest
     services:
@@ -54,8 +112,39 @@ jobs:
         run: cargo test --workspace
 
   image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: test
+    needs: changes
+    if: needs.changes.outputs.services != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.changes.outputs.services) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            SERVICE=${{ matrix.service }}
+          tags: |
+            ghcr.io/glyph-pool/${{ matrix.service }}:latest
+            ghcr.io/glyph-pool/${{ matrix.service }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  migrate-image:
+    needs: changes
+    if: needs.changes.outputs.migrate == 'true' || needs.changes.outputs.services != '[]'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -71,15 +160,17 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
+          file: migrate.Dockerfile
           push: true
           tags: |
-            ${{ env.IMAGE }}:latest
-            ${{ env.IMAGE }}:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            ghcr.io/glyph-pool/migrate:latest
+            ghcr.io/glyph-pool/migrate:${{ github.sha }}
+          cache-from: type=gha,scope=migrate
+          cache-to: type=gha,mode=max,scope=migrate
 
   auth-image:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: changes
+    if: needs.changes.outputs.auth == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -99,18 +190,26 @@ jobs:
           tags: |
             ghcr.io/glyph-pool/auth:latest
             ghcr.io/glyph-pool/auth:${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=auth
+          cache-to: type=gha,mode=max,scope=auth
 
   deploy:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [image, auth-image]
+    if: >-
+      always() &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      needs.changes.result == 'success' &&
+      needs.test.result == 'success' &&
+      (needs.image.result == 'success' || needs.image.result == 'skipped') &&
+      (needs.migrate-image.result == 'success' || needs.migrate-image.result == 'skipped') &&
+      (needs.auth-image.result == 'success' || needs.auth-image.result == 'skipped')
+    needs: [changes, test, image, migrate-image, auth-image]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: read
     steps:
-      - name: Deploy over SSH
+      - name: Deploy changed services over SSH
         env:
           SSH_HOST: ${{ secrets.SSH_HOST }}
           SSH_USER: ${{ secrets.SSH_USER }}
@@ -119,28 +218,25 @@ jobs:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_ACTOR: ${{ github.actor }}
           RELEASE_SHA: ${{ github.sha }}
+          SERVICES_CSV: ${{ join(fromJSON(needs.changes.outputs.deploy_services), ',') }}
         run: |
           set -euo pipefail
           install -m 700 -d "$HOME/.ssh"
           printf '%s\n' "$SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/known_hosts"
-
           eval "$(ssh-agent -s)"
           trap 'ssh-agent -k >/dev/null 2>&1 || true' EXIT
           printf '%s\n' "$SSH_PRIVATE_KEY" | ssh-add - >/dev/null
-
           REMOTE_CMD=$(cat <<'REMOTE'
           set -euo pipefail
           IFS= read -r TOKEN
           printf '%s' "$TOKEN" | docker login ghcr.io -u __ACTOR__ --password-stdin
-          cd /opt/glyph-pool/app && ./scripts/deploy.sh platform __SHA__
+          cd /opt/glyph-pool/app && ./scripts/deploy.sh services __SHA__ "__SERVICES__"
           REMOTE
           )
           REMOTE_CMD="${REMOTE_CMD//__ACTOR__/$GHCR_ACTOR}"
           REMOTE_CMD="${REMOTE_CMD//__SHA__/$RELEASE_SHA}"
-
-          # The token travels on stdin only; it is not interpolated into the
-          # ssh command line or logged.
+          REMOTE_CMD="${REMOTE_CMD//__SERVICES__/$SERVICES_CSV}"
           printf '%s\n' "$GHCR_TOKEN" | ssh \
             -o StrictHostKeyChecking=yes \
             -o BatchMode=yes \
