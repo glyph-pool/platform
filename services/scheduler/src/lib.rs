@@ -73,6 +73,7 @@ pub struct SchedulerConfig {
     pub safe_line: Option<i64>,
     pub safe_line_margin: i64,
     pub focus_size: usize,
+    pub root_attempts: i64,
     pub parent_attempts: i64,
     pub arms: Vec<(u8, u8)>,
     pub uct_c: f64,
@@ -169,6 +170,13 @@ impl SchedulerConfig {
         let successive_halving = env::var("SCHEDULER_SUCCESSIVE_HALVING")
             .ok()
             .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
+        let root_attempts = env::var("SCHEDULER_ROOT_ATTEMPTS")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(8)
+            .clamp(1, 1000);
         let parent_attempts = env::var("SCHEDULER_PARENT_ATTEMPTS")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -240,6 +248,7 @@ impl SchedulerConfig {
             safe_line,
             safe_line_margin,
             focus_size,
+            root_attempts,
             parent_attempts,
             arms,
             uct_c,
@@ -289,6 +298,7 @@ pub struct SchedulerState {
     safe_line: Option<i64>,
     safe_line_margin: i64,
     focus_size: usize,
+    root_attempts: i64,
     parent_attempts: i64,
     arms: Vec<(u8, u8)>,
     uct_c: f64,
@@ -327,6 +337,7 @@ impl SchedulerState {
             safe_line: None,
             safe_line_margin: 196,
             focus_size: 0,
+            root_attempts: 8,
             parent_attempts: 0,
             arms: Vec::new(),
             uct_c: 0.0,
@@ -374,6 +385,7 @@ impl SchedulerState {
         safe_line: Option<i64>,
         safe_line_margin: i64,
         focus_size: usize,
+        root_attempts: i64,
         parent_attempts: i64,
         arms: Vec<(u8, u8)>,
         uct_c: f64,
@@ -383,6 +395,7 @@ impl SchedulerState {
         self.safe_line = safe_line;
         self.safe_line_margin = safe_line_margin.clamp(0, 10_000);
         self.focus_size = focus_size.clamp(0, 225);
+        self.root_attempts = root_attempts.clamp(1, 1000);
         self.parent_attempts = parent_attempts.clamp(0, 1000);
         self.arms = arms;
         self.uct_c = uct_c.clamp(0.0, 10.0);
@@ -874,6 +887,7 @@ async fn load_focus(
     safe_line: i64,
     tick: i64,
     freshness_window: i64,
+    root_attempts: i64,
 ) -> Result<Vec<String>, GrantError> {
     if state.focus_size == 0 {
         return Ok(Vec::new());
@@ -918,8 +932,8 @@ async fn load_focus(
              GROUP BY a.identity, a.epoch
             HAVING MIN(t.score) IS NULL OR MIN(t.score) > $2
          ) frontier
-         ORDER BY best_score ASC NULLS LAST,
-                  fresh_parent DESC,
+         ORDER BY fresh_parent DESC,
+                  best_score ASC NULLS LAST,
                   COALESCE(root_score, best_score) ASC NULLS LAST,
                   identity
          LIMIT $3",
@@ -929,6 +943,7 @@ async fn load_focus(
     .bind(state.focus_size as i64)
     .bind(tick.saturating_sub(freshness_window.max(0)))
     .bind(tick)
+    .bind(root_attempts)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
@@ -980,6 +995,7 @@ async fn select_lease(
         safe_line,
         context.tick,
         context.freshness_window,
+        state.root_attempts,
     )
     .await?;
     let seat = load_identity(

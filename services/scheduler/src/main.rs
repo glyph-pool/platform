@@ -23,6 +23,7 @@ async fn main() -> anyhow::Result<()> {
             config.safe_line,
             config.safe_line_margin,
             config.focus_size,
+            config.root_attempts,
             config.parent_attempts,
             config.arms.clone(),
             config.uct_c,

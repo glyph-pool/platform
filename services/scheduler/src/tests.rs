@@ -210,6 +210,7 @@ fn app_with_ant_colony(
             None,
             196,
             focus_size,
+            8,
             parent_attempts,
             arms,
             0.0,
