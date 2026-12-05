@@ -1589,20 +1589,17 @@ async fn load_parent_node(
     // have not improved for the plateau tick window. If every candidate is
     // stale, the lease becomes a fresh virtual-root child instead of looping
     // on the same exhausted node.
-    let mut plateau_signal = false;
     let mut viable = Vec::with_capacity(nodes.len());
     for node in nodes {
         let ticks_since_improvement = node
             .last_improvement_tick
             .map(|improved| tick.saturating_sub(improved));
-        if policy::plateaued(
+        if !policy::plateaued(
             node.attempts,
             parent_attempts,
             ticks_since_improvement,
             state.ant_colony.plateau_ticks,
         ) {
-            plateau_signal = true;
-        } else {
             viable.push(node);
         }
     }
@@ -1651,7 +1648,9 @@ async fn load_parent_node(
             }
             (index, chosen)
         };
-    Ok((Some(nodes.swap_remove(index)), reason, plateau_signal))
+    // `viable` already excluded every plateaued candidate; the selected parent
+    // is therefore fresh, and only an all-stale frontier is a reroot signal.
+    Ok((Some(nodes.swap_remove(index)), reason, false))
 }
 
 async fn load_context(state: &SchedulerState) -> Result<ContextRow, GrantError> {
