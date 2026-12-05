@@ -1,16 +1,16 @@
 [package]
-name = "abysspool-accounting"
+name = "glyph-pool-accounting"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "AbyssPool accounting service (scaffold)"
+description = "Glyph Pool accounting service (scaffold)"
 
 [[bin]]
 name = "accounting"
 path = "src/main.rs"
 
 [dependencies]
-abysspool-common.workspace = true
+glyph-pool-common.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 serde_json.workspace = true

@@ -1,16 +1,16 @@
 [package]
-name = "abysspool-indexer"
+name = "glyph-pool-indexer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "AbyssPool indexer service (scaffold)"
+description = "Glyph Pool indexer service (scaffold)"
 
 [[bin]]
 name = "indexer"
 path = "src/main.rs"
 
 [dependencies]
-abysspool-common.workspace = true
+glyph-pool-common.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 serde_json.workspace = true

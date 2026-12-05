@@ -1,4 +1,4 @@
-//! Shared HTTP runtime for the AbyssPool control plane.
+//! Shared HTTP runtime for the Glyph Pool control plane.
 //!
 //! Every service uses [`serve`] (or [`serve_with_metrics`] when it records its
 //! own counters) to get consistent tracing, graceful shutdown and the
@@ -29,7 +29,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilte
 /// Port used when `PORT` is unset or empty.
 pub const DEFAULT_PORT: u16 = 8080;
 
-const METRIC_PREFIX: &str = "abysspool_";
+const METRIC_PREFIX: &str = "glyph_pool_";
 
 /// Resolve the service name, allowing `SERVICE_NAME` to override the default.
 pub fn service_name(default: &str) -> String {
@@ -86,7 +86,7 @@ impl Metrics {
     }
 
     /// Get (or create) a counter. Counter names are sanitized and prefixed
-    /// with `abysspool_` when rendered.
+    /// with `glyph_pool_` when rendered.
     pub fn counter(&self, name: &str) -> Counter {
         let mut counters = self
             .inner
@@ -114,21 +114,21 @@ impl Metrics {
     /// Render the registry in Prometheus text exposition format.
     pub fn render(&self) -> String {
         let mut out = String::new();
-        out.push_str("# HELP abysspool_info Service build information.\n");
-        out.push_str("# TYPE abysspool_info gauge\n");
+        out.push_str("# HELP glyph_pool_info Service build information.\n");
+        out.push_str("# TYPE glyph_pool_info gauge\n");
         out.push_str(&format!(
-            "abysspool_info{{service=\"{}\",version=\"{}\"}} 1\n",
+            "glyph_pool_info{{service=\"{}\",version=\"{}\"}} 1\n",
             escape_label(self.service()),
             escape_label(self.version())
         ));
-        out.push_str("# HELP abysspool_ready Whether the service reports itself ready.\n");
-        out.push_str("# TYPE abysspool_ready gauge\n");
+        out.push_str("# HELP glyph_pool_ready Whether the service reports itself ready.\n");
+        out.push_str("# TYPE glyph_pool_ready gauge\n");
         let ready = u8::from(self.is_ready());
-        out.push_str(&format!("abysspool_ready {ready}\n"));
-        out.push_str("# HELP abysspool_uptime_seconds Seconds since process start.\n");
-        out.push_str("# TYPE abysspool_uptime_seconds gauge\n");
+        out.push_str(&format!("glyph_pool_ready {ready}\n"));
+        out.push_str("# HELP glyph_pool_uptime_seconds Seconds since process start.\n");
+        out.push_str("# TYPE glyph_pool_uptime_seconds gauge\n");
         out.push_str(&format!(
-            "abysspool_uptime_seconds {:.3}\n",
+            "glyph_pool_uptime_seconds {:.3}\n",
             self.inner.started.elapsed().as_secs_f64()
         ));
 

@@ -1,16 +1,16 @@
 [package]
-name = "abysspool-submitter"
+name = "glyph-pool-submitter"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "AbyssPool submitter service (scaffold)"
+description = "Glyph Pool submitter service (scaffold)"
 
 [[bin]]
 name = "submitter"
 path = "src/main.rs"
 
 [dependencies]
-abysspool-common.workspace = true
+glyph-pool-common.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 serde_json.workspace = true

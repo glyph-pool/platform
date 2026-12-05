@@ -1,9 +1,9 @@
 [package]
-name = "abysspool-protocol"
+name = "glyph-pool-protocol"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Wire types for the AbyssPool control-plane contract"
+description = "Wire types for the Glyph Pool control-plane contract"
 
 [dependencies]
 serde.workspace = true

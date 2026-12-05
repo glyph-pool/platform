@@ -1,16 +1,16 @@
 [package]
-name = "abysspool-scheduler"
+name = "glyph-pool-scheduler"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "AbyssPool scheduler service (scaffold)"
+description = "Glyph Pool scheduler service (scaffold)"
 
 [[bin]]
 name = "scheduler"
 path = "src/main.rs"
 
 [dependencies]
-abysspool-common.workspace = true
+glyph-pool-common.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 serde_json.workspace = true

@@ -1,5 +1,5 @@
-use abysspool_common::{service_name, Metrics};
 use axum::{http::StatusCode, routing::post, Json, Router};
+use glyph_pool_common::{service_name, Metrics};
 use serde_json::{json, Value};
 
 #[tokio::main]
@@ -8,7 +8,7 @@ async fn main() -> anyhow::Result<()> {
     let metrics = Metrics::new(&service);
     let app = Router::new().route("/v1/verify", post(verify));
 
-    abysspool_common::serve_with_metrics(service, app, metrics).await
+    glyph_pool_common::serve_with_metrics(service, app, metrics).await
 }
 
 /// bpp9000 replay verification is not implemented in this scaffold.

@@ -1,9 +1,9 @@
 [package]
-name = "abysspool-common"
+name = "glyph-pool-common"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Shared HTTP runtime for AbyssPool services"
+description = "Shared HTTP runtime for Glyph Pool services"
 
 [dependencies]
 anyhow.workspace = true

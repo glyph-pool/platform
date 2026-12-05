@@ -1,4 +1,4 @@
-//! Gateway service for the AbyssPool control plane.
+//! Gateway service for the Glyph Pool control plane.
 //!
 //! The scaffold keeps all state in memory. Tokens are stored in plaintext so
 //! the demo flow works without a database; that is explicitly demo-only and
@@ -9,18 +9,18 @@ use std::{
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
-use abysspool_common::{Counter, Metrics};
-use abysspool_protocol::{
-    CandidateStatus, CandidateSubmitRequest, CandidateSubmitResponse, ErrorResponse, Fees, Lease,
-    LeasePullRequest, LeasePullResponse, PoolSummary, Seats, WorkerRegisterRequest,
-    WorkerRegisterResponse,
-};
 use axum::{
     extract::State,
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
     Router,
+};
+use glyph_pool_common::{Counter, Metrics};
+use glyph_pool_protocol::{
+    CandidateStatus, CandidateSubmitRequest, CandidateSubmitResponse, ErrorResponse, Fees, Lease,
+    LeasePullRequest, LeasePullResponse, PoolSummary, Seats, WorkerRegisterRequest,
+    WorkerRegisterResponse,
 };
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
@@ -102,7 +102,7 @@ impl GatewayState {
 }
 
 /// Build the gateway router. Standard health routes are added by
-/// [`abysspool_common::serve_with_metrics`].
+/// [`glyph_pool_common::serve_with_metrics`].
 pub fn router(state: GatewayState) -> Router {
     Router::new()
         .route("/v1/workers/register", post(register_worker))
@@ -271,8 +271,8 @@ async fn pool_summary(State(state): State<GatewayState>) -> Json<PoolSummary> {
     })
 }
 
-async fn governance_proposals() -> Json<abysspool_protocol::GovernanceProposals> {
-    Json(abysspool_protocol::GovernanceProposals {
+async fn governance_proposals() -> Json<glyph_pool_protocol::GovernanceProposals> {
+    Json(glyph_pool_protocol::GovernanceProposals {
         proposals: Vec::new(),
     })
 }

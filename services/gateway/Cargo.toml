@@ -1,17 +1,17 @@
 [package]
-name = "abysspool-gateway"
+name = "glyph-pool-gateway"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "AbyssPool gateway: worker registration, leases and candidate intake"
+description = "Glyph Pool gateway: worker registration, leases and candidate intake"
 
 [[bin]]
 name = "gateway"
 path = "src/main.rs"
 
 [dependencies]
-abysspool-common.workspace = true
-abysspool-protocol.workspace = true
+glyph-pool-common.workspace = true
+glyph-pool-protocol.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 tokio.workspace = true

@@ -1,4 +1,4 @@
-//! Wire types for the AbyssPool control-plane contract.
+//! Wire types for the Glyph Pool control-plane contract.
 //!
 //! These types are shared by the gateway, the web app and miners. They only
 //! describe JSON payloads; persistence and transport live elsewhere.

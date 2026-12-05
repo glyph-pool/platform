@@ -3,122 +3,6 @@
 version = 4
 
 [[package]]
-name = "abysspool-accounting"
-version = "0.1.0"
-dependencies = [
- "abysspool-common",
- "anyhow",
- "axum",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "abysspool-common"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "serde",
- "serde_json",
- "tokio",
- "tower-http",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "abysspool-gateway"
-version = "0.1.0"
-dependencies = [
- "abysspool-common",
- "abysspool-protocol",
- "anyhow",
- "axum",
- "http-body-util",
- "serde_json",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "abysspool-governance"
-version = "0.1.0"
-dependencies = [
- "abysspool-common",
- "anyhow",
- "axum",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "abysspool-indexer"
-version = "0.1.0"
-dependencies = [
- "abysspool-common",
- "anyhow",
- "axum",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "abysspool-payout"
-version = "0.1.0"
-dependencies = [
- "abysspool-common",
- "anyhow",
- "axum",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "abysspool-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "abysspool-scheduler"
-version = "0.1.0"
-dependencies = [
- "abysspool-common",
- "anyhow",
- "axum",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "abysspool-submitter"
-version = "0.1.0"
-dependencies = [
- "abysspool-common",
- "anyhow",
- "axum",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "abysspool-verifier"
-version = "0.1.0"
-dependencies = [
- "abysspool-common",
- "anyhow",
- "axum",
- "serde_json",
- "tokio",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -267,6 +151,122 @@ dependencies = [
  "cfg-if",
  "libc",
  "r-efi",
+]
+
+[[package]]
+name = "glyph-pool-accounting"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "glyph-pool-common",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "glyph-pool-common"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "glyph-pool-gateway"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "glyph-pool-common",
+ "glyph-pool-protocol",
+ "http-body-util",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "glyph-pool-governance"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "glyph-pool-common",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "glyph-pool-indexer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "glyph-pool-common",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "glyph-pool-payout"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "glyph-pool-common",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "glyph-pool-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "glyph-pool-scheduler"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "glyph-pool-common",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "glyph-pool-submitter"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "glyph-pool-common",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "glyph-pool-verifier"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "glyph-pool-common",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
