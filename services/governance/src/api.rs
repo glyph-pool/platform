@@ -320,7 +320,8 @@ async fn authenticated_user(pool: &sqlx::PgPool, headers: &HeaderMap) -> Option<
         .and_then(|cookies| {
             cookies.split(';').find_map(|cookie| {
                 let (name, value) = cookie.trim().split_once('=')?;
-                (name == "better-auth.session_token")
+                (name == "better-auth.session_token"
+                    || name == "__Secure-better-auth.session_token")
                     .then(|| value.split('.').next().unwrap_or(value).to_owned())
             })
         })?;
