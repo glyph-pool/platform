@@ -1198,6 +1198,7 @@ async fn select_lease(
         shift_limit: u32_field(shift_limit, "shift_limit")?,
         parent_ann: parent.as_ref().map(|node| node.ann.clone()),
         parent_shift: parent.as_ref().map(|node| node.shift),
+        parent_score: parent.as_ref().map(|node| node.score),
         search_plan: Some(search_plan),
     };
 

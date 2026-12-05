@@ -97,6 +97,10 @@ pub struct LeaseTask {
     /// Recorded shift of the parent node. Absent for a virtual-root lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_shift: Option<u32>,
+    /// Recorded error of the parent node. Used by the miner to drop
+    /// candidates that cannot strictly improve it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_score: Option<u32>,
     /// Pool-wide search direction for this lease. Workers execute it; they do
     /// not choose a parent, root, anchor or L/K arm themselves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -457,6 +461,7 @@ mod tests {
             shift_limit: 68,
             parent_ann: None,
             parent_shift: None,
+            parent_score: None,
             search_plan: None,
         };
         let lease = Lease {
