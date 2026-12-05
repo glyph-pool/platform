@@ -709,12 +709,30 @@ async fn load_focus(
     state: &SchedulerState,
     epoch: i64,
     safe_line: i64,
+    tick: i64,
+    freshness_window: i64,
 ) -> Result<Vec<String>, GrantError> {
     if state.focus_size == 0 {
         return Ok(Vec::new());
     }
     let rows = sqlx::query(
-        "SELECT a.identity, MIN(t.score) AS best_score
+        "SELECT a.identity, MIN(t.score) AS best_score,
+                EXISTS (
+                    SELECT 1
+                      FROM tree_nodes f
+                      JOIN parent_anns p
+                        ON p.epoch = f.epoch
+                       AND p.tick = f.self_tick
+                       AND p.index = f.self_index
+                     WHERE f.epoch = a.epoch
+                       AND f.identity = a.identity
+                       AND f.anchor_tick >= $4
+                       AND f.anchor_tick <= $5
+                       AND f.shift IS NOT NULL
+                       AND f.score IS NOT NULL
+                       AND p.status = 'ok'
+                       AND p.ann_hex IS NOT NULL
+                ) AS fresh_parent
            FROM pool_assignments a
            LEFT JOIN tree_nodes t
              ON t.epoch = a.epoch
@@ -723,14 +741,16 @@ async fn load_focus(
           WHERE a.epoch = $1
             AND a.live
             AND a.should_mine_for
-          GROUP BY a.identity
+          GROUP BY a.identity, a.epoch
          HAVING MIN(t.score) IS NULL OR MIN(t.score) > $2
-          ORDER BY MIN(t.score) ASC NULLS LAST, a.identity
+          ORDER BY fresh_parent DESC, MIN(t.score) ASC NULLS LAST, a.identity
           LIMIT $3",
     )
     .bind(epoch)
     .bind(safe_line)
     .bind(state.focus_size as i64)
+    .bind(tick.saturating_sub(freshness_window.max(0)))
+    .bind(tick)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
@@ -765,7 +785,14 @@ async fn select_lease(
             .advance_threshold
             .saturating_add(state.safe_line_margin)
     });
-    let focus = load_focus(state, context.epoch, safe_line).await?;
+    let focus = load_focus(
+        state,
+        context.epoch,
+        safe_line,
+        context.tick,
+        context.freshness_window,
+    )
+    .await?;
     let seat = load_identity(
         state,
         context.epoch,
