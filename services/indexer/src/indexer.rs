@@ -526,6 +526,7 @@ impl IndexerState {
                 match self.provider.parent_ann(tick, index).await {
                     Ok(fetched) => {
                         if fetched_parents.insert((tick, index)) {
+                            tracing::debug!(tick, index, "indexed tree node ANN");
                             parent_anns.push(fetched);
                         }
                     }
