@@ -565,7 +565,11 @@ impl IndexerState {
             } else {
                 self.config.parent_ann_sample
             };
-            let parent_targets: Vec<(i64, i64)> = parents.into_iter().take(parent_limit).collect();
+            // Newest nodes first: a fresh accepted child must be extendable on
+            // the next poll even when the per-poll ANN budget is bounded.
+            let mut parent_targets: Vec<(i64, i64)> = parents.into_iter().collect();
+            parent_targets.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+            parent_targets.truncate(parent_limit);
             for chunk in parent_targets.chunks(INDEXER_FETCH_CONCURRENCY) {
                 let mut set = JoinSet::new();
                 for (tick, index) in chunk {
