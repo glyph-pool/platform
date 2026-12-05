@@ -34,7 +34,9 @@ use axum::{
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use glyph_pool_common::{Counter, Metrics};
-use glyph_pool_protocol::{ErrorResponse, Lease, LeaseGrantRequest, LeasePullResponse, LeaseTask};
+use glyph_pool_protocol::{
+    ErrorResponse, Lease, LeaseGrantRequest, LeasePullResponse, LeaseTask, SearchPlan,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
@@ -949,6 +951,26 @@ async fn select_lease(
     let targets = hex(&target_bytes);
     let task_hash = sha256_hex(&target_bytes);
 
+    let attempts = parent
+        .as_ref()
+        .map_or(0, |node| node.attempts.max(0) as u32);
+    let phase = if parent.is_none() {
+        "root"
+    } else if attempts < 2 {
+        "descend"
+    } else if attempts < state.parent_attempts.max(1) as u32 {
+        "tune"
+    } else {
+        "reroot"
+    };
+    let search_plan = SearchPlan {
+        phase: phase.to_owned(),
+        arm_l: lease_l as u32,
+        arm_k: lease_k as u32,
+        attempts,
+        reroot: phase == "reroot" || (parent.is_none() && attempts > 0),
+        reason: parent_reason.as_str().to_owned(),
+    };
     let task = LeaseTask {
         mining_seed: canonical_hex32(&context.spectrum_digest)
             .ok_or_else(|| miss(StatusCode::NOT_FOUND, "invalid_mining_seed"))?,
@@ -962,6 +984,7 @@ async fn select_lease(
         shift_limit: u32_field(shift_limit, "shift_limit")?,
         parent_ann: parent.as_ref().map(|node| node.ann.clone()),
         parent_shift: parent.as_ref().map(|node| node.shift),
+        search_plan: Some(search_plan),
     };
 
     Ok(SelectedLease {

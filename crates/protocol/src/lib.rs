@@ -97,6 +97,24 @@ pub struct LeaseTask {
     /// Recorded shift of the parent node. Absent for a virtual-root lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_shift: Option<u32>,
+    /// Pool-wide search direction for this lease. Workers execute it; they do
+    /// not choose a parent, root, anchor or L/K arm themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_plan: Option<SearchPlan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchPlan {
+    /// `root`, `descend`, `tune`, or `reroot`.
+    pub phase: String,
+    /// L/K arm applied to the canonical nonce.
+    pub arm_l: u32,
+    pub arm_k: u32,
+    /// Prior child leases on this parent (the plateau counter).
+    pub attempts: u32,
+    /// True when the scheduler moved off the previous parent.
+    pub reroot: bool,
+    pub reason: String,
 }
 
 /// Request body for the internal `POST /v1/leases:grant` scheduler call.
@@ -439,6 +457,7 @@ mod tests {
             shift_limit: 68,
             parent_ann: None,
             parent_shift: None,
+            search_plan: None,
         };
         let lease = Lease {
             lease_id: "l_242_abc".into(),

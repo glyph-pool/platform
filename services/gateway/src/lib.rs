@@ -1654,6 +1654,7 @@ mod verdict_tests {
                 shift_limit: 68,
                 parent_ann: None,
                 parent_shift: None,
+                search_plan: None,
             })),
         }
     }
