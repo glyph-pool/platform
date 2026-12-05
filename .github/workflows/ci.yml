@@ -15,7 +15,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  IMAGE: ghcr.io/abysspool/platform
+  IMAGE: ghcr.io/glyph-pool/platform
 
 jobs:
   test:
@@ -90,7 +90,7 @@ jobs:
           set -euo pipefail
           IFS= read -r TOKEN
           printf '%s' "$TOKEN" | docker login ghcr.io -u __ACTOR__ --password-stdin
-          cd /opt/abysspool/app && ./scripts/deploy.sh platform __SHA__
+          cd /opt/glyph-pool/app && ./scripts/deploy.sh platform __SHA__
           REMOTE
           )
           REMOTE_CMD="${REMOTE_CMD//__ACTOR__/$GHCR_ACTOR}"
