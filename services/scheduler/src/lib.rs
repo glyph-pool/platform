@@ -68,7 +68,9 @@ pub struct SchedulerConfig {
     pub nonce_l: Option<u8>,
     pub nonce_k: Option<u8>,
     pub randomize_nonce: bool,
-    pub identity_allowlist: Vec<String>,
+    pub safe_line: Option<i64>,
+    pub focus_size: usize,
+    pub seed_best_nonce: bool,
     pub lease_ttl_ticks: i64,
     pub seat_mode: SeatMode,
     pub explore_percent: u8,
@@ -127,17 +129,22 @@ impl SchedulerConfig {
         let randomize_nonce = env::var("SCHEDULER_NONCE_PROFILE")
             .ok()
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("random"));
-        let identity_allowlist = env::var("SCHEDULER_IDENTITY_ALLOWLIST")
+        let seed_best_nonce = env::var("SCHEDULER_SEED_BEST_NONCE")
             .ok()
-            .map(|value| {
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+            .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
+        let safe_line = env::var("SCHEDULER_SAFE_LINE")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<i64>().ok())
+            .filter(|value| *value > 0);
+        let focus_size = env::var("SCHEDULER_FOCUS_SIZE")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(3)
+            .clamp(0, 225);
         let lease_ttl_ticks = env::var("LEASE_TTL_TICKS")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -169,7 +176,9 @@ impl SchedulerConfig {
             nonce_l,
             nonce_k,
             randomize_nonce,
-            identity_allowlist,
+            safe_line,
+            focus_size,
+            seed_best_nonce,
             lease_ttl_ticks,
             seat_mode,
             explore_percent,
@@ -189,7 +198,9 @@ pub struct SchedulerState {
     nonce_l: Option<u8>,
     nonce_k: Option<u8>,
     randomize_nonce: bool,
-    identity_allowlist: Vec<String>,
+    safe_line: Option<i64>,
+    focus_size: usize,
+    seed_best_nonce: bool,
     lease_ttl_ticks: i64,
     draining: bool,
     seat_mode: SeatMode,
@@ -218,7 +229,9 @@ impl SchedulerState {
             nonce_l: None,
             nonce_k: None,
             randomize_nonce: false,
-            identity_allowlist: Vec::new(),
+            safe_line: None,
+            focus_size: 0,
+            seed_best_nonce: false,
             lease_ttl_ticks: LEASE_TTL_TICKS,
             draining: std::env::var("SCHEDULER_DRAIN")
                 .ok()
@@ -573,6 +586,7 @@ struct SelectedLease {
 struct SeatSelection {
     identity: String,
     public_key: [u8; 32],
+    best_nonce: Option<[u8; 32]>,
     reason: &'static str,
 }
 
@@ -651,6 +665,42 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(database) if database.code().as_deref() == Some("23505"))
 }
 
+/// Pick the closest-to-cutoff identities that are still above the safe line.
+/// When every selected identity is below it, the next grant moves the focus
+/// forward automatically; no operator CSV is required.
+async fn load_focus(state: &SchedulerState, epoch: i64) -> Result<Vec<String>, GrantError> {
+    let Some(safe_line) = state.safe_line else {
+        return Ok(Vec::new());
+    };
+    if state.focus_size == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = sqlx::query(
+        "SELECT a.identity, MIN(t.score) AS best_score
+           FROM pool_assignments a
+           LEFT JOIN tree_nodes t
+             ON t.epoch = a.epoch
+            AND t.identity = a.identity
+            AND t.score IS NOT NULL
+          WHERE a.epoch = $1
+            AND a.live
+            AND a.should_mine_for
+          GROUP BY a.identity
+         HAVING MIN(t.score) IS NULL OR MIN(t.score) > $2
+          ORDER BY MIN(t.score) ASC NULLS FIRST, a.identity
+          LIMIT $3",
+    )
+    .bind(epoch)
+    .bind(safe_line)
+    .bind(state.focus_size as i64)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_error)?;
+    rows.into_iter()
+        .map(|row| row.try_get("identity").map_err(db_error))
+        .collect::<Result<Vec<String>, GrantError>>()
+}
+
 async fn select_lease(
     state: &SchedulerState,
     worker_id: &str,
@@ -672,6 +722,7 @@ async fn select_lease(
     // One monotonic counter drives both the exploration share and the nonce
     // offset, so a restart restarts the deterministic sequence.
     let ordinal = state.counter.fetch_add(1, Ordering::Relaxed);
+    let focus = load_focus(state, context.epoch).await?;
     let seat = load_identity(
         state,
         context.epoch,
@@ -679,6 +730,7 @@ async fn select_lease(
         context.freshness_window,
         shift_limit,
         context.max_children_per_parent,
+        &focus,
     )
     .await?;
 
@@ -751,6 +803,11 @@ async fn select_lease(
                 .unwrap_or(if parent.is_some() { k as u8 } else { 0 }),
         )
     };
+    let seed_nonce = if state.seed_best_nonce && parent.is_none() {
+        seat.best_nonce
+    } else {
+        None
+    };
     let nonce = canonical_nonce(
         worker_id,
         &lease_id,
@@ -758,6 +815,7 @@ async fn select_lease(
         context.epoch,
         lease_l,
         lease_k,
+        seed_nonce.as_ref(),
     );
     let lease_nonce_count = if parent.is_some() {
         state.parent_nonce_count
@@ -810,10 +868,18 @@ async fn load_identity(
     freshness_window: i64,
     shift_limit: i64,
     max_children: i64,
+    focus: &[String],
 ) -> Result<SeatSelection, GrantError> {
     let min_anchor = tick.saturating_sub(freshness_window.max(0));
     let rows = sqlx::query(
         "SELECT a.identity, a.public_key,
+                (SELECT t.nonce
+                   FROM tree_nodes t
+                  WHERE t.epoch = a.epoch
+                    AND t.identity = a.identity
+                    AND t.nonce IS NOT NULL
+                  ORDER BY t.shift DESC, t.score ASC, t.self_tick DESC
+                  LIMIT 1) AS best_nonce,
                 a.qualified AS assignment_qualified,
                 a.next_epoch_position AS assignment_position,
                 a.effective_bc_score, a.priority,
@@ -859,13 +925,14 @@ async fn load_identity(
     .bind(tick)
     .bind(freshness_window.max(0))
     .bind(SEAT_LANE_LIMIT)
-    .bind(&state.identity_allowlist)
+    .bind(focus)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
 
     let mut lanes = Vec::with_capacity(rows.len());
     let mut public_keys = Vec::with_capacity(rows.len());
+    let mut best_nonces: Vec<Option<[u8; 32]>> = Vec::with_capacity(rows.len());
     for row in rows {
         let identity: String = row.try_get("identity").map_err(db_error)?;
         let public_key: String = row.try_get("public_key").map_err(db_error)?;
@@ -873,6 +940,11 @@ async fn load_identity(
             tracing::warn!(%identity, "assignment public_key is not 32-byte base64");
             continue;
         };
+        let best_nonce = row
+            .try_get::<Option<String>, _>("best_nonce")
+            .map_err(db_error)?
+            .and_then(|value| decode_hex(&value))
+            .and_then(|bytes| bytes.try_into().ok());
         let prediction_fresh: bool = row.try_get("prediction_fresh").map_err(db_error)?;
         let (qualified, next_epoch_position) = if prediction_fresh {
             (
@@ -905,6 +977,7 @@ async fn load_identity(
             },
         });
         public_keys.push(decoded);
+        best_nonces.push(best_nonce);
     }
     if lanes.is_empty() {
         return Err(miss(StatusCode::NOT_FOUND, "no_eligible_identity"));
@@ -969,6 +1042,7 @@ async fn load_identity(
     Ok(SeatSelection {
         identity: lanes[index].lane.identity.clone(),
         public_key: public_keys[index],
+        best_nonce: best_nonces[index],
         reason: first.reason,
     })
 }
@@ -1227,25 +1301,28 @@ fn canonical_nonce(
     epoch: i64,
     l: u8,
     k: u8,
+    seed: Option<&[u8; 32]>,
 ) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(worker_id.as_bytes());
-    hasher.update(b"|");
-    hasher.update(lease_id.as_bytes());
-    hasher.update(b"|");
-    hasher.update(counter.to_be_bytes());
-    hasher.update(b"|");
-    hasher.update(epoch.to_be_bytes());
-    let digest = hasher.finalize();
-
-    let mut nonce = [0u8; 32];
+    let mut nonce = if let Some(seed) = seed {
+        *seed
+    } else {
+        let mut hasher = Sha256::new();
+        hasher.update(worker_id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(lease_id.as_bytes());
+        hasher.update(b"|");
+        hasher.update(counter.to_be_bytes());
+        hasher.update(b"|");
+        hasher.update(epoch.to_be_bytes());
+        let digest = hasher.finalize();
+        let mut nonce = [0u8; 32];
+        nonce.copy_from_slice(&digest);
+        nonce
+    };
     nonce[0] = 1;
-    nonce[1] = (l & 0x0f) | (2 << 4);
+    nonce[1] = 0x20 | (l & 0x0f);
     nonce[2] = k;
-    nonce[3..24].copy_from_slice(&digest[..21]);
-    // The final eight bytes are the worker-selected offset within
-    // [0, nonce_count); the base value is zero.
-    nonce[24..].copy_from_slice(&0u64.to_be_bytes());
+    nonce[24..].fill(0);
     nonce
 }
 
