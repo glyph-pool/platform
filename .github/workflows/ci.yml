@@ -10,7 +10,8 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a deploy half-way; path filters already keep runs small.
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
