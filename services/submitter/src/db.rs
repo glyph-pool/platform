@@ -233,6 +233,48 @@ pub struct AppliedVerdict {
     pub last_error: Option<String>,
 }
 
+/// Publish the verifier-retained ANN as an extendable parent immediately.
+///
+/// The indexer may lag by a poll; without this row the scheduler cannot extend
+/// an accepted child until the provider tree catches up.
+async fn persist_verified_ann(
+    pool: &PgPool,
+    submission_id: Uuid,
+    onchain: &Value,
+) -> Result<(), sqlx::Error> {
+    let tick = onchain.get("tick").and_then(Value::as_i64);
+    let index = onchain.get("index").and_then(Value::as_i64);
+    let (Some(tick), Some(index)) = (tick, index) else {
+        return Ok(());
+    };
+    sqlx::query(
+        "INSERT INTO parent_anns (
+            epoch, tick, index, status, ann_bytes, ann_hex, raw_sha256, raw_bytes, raw
+         )
+         SELECT s.epoch, $2, $3, 'ok',
+                length(decode(c.verifier #>> '{recomputed,child_ann_hex}', 'hex')),
+                c.verifier #>> '{recomputed,child_ann_hex}',
+                COALESCE(c.verifier #>> '{recomputed,ann_digest}', ''),
+                '{}'::bytea, '{}'::jsonb
+           FROM submissions s
+           JOIN candidates c ON c.id = s.candidate_id
+          WHERE s.id = $1
+            AND c.verifier #>> '{recomputed,child_ann_hex}' IS NOT NULL
+         ON CONFLICT (epoch, tick, index) DO UPDATE
+            SET status = EXCLUDED.status,
+                ann_bytes = EXCLUDED.ann_bytes,
+                ann_hex = EXCLUDED.ann_hex,
+                raw_sha256 = EXCLUDED.raw_sha256,
+                fetched_at = now()",
+    )
+    .bind(submission_id)
+    .bind(tick)
+    .bind(index)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Updates a submission after a POST attempt (increments `attempts`).
 pub async fn record_submit_result(
     pool: &PgPool,
@@ -265,6 +307,9 @@ pub async fn record_submit_result(
     .bind(&applied.last_error)
     .execute(pool)
     .await?;
+    if let Some(onchain) = applied.onchain.as_ref() {
+        persist_verified_ann(pool, id, onchain).await?;
+    }
     Ok(())
 }
 
@@ -298,6 +343,9 @@ pub async fn record_poll_result(
     .bind(&applied.last_error)
     .execute(pool)
     .await?;
+    if let Some(onchain) = applied.onchain.as_ref() {
+        persist_verified_ann(pool, id, onchain).await?;
+    }
     Ok(())
 }
 
