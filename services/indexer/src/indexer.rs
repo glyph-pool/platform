@@ -21,8 +21,11 @@ use glyph_pool_provider::{
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use thiserror::Error;
+use tokio::task::JoinSet;
 
 use crate::{config::IndexerConfig, status::Snapshot};
+
+const INDEXER_FETCH_CONCURRENCY: usize = 12;
 
 /// What a single poll achieved.
 #[derive(Debug, Clone)]
@@ -127,6 +130,56 @@ struct PersistBundle<'a> {
     tree_sync: &'a [TreeSync],
     success: bool,
     error: Option<&'a str>,
+}
+
+struct TreeFetchOutcome {
+    identity: String,
+    pages: Vec<Fetched<Tree>>,
+    next_cursor: Option<i64>,
+    fetched: bool,
+    error: Option<&'static str>,
+}
+
+async fn fetch_tree_pages(
+    provider: Arc<ProviderClient>,
+    identity: String,
+    mut cursor: Option<i64>,
+    pages_limit: usize,
+) -> TreeFetchOutcome {
+    let mut pages = Vec::new();
+    let mut error = None;
+    for _ in 0..pages_limit.max(1) {
+        match provider.tree(&identity, cursor, None).await {
+            Ok(FetchedOrNotModified::Fetched(fetched)) => {
+                let next = fetched.value.next_cursor;
+                let empty = fetched
+                    .value
+                    .nodes
+                    .as_ref()
+                    .is_none_or(|nodes| nodes.is_empty());
+                let last = next.is_none() || empty || next == cursor;
+                cursor = if last { None } else { next };
+                pages.push(fetched);
+                if last {
+                    break;
+                }
+            }
+            Ok(FetchedOrNotModified::NotModified { .. }) => break,
+            Err(fetch_error) => {
+                error = Some(provider_error_code(&fetch_error));
+                tracing::debug!(identity = %identity, error = %fetch_error, "tree fetch failed");
+                break;
+            }
+        }
+    }
+    let fetched = !pages.is_empty();
+    TreeFetchOutcome {
+        identity,
+        pages,
+        next_cursor: cursor,
+        fetched,
+        error,
+    }
 }
 
 struct TreeFetch {
@@ -454,49 +507,40 @@ impl IndexerState {
                     HashMap::new()
                 }
             };
-            for seed in &tree_targets {
-                let mut cursor = cursors.get(&seed.identity).copied().flatten();
-                let mut pages: Vec<Fetched<Tree>> = Vec::new();
-                let mut tree_error: Option<String> = None;
-                for _ in 0..self.config.tree_pages.max(1) {
-                    match self.provider.tree(&seed.identity, cursor, None).await {
-                        Ok(FetchedOrNotModified::Fetched(fetched)) => {
-                            let next = fetched.value.next_cursor;
-                            let empty = fetched
-                                .value
-                                .nodes
-                                .as_ref()
-                                .is_none_or(|nodes| nodes.is_empty());
-                            let last = next.is_none() || empty || next == cursor;
-                            cursor = if last { None } else { next };
-                            pages.push(fetched);
-                            if last {
-                                break;
-                            }
-                        }
-                        Ok(FetchedOrNotModified::NotModified { .. }) => break,
-                        Err(error) => {
-                            let code = provider_error_code(&error);
-                            note_optional_error(&mut inventory_errors, code);
-                            tree_error = Some(code.to_owned());
-                            tracing::debug!(identity = %seed.identity, %error, "tree fetch failed");
-                            break;
-                        }
-                    }
-                }
-                let fetched = !pages.is_empty();
-                if fetched {
-                    trees.push(TreeFetch {
-                        identity: seed.identity.clone(),
-                        pages,
+            // Fetch identities in bounded parallel batches. Sequential reads
+            // made the full 180-ID inventory take longer than the chain
+            // latency it feeds.
+            for chunk in tree_targets.chunks(INDEXER_FETCH_CONCURRENCY) {
+                let mut set = JoinSet::new();
+                for seed in chunk {
+                    let provider = self.provider.clone();
+                    let identity = seed.identity.clone();
+                    let cursor = cursors.get(&identity).copied().flatten();
+                    let pages_limit = self.config.tree_pages.max(1);
+                    set.spawn(async move {
+                        fetch_tree_pages(provider, identity, cursor, pages_limit).await
                     });
                 }
-                tree_sync.push(TreeSync {
-                    identity: seed.identity.clone(),
-                    next_cursor: cursor,
-                    fetched,
-                    error: tree_error,
-                });
+                while let Some(joined) = set.join_next().await {
+                    let outcome = joined.map_err(|error| {
+                        PollFailure::Incomplete(format!("tree fetch task failed: {error}"))
+                    })?;
+                    if let Some(code) = outcome.error {
+                        note_optional_error(&mut inventory_errors, code);
+                    }
+                    if !outcome.pages.is_empty() {
+                        trees.push(TreeFetch {
+                            identity: outcome.identity.clone(),
+                            pages: outcome.pages,
+                        });
+                    }
+                    tree_sync.push(TreeSync {
+                        identity: outcome.identity,
+                        next_cursor: outcome.next_cursor,
+                        fetched: outcome.fetched,
+                        error: outcome.error.map(str::to_owned),
+                    });
+                }
             }
 
             // Parent ANN evidence for the nodes just read, capped per poll.
@@ -521,22 +565,31 @@ impl IndexerState {
             } else {
                 self.config.parent_ann_sample
             };
-            let mut fetched_parents: HashSet<(i64, i64)> = HashSet::new();
-            for (tick, index) in parents.into_iter().take(parent_limit) {
-                match self.provider.parent_ann(tick, index).await {
-                    Ok(fetched) => {
-                        if fetched_parents.insert((tick, index)) {
+            let parent_targets: Vec<(i64, i64)> = parents.into_iter().take(parent_limit).collect();
+            for chunk in parent_targets.chunks(INDEXER_FETCH_CONCURRENCY) {
+                let mut set = JoinSet::new();
+                for (tick, index) in chunk {
+                    let provider = self.provider.clone();
+                    let tick = *tick;
+                    let index = *index;
+                    set.spawn(async move { (tick, index, provider.parent_ann(tick, index).await) });
+                }
+                while let Some(joined) = set.join_next().await {
+                    let (tick, index, result) = joined.map_err(|error| {
+                        PollFailure::Incomplete(format!("parent ANN task failed: {error}"))
+                    })?;
+                    match result {
+                        Ok(fetched) => {
                             tracing::debug!(tick, index, "indexed extendable tree node ANN");
                             parent_anns.push(fetched);
                         }
-                    }
-                    Err(error) if error.is_unauthorized() => {
-                        note_optional_error(&mut inventory_errors, provider_error_code(&error));
-                        break;
-                    }
-                    Err(error) => {
-                        note_optional_error(&mut inventory_errors, provider_error_code(&error));
-                        tracing::debug!(tick, index, %error, "parent ANN fetch failed");
+                        Err(error) if error.is_unauthorized() => {
+                            note_optional_error(&mut inventory_errors, provider_error_code(&error));
+                        }
+                        Err(error) => {
+                            note_optional_error(&mut inventory_errors, provider_error_code(&error));
+                            tracing::debug!(tick, index, %error, "parent ANN fetch failed");
+                        }
                     }
                 }
             }
