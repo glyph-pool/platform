@@ -1,16 +1,24 @@
-use axum::{routing::get, Json, Router};
+use std::sync::Arc;
+use std::time::Duration;
+
+use glyph_pool_accounting::{app, Service};
 use glyph_pool_common::{service_name, Metrics};
-use serde_json::{json, Value};
+use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let service = service_name("accounting");
     let metrics = Metrics::new(&service);
-    let app = Router::new().route("/v1/accounting/summary", get(summary));
-
-    glyph_pool_common::serve_with_metrics(service, app, metrics).await
-}
-
-async fn summary() -> Json<Value> {
-    Json(json!({"status": "not_implemented", "service": "accounting"}))
+    let database = std::env::var("DATABASE_URL")
+        .ok()
+        .filter(|url| !url.trim().is_empty())
+        .map(|url| {
+            PgPoolOptions::new()
+                .max_connections(5)
+                .acquire_timeout(Duration::from_secs(2))
+                .connect_lazy(url.trim())
+        })
+        .transpose()?;
+    let state = Arc::new(Service::from_env(database));
+    glyph_pool_common::serve_with_metrics(service, app(state), metrics).await
 }

@@ -7,10 +7,13 @@ const app = new Hono();
 app.use(
   "/api/auth/*",
   cors({
-    origin: (process.env.BETTER_AUTH_TRUSTED_ORIGINS ?? "")
-      .split(",")
-      .map((origin) => origin.trim())
-      .filter(Boolean) || ["https://pool.glyphq.org"],
+    origin: (() => {
+      const origins = (process.env.BETTER_AUTH_TRUSTED_ORIGINS ?? "")
+        .split(",")
+        .map((origin) => origin.trim())
+        .filter(Boolean);
+      return origins.length > 0 ? origins : ["https://pool.glyphq.org"];
+    })(),
     credentials: true,
     allowHeaders: ["Content-Type", "Authorization"],
     allowMethods: ["GET", "POST", "OPTIONS"],

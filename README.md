@@ -10,7 +10,7 @@ selects a fresh indexed epoch plus a live hosted identity, anchor, task and
 virtual root, and returns a task-bearing lease the real bpp9000 miner can run.
 The indexer is real: it polls a read-only upstream provider, persists the epoch
 context, hosted assignments, tenant float and anchors/task data in Postgres,
-and the gateway reports `mode: "live"` from that snapshot when it is fresh. The verifier has a real bpp9000 scorer core (`crates/scorer`) and replays pinned golden fixtures. When `DATABASE_URL` is set it also replays a live root-child candidate from `dry_run_leases` plus indexed epoch/task/anchor/root state; missing or inconsistent state returns `not_configured`. Submission and payouts remain placeholders.
+and the gateway reports `mode: "live"` from that snapshot when it is fresh. The verifier has a real bpp9000 scorer core (`crates/scorer`) and replays pinned golden fixtures. When `DATABASE_URL` is set it also replays a live root-child candidate from the canonical `leases` table plus indexed epoch/task/anchor/root state; missing or inconsistent state returns `not_configured`. Submission and payouts remain placeholders.
 
 ## Layout
 
@@ -24,14 +24,18 @@ services/scheduler  POST /v1/leases:grant (internal), GET /v1/scheduler/status
 services/verifier   POST /v1/verify              -> fixture replay + DB-bound live root-child replay
 services/indexer    live provider indexer: GET /v1/indexer/status
 services/submitter  GET  /v1/submitter/status
-services/accounting GET  /v1/accounting/summary
+services/accounting GET  /v1/accounting/summary, POST /v1/accounting/close (internal)
 services/payout     GET  /v1/payout/status
 services/governance GET  /v1/governance/status
 openapi/            gateway contract
 migrations/         Postgres schema for the production path
 ```
 
-Each service has its own binary (`gateway`, `scheduler`, ...).
+Each service has its own binary (`gateway`, `scheduler`, ...). Accounting close
+is internal: set `ACCOUNTING_TOKEN` and send it as a bearer token (or
+`x-accounting-token`); `POOL_FEE_PERCENT` is the fallback pool fee when the
+epoch row has no `pool_fee_percent`. Accounting reads `POOL_FEE_PERCENT` and
+`OMEGA_MAX`; it never signs or broadcasts a payout.
 
 ## Standard endpoints and environment
 
@@ -62,9 +66,20 @@ Environment:
 - `INDEXER_STALENESS_SECS` — age after which the indexer's status is `stale`
   and `/readyz` goes back to `503`, default `180` (or three poll intervals,
   whichever is larger).
-- `INDEXER_ROOT_SAMPLE` — identities whose root ANN is fetched per poll,
-  default `10`; `0` means all. Full coverage is possible at the cost of one
-  read per identity.
+- `INDEXER_ROOT_SAMPLE` — scheduler-eligible identities whose root ANN is
+  fetched per poll, default `0` (all). The scheduler leases join
+  `provider_roots` with `should_mine_for=true`, so all is the production
+  default; set it only when you deliberately bound coverage.
+- `INDEXER_BALANCE_SAMPLE` — assignments whose balance is read per poll,
+  default `0` (all). `INDEXER_BALANCE_BATCH` (default `20`) and
+  `INDEXER_BALANCE_PAUSE_MS` (default `50`) pace the reads so a full inventory
+  does not burst the provider.
+- `INDEXER_TREE_SAMPLE` — scheduler-eligible identities whose recent tree page
+  is ingested per poll, default `20`; `INDEXER_TREE_PAGES` (default `1`) bounds
+  pages per identity and `INDEXER_PARENT_ANN_SAMPLE` (default `20`) bounds
+  parent ANN reads per poll. `0` sample means all and `0` pages means `1`.
+- `INDEXER_RECEIPT_SAMPLE` — recent `submissions.dedup_id` rows whose provider
+  receipt is refreshed per poll, default `20`; `0` disables receipt refresh.
 - `GATEWAY_STALENESS_SECS` — age after which the gateway summary falls back to
   `demo`, default `180`.
 - `SCHEDULER_URL` — internal scheduler base URL. When set together with
@@ -133,7 +148,12 @@ code, never provider prose.
 The indexer also fetches the prediction identity projection (so
 `pool_assignments.next_epoch_position` is populated when the provider reports
 it) and a bounded sample of root ANNs into `provider_roots` (decoded
-`ann_sha256`, exact `raw_bytes`, and `raw_sha256`).
+`ann_sha256`, exact `raw_bytes`, and `raw_sha256`). Gate A inventory adds
+per-assignment balances (`identity_balances`), the computor feed
+(`computors`), bounded tree pages and parent ANNs (`tree_nodes`, `parent_anns`,
+`tree_sync`) and provider receipts for recent submission dedup ids
+(`solution_receipts`). Optional feeds never gate readiness; their last stable
+error codes and counts are served by `GET /v1/indexer/inventory`.
 
 The schema also reserves trusted read-only tables for server-side verifier
 binding: `tree_nodes` (identity, self tick/index, parent ref, anchor, depth,
@@ -177,22 +197,28 @@ unless `qualifiedIndexed=true` and the context and assignment epochs agree
 (`seats.known`). A real zero is reported as `0`; an unindexed seat list is not.
 `seats.target` stays `225` and fees stay `1.2`/`6.0`.
 
-`workers_online`, `leases_active` and `candidates_verified` are demo counters
-backed by the gateway's `RwLock`. To avoid labelling demo activity as live,
-live/stale summaries report `0` with `counters_source: "not_indexed"` until
-worker/lease/candidate accounting is persisted and counted from Postgres;
-demo summaries use `counters_source: "in_memory_demo"`. Counters are never
-mixed across modes.
+`workers_online`, `leases_active` and `candidates_verified` come from the
+canonical Postgres control plane when a database is configured
+(`counters_source: "database"`): active workers, unexpired leases for the
+summary epoch, and accepted candidates for that epoch. Without a database the
+gateway reports its in-memory demo counters (`counters_source:
+"in_memory_demo"`). Counters are never mixed across modes, and a configured
+but unreachable database reports zero canonical counters rather than demo
+activity.
 
-## Phase 1A dry-run leases
+## Phase 1A scheduler-backed leases
 
 Set `SCHEDULER_URL`, `SCHEDULER_TOKEN` and `VERIFIER_URL` and the gateway stops
 issuing demo leases: `POST /v1/leases:pull` calls `POST /v1/leases:grant` on the
 scheduler with `{worker_id}` and the scheduler bearer token, persists the
-returned lease in `dry_run_leases`, and returns it unchanged. Worker
-registrations are persisted in `dry_run_workers`. With no scheduler configured
-the endpoint returns `503 leases_not_configured` (demo leases are opt-in via
-`ALLOW_DEMO_LEASES=1`).
+returned lease in the canonical `leases` table, and returns the stored task.
+Worker registrations are persisted in `workers` with only a SHA-256 token hash;
+the plaintext `wk_...` token is returned once. Worker requests authenticate by
+hashing the bearer token and checking `workers.status = 'active'`. With a
+database but no scheduler configured the endpoint returns
+`503 leases_not_configured`; the in-memory demo lease path is available only
+without a database, and is opt-in via `ALLOW_DEMO_LEASES=1` for a gateway that
+has none.
 
 The scheduler builds a lease only from indexed state; it never invents data:
 
@@ -218,15 +244,19 @@ Missing or stale indexed data is a typed scheduler error: `503 no_fresh_epoch`,
 
 Candidates for scheduler leases carry `nonce_hex` (the lease nonce) and
 `child_ann_hash` (first 32 bits of `K12(ANN)` little-endian, 8 hex chars). The
-gateway checks worker ownership, lease expiry (against the indexed epoch tick),
-nonce range and evidence, inserts the candidate in `dry_run_candidates`
-(`(lease_id, nonce)` is unique, so a replay is rejected as
+gateway reloads the lease from `leases` by lease id and the authenticated
+worker key, checks lease expiry (against the indexed epoch tick) and the nonce
+range (top 24 bytes match the lease base nonce, the base tail is zero, and the
+nonce tail equals the submitted offset), inserts the candidate in `candidates`
+(`status = 'pending'`, `(lease_id, nonce)` unique, so a replay is rejected as
 `duplicate_candidate`), and posts `{lease_id, nonce_hex, claimed_score,
-claimed_ann_hash}` to `${VERIFIER_URL}/v1/verify`. The verifier verdict is
-stored and returned; a missing verifier (`503 verifier_not_configured`) or an
-unavailable/5xx verifier (`503 verifier_unavailable`) is never treated as
-accepted. Demo leases keep the old in-memory validation and never call the
-verifier.
+claimed_ann_hash}` to `${VERIFIER_URL}/v1/verify`. The candidate becomes
+`accepted` only when the verifier returns both `accepted` and `admissible`;
+otherwise it is `rejected` with `not_admissible` or the verifier reason, and
+the full verifier response is stored in `candidates.verifier`. A missing
+verifier (`503 verifier_not_configured`) or an unavailable/5xx verifier (`503
+verifier_unavailable`) is never treated as accepted. Demo leases keep the old
+in-memory validation and never call the verifier.
 
 ## Demo-only behaviour
 
@@ -245,9 +275,15 @@ verifier.
 ## Store schema
 
 `migrations/0001_init.sql` defines workers, leases, candidates, epochs, shares,
-ledger entries, payouts, proposals and votes. `migrations/0003_dry_run.sql`
-adds the Phase 1A `dry_run_workers`, `dry_run_leases` and `dry_run_candidates`
-tables. `migrations/0002_live_index.sql` adds the read-only index: `identities`, `epoch_contexts`, `pool_snapshots`,
+ledger entries, payouts, proposals and votes. `migrations/0004_control_plane.sql`
+adds the canonical control-plane columns used by the worker path (lease task
+payloads and worker keys, candidate nonce/ANN/admissibility/verifier evidence,
+submissions, accounts and accounting tables). `migrations/0005_accounting.sql`
+adds post-donation `revenue_observations`, frozen per-candidate evidence on
+`share_weights`, and the fee/reserve counts stored by a close.
+`migrations/0003_dry_run.sql`
+retains the Phase 1A `dry_run_*` tables as historical evidence only; the live
+gateway path does not read or write them. `migrations/0002_live_index.sql` adds the read-only index: `identities`, `epoch_contexts`, `pool_snapshots`,
 `pool_assignments`, `tenants`, `anchors`, `task_data`, `provider_roots`,
 `prediction_identities`, `tree_nodes`, `parent_anns`, `solution_receipts` and
 the single-row `indexer_state` cursor/status. All feeds store exact raw bytes
@@ -295,10 +331,7 @@ to GHCR with the workflow token via stdin.
 
 ## Production gaps
 
-- Durable storage for worker tokens and DB-backed accounting in the live
-  summary; dry-run workers, leases and candidates are persisted but the summary
-  still reports `not_indexed`.
-- Hashed worker tokens, token rotation/revocation, rate limiting and audit.
+- Token rotation/revocation, rate limiting and audit.
 - Real epoch/tick/seat accounting and on-chain identity validation.
 - bpp9000 replay verification and candidate scoring.
 - Transparent, idempotent submission and payout pipelines with reconciliation.

@@ -1,7 +1,7 @@
 //! DB-bound root-child replay.
 //!
 //! Every trust input comes from the read-only index: the lease and its task
-//! from `dry_run_leases`, epoch parameters and nonce rules from
+//! from `leases`, epoch parameters and nonce rules from
 //! `epoch_contexts`, the target column from `task_data`, the anchor digest
 //! from `anchors`, the mining public key from `pool_assignments`, and the
 //! root ANN from `provider_roots`. The request contributes only a lease id, a
@@ -85,7 +85,15 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
     };
     let offset = u64::from_be_bytes(nonce[24..].try_into().expect("eight-byte tail"));
     let base_tail = u64::from_be_bytes(lease_nonce[24..].try_into().expect("eight-byte tail"));
-    if nonce[..24] != lease_nonce[..24] || base_tail != 0 || offset >= lease.nonce_count {
+    // Older single-nonce leases carry the whole nonce in the task; accept
+    // exactly that base. Multi-nonce leases carry a zero tail and the
+    // candidate supplies the offset.
+    let nonce_out_of_range = if lease.nonce_count == 1 {
+        nonce != lease_nonce
+    } else {
+        nonce[..24] != lease_nonce[..24] || base_tail != 0 || offset >= lease.nonce_count
+    };
+    if nonce_out_of_range {
         return Ok(Verdict::rejected_with_claim(
             Reason::Nonce,
             "nonce_hex is outside the lease nonce range",
@@ -365,7 +373,7 @@ struct LeaseRow {
 async fn load_lease(pool: &PgPool, lease_id: &str) -> Result<LeaseRow, Failure> {
     let row = sqlx::query(
         "SELECT identity, epoch, anchor_tick, nonce_count, expires_at_tick, task_hash, task
-           FROM dry_run_leases
+           FROM leases
           WHERE lease_id = $1",
     )
     .bind(lease_id)

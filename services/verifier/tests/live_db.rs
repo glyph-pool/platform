@@ -1,6 +1,5 @@
-//! DB-backed live verifier tests. Each test gets an isolated schema; the
-//! `dry_run_leases` table is a test-only fixture because the scheduler
-//! migration owns it in production.
+//! DB-backed live verifier tests. Each test gets an isolated schema and seeds
+//! the canonical `workers`/`leases` control-plane tables.
 
 use std::env;
 use std::path::Path;
@@ -74,25 +73,10 @@ async fn test_pool() -> Option<PgPool> {
         .execute(&pool)
         .await
         .ok()?;
-    // Test-only stand-in for the scheduler-owned migration 0003.
-    sqlx::raw_sql(
-        "CREATE TABLE dry_run_leases (
-            lease_id text PRIMARY KEY,
-            worker_id text NOT NULL,
-            identity text NOT NULL,
-            epoch bigint NOT NULL,
-            anchor_tick bigint NOT NULL,
-            nonce_start bigint NOT NULL,
-            nonce_count bigint NOT NULL CHECK (nonce_count > 0),
-            task_hash text NOT NULL,
-            expires_at_tick bigint NOT NULL,
-            task jsonb NOT NULL,
-            created_at timestamptz NOT NULL DEFAULT now()
-        )",
-    )
-    .execute(&pool)
-    .await
-    .ok()?;
+    sqlx::raw_sql(include_str!("../../../migrations/0004_control_plane.sql"))
+        .execute(&pool)
+        .await
+        .ok()?;
     admin.close().await;
     Some(pool)
 }
@@ -272,14 +256,22 @@ async fn seed(pool: &PgPool) -> Seeded {
     .unwrap();
 
     let lease_id = format!("l_{}", SCHEMA_COUNTER.load(Ordering::Relaxed));
+    let token_hash = hex(&Sha256::digest(lease_id.as_bytes()));
     sqlx::query(
-        "INSERT INTO dry_run_leases (
+        "INSERT INTO workers (worker_id, name, version, token_hash)
+         VALUES ('w_1', 'rig', '0.1.0', $1)",
+    )
+    .bind(&token_hash)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO leases (
             lease_id, worker_id, identity, epoch, anchor_tick, nonce_start,
             nonce_count, task_hash, expires_at_tick, task
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+         ) VALUES ($1,(SELECT id FROM workers WHERE worker_id = 'w_1'),$2,$3,$4,$5,$6,$7,$8,$9)",
     )
     .bind(&lease_id)
-    .bind("w_1")
     .bind(IDENTITY)
     .bind(EPOCH)
     .bind(ANCHOR_TICK)
@@ -474,7 +466,7 @@ async fn live_replay_performs_no_writes() {
     sqlx::raw_sql(
         "CREATE FUNCTION reject_mutation() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'live verifier attempted a write'; END $$;
-         CREATE TRIGGER no_write_leases BEFORE INSERT OR UPDATE OR DELETE ON dry_run_leases
+         CREATE TRIGGER no_write_leases BEFORE INSERT OR UPDATE OR DELETE ON leases
             FOR EACH ROW EXECUTE FUNCTION reject_mutation();
          CREATE TRIGGER no_write_task BEFORE INSERT OR UPDATE OR DELETE ON task_data
             FOR EACH ROW EXECUTE FUNCTION reject_mutation();

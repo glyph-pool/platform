@@ -249,10 +249,8 @@ async fn grant_returns_task_bearing_lease() {
     assert_eq!(nonce[0], 1);
     assert_eq!(nonce[1], 0x21);
     assert_eq!(nonce[2], 0);
-    assert_eq!(
-        lease["nonce_start"].as_u64().unwrap(),
-        u64::from_be_bytes(nonce[..8].try_into().unwrap())
-    );
+    assert_eq!(lease["nonce_start"].as_u64().unwrap(), 0);
+    assert_eq!(&nonce[24..], &[0u8; 8]);
 
     let public_key = task["public_key"].as_str().unwrap();
     assert_eq!(public_key, hex_encode(&[0x42u8; 32]));

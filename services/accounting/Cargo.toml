@@ -3,7 +3,11 @@ name = "glyph-pool-accounting"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Glyph Pool accounting service (scaffold)"
+description = "Glyph Pool accounting service: PPLNS close and double-entry ledger"
+
+[lib]
+name = "glyph_pool_accounting"
+path = "src/lib.rs"
 
 [[bin]]
 name = "accounting"
@@ -13,5 +17,15 @@ path = "src/main.rs"
 glyph-pool-common.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+chrono.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true

@@ -1,8 +1,9 @@
 //! Gateway service for the Glyph Pool control plane.
 //!
-//! The scaffold keeps all state in memory. Tokens are stored in plaintext so
-//! the demo flow works without a database; that is explicitly demo-only and
-//! must be replaced by a token hash before any real deployment.
+//! With a database the gateway is the canonical control plane: worker tokens
+//! are stored as SHA-256 hashes, leases live in `leases`, and candidates in
+//! `candidates`. The in-memory demo path remains only for tests and for a
+//! gateway started without `DATABASE_URL`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -25,6 +26,7 @@ use glyph_pool_protocol::{
     LeaseGrantRequest, LeasePullRequest, LeasePullResponse, PoolSummary, Seats,
     WorkerRegisterRequest, WorkerRegisterResponse,
 };
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
@@ -87,8 +89,22 @@ struct Inner {
 struct LeaseRecord {
     worker_id: String,
     lease: Lease,
-    /// True when the lease came from the scheduler and is verifier-bound.
-    scheduler: bool,
+}
+
+/// A worker authenticated from a bearer token. `worker_key` is the SHA-256
+/// token hash in DB mode and binds a lease to the credential that pulled it.
+struct AuthenticatedWorker {
+    worker_id: String,
+    worker_key: String,
+}
+
+/// A canonical lease loaded from Postgres.
+struct DbLease {
+    /// `leases.id` (uuid) used by candidate foreign keys.
+    id: Uuid,
+    /// `leases.worker_id` (uuid).
+    worker_id: Uuid,
+    lease: Lease,
 }
 
 #[derive(Clone)]
@@ -175,12 +191,13 @@ impl GatewayState {
                     (p.epoch = c.epoch) AS assignments_match,
                     (SELECT count(*) FROM pool_assignments a
                       WHERE a.epoch = c.epoch AND a.qualified) AS qualified,
-                    (SELECT count(*) FROM dry_run_workers) AS workers_online,
-                    (SELECT count(*) FROM dry_run_leases l
+                    (SELECT count(*) FROM workers w
+                      WHERE w.status = 'active') AS workers_online,
+                    (SELECT count(*) FROM leases l
                       WHERE l.epoch = c.epoch AND l.expires_at_tick > c.tick) AS leases_active,
-                    (SELECT count(*) FROM dry_run_candidates dc
-                      JOIN dry_run_leases l ON l.lease_id = dc.lease_id
-                      WHERE l.epoch = c.epoch AND dc.verdict = 'accepted') AS candidates_verified
+                    (SELECT count(*) FROM candidates cand
+                      JOIN leases l ON l.id = cand.lease_id
+                      WHERE l.epoch = c.epoch AND cand.status = 'accepted') AS candidates_verified
                FROM epoch_contexts c
                CROSS JOIN indexer_state s
                LEFT JOIN pool_snapshots p ON p.epoch = c.epoch
@@ -199,7 +216,7 @@ impl GatewayState {
         let row = match row {
             Ok(row) => row?,
             Err(error) => {
-                tracing::warn!(%error, "live index unavailable; serving demo summary");
+                tracing::warn!(%error, "live index unavailable");
                 return None;
             }
         };
@@ -273,6 +290,33 @@ async fn register_worker(
         return api_error(StatusCode::BAD_REQUEST, "invalid_version");
     }
 
+    if let Some(database) = state.database.as_ref() {
+        let token = format!("wk_{}", Uuid::new_v4().simple());
+        let token_hash = sha256_hex(&token);
+        let worker_id = format!("w_{}", Uuid::new_v4().simple());
+        if let Err(error) = sqlx::query(
+            "INSERT INTO workers (worker_id, name, version, token_hash)
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&worker_id)
+        .bind(name)
+        .bind(version)
+        .bind(&token_hash)
+        .execute(&database.pool)
+        .await
+        {
+            tracing::warn!(%error, "failed to persist worker registration");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
+        state.workers_registered.inc();
+        tracing::info!(%worker_id, %name, %version, "worker registered in database");
+        return (
+            StatusCode::OK,
+            Json(WorkerRegisterResponse { worker_id, token }),
+        )
+            .into_response();
+    }
+
     let token = format!("wk_{}", Uuid::new_v4().simple());
     let worker_id = {
         let mut inner = state.write();
@@ -283,12 +327,7 @@ async fn register_worker(
         worker_id
     };
     state.workers_registered.inc();
-    if let Some(database) = state.database.as_ref() {
-        if let Err(error) = persist_worker(&database.pool, &worker_id, name, version).await {
-            tracing::warn!(%error, %worker_id, "failed to persist dry-run worker");
-        }
-    }
-    tracing::info!(%worker_id, %name, %version, "worker registered");
+    tracing::info!(%worker_id, %name, %version, "worker registered in memory");
 
     (
         StatusCode::OK,
@@ -302,14 +341,11 @@ async fn pull_lease(
     headers: HeaderMap,
     Json(payload): Json<LeasePullRequest>,
 ) -> Response {
-    if !state.demo_leases && state.scheduler.is_none() {
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "leases_not_configured");
-    }
-    let worker_id = match authenticate(&state, &headers) {
-        Ok(worker_id) => worker_id,
+    let worker = match authenticate(&state, &headers).await {
+        Ok(worker) => worker,
         Err(response) => return response,
     };
-    if worker_id != payload.worker_id {
+    if worker.worker_id != payload.worker_id {
         return api_error(StatusCode::FORBIDDEN, "worker_mismatch");
     }
     if payload.max_leases == 0 {
@@ -317,9 +353,14 @@ async fn pull_lease(
     }
 
     if let Some(scheduler) = state.scheduler.clone() {
-        return pull_from_scheduler(&state, &scheduler, &worker_id).await;
+        return pull_from_scheduler(&state, &scheduler, &worker).await;
+    }
+    // A canonical (database-backed) gateway never issues demo leases.
+    if state.database.is_some() || !state.demo_leases {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "leases_not_configured");
     }
 
+    let worker_id = worker.worker_id;
     let lease = {
         let mut inner = state.write();
         inner.next_lease += 1;
@@ -342,7 +383,6 @@ async fn pull_lease(
             LeaseRecord {
                 worker_id: worker_id.clone(),
                 lease: lease.clone(),
-                scheduler: false,
             },
         );
         lease
@@ -358,21 +398,20 @@ async fn submit_candidate(
     headers: HeaderMap,
     Json(payload): Json<CandidateSubmitRequest>,
 ) -> Response {
-    let worker_id = match authenticate(&state, &headers) {
-        Ok(worker_id) => worker_id,
+    let worker = match authenticate(&state, &headers).await {
+        Ok(worker) => worker,
         Err(response) => return response,
     };
-    if worker_id != payload.worker_id {
+    if worker.worker_id != payload.worker_id {
         return api_error(StatusCode::FORBIDDEN, "worker_mismatch");
     }
 
-    let record = state.read().leases.get(&payload.lease_id).cloned();
-    match record {
-        Some(record) if record.scheduler => {
-            submit_scheduler_candidate(&state, &record, payload).await
-        }
-        _ => submit_demo_candidate(&state, &worker_id, payload),
+    if state.database.is_some() {
+        return submit_db_candidate(&state, &worker, payload).await;
     }
+
+    let worker_id = worker.worker_id;
+    submit_demo_candidate(&state, &worker_id, payload)
 }
 
 fn submit_demo_candidate(
@@ -420,55 +459,33 @@ fn submit_demo_candidate(
     (StatusCode::OK, Json(response)).into_response()
 }
 
-async fn submit_scheduler_candidate(
+async fn submit_db_candidate(
     state: &GatewayState,
-    record: &LeaseRecord,
+    worker: &AuthenticatedWorker,
     payload: CandidateSubmitRequest,
 ) -> Response {
-    let candidate_id = Uuid::new_v4();
-    let candidate_id_text = candidate_id.to_string();
-
-    if let Some(reason) = validate_scheduler_candidate(record, &payload) {
-        state.candidates_rejected.inc();
-        return rejected_candidate(candidate_id_text, reason);
-    }
-
-    let task_nonce = record.lease.task.as_ref().map(|task| task.nonce.as_str());
-    let nonce_hex = match payload.nonce_hex.as_deref().or(task_nonce) {
-        Some(value) if is_hex_32(value) => value.to_owned(),
-        _ => {
-            state.candidates_rejected.inc();
-            return rejected_candidate(candidate_id_text, "invalid_nonce");
-        }
-    };
-    if let Some(base_nonce) = task_nonce {
-        let base = hex32(base_nonce);
-        let nonce = hex32(&nonce_hex);
-        let valid = match (base, nonce) {
-            (Some(base), Some(nonce)) => {
-                let expected_offset = payload.nonce;
-                nonce[..24] == base[..24]
-                    && u64::from_be_bytes(base[24..].try_into().expect("eight-byte tail")) == 0
-                    && expected_offset < record.lease.nonce_count
-                    && u64::from_be_bytes(nonce[24..].try_into().expect("eight-byte tail"))
-                        == expected_offset
-            }
-            _ => false,
-        };
-        if !valid {
-            state.candidates_rejected.inc();
-            return rejected_candidate(candidate_id_text, "nonce_out_of_range");
-        }
-    }
-
-    let verifier = match state.verifier.as_ref() {
-        Some(verifier) => verifier,
-        None => return api_error(StatusCode::SERVICE_UNAVAILABLE, "verifier_not_configured"),
-    };
+    let candidate_id = Uuid::new_v4().to_string();
     let database = match state.database.as_ref() {
         Some(database) => database,
         None => return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"),
     };
+
+    let record = match load_db_lease(&database.pool, &payload.lease_id, &worker.worker_key).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            state.candidates_rejected.inc();
+            return rejected_candidate(candidate_id, "lease_not_found");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to load the lease");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
+    };
+
+    if let Some(reason) = validate_db_candidate(&payload) {
+        state.candidates_rejected.inc();
+        return rejected_candidate(candidate_id, reason);
+    }
 
     let tick = match epoch_tick(&database.pool, record.lease.epoch).await {
         Ok(Some(tick)) => tick,
@@ -480,14 +497,27 @@ async fn submit_scheduler_candidate(
     };
     if record.lease.expires_at_tick <= tick {
         state.candidates_rejected.inc();
-        return rejected_candidate(candidate_id_text, "lease_expired");
+        return rejected_candidate(candidate_id, "lease_expired");
     }
+
+    let nonce_hex = match validate_nonce_range(&record.lease, &payload) {
+        Ok(nonce_hex) => nonce_hex,
+        Err(reason) => {
+            state.candidates_rejected.inc();
+            return rejected_candidate(candidate_id, reason);
+        }
+    };
+
+    let verifier = match state.verifier.as_ref() {
+        Some(verifier) => verifier,
+        None => return api_error(StatusCode::SERVICE_UNAVAILABLE, "verifier_not_configured"),
+    };
 
     let inserted = match insert_candidate(
         &database.pool,
-        candidate_id,
-        &record.lease.lease_id,
-        &record.worker_id,
+        &candidate_id,
+        record.id,
+        record.worker_id,
         &payload,
         &nonce_hex,
     )
@@ -495,13 +525,13 @@ async fn submit_scheduler_candidate(
     {
         Ok(inserted) => inserted,
         Err(error) => {
-            tracing::warn!(%error, "failed to persist dry-run candidate");
+            tracing::warn!(%error, "failed to persist the candidate");
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
         }
     };
     if !inserted {
         state.candidates_rejected.inc();
-        return rejected_candidate(candidate_id_text, "duplicate_candidate");
+        return rejected_candidate(candidate_id, "duplicate_candidate");
     }
 
     let verdict = match call_verifier(
@@ -517,12 +547,12 @@ async fn submit_scheduler_candidate(
         Err(code) => {
             // A transient verifier failure must be retryable, so the pending
             // evidence row is dropped instead of poisoning the nonce.
-            let _ = delete_candidate(&database.pool, candidate_id).await;
+            let _ = delete_candidate(&database.pool, &candidate_id).await;
             return api_error(StatusCode::SERVICE_UNAVAILABLE, code);
         }
     };
 
-    if let Err(error) = update_candidate(&database.pool, candidate_id, &verdict).await {
+    if let Err(error) = update_candidate(&database.pool, &candidate_id, &verdict).await {
         tracing::warn!(%error, "failed to record the verifier verdict");
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
     }
@@ -532,33 +562,16 @@ async fn submit_scheduler_candidate(
         tracing::info!(
             lease_id = %record.lease.lease_id,
             nonce = payload.nonce,
-            %candidate_id_text,
+            %candidate_id,
             "candidate accepted by verifier"
         );
     } else {
         state.candidates_rejected.inc();
     }
-    (
-        StatusCode::OK,
-        Json(verdict.into_response(candidate_id_text)),
-    )
-        .into_response()
+    (StatusCode::OK, Json(verdict.into_response(candidate_id))).into_response()
 }
 
-fn validate_scheduler_candidate(
-    record: &LeaseRecord,
-    payload: &CandidateSubmitRequest,
-) -> Option<&'static str> {
-    if record.worker_id != payload.worker_id {
-        return Some("lease_worker_mismatch");
-    }
-    let nonce_end = record
-        .lease
-        .nonce_start
-        .saturating_add(record.lease.nonce_count);
-    if payload.nonce < record.lease.nonce_start || payload.nonce >= nonce_end {
-        return Some("nonce_out_of_range");
-    }
+fn validate_db_candidate(payload: &CandidateSubmitRequest) -> Option<&'static str> {
     if payload.score == 0 {
         return Some("score_not_positive");
     }
@@ -566,6 +579,35 @@ fn validate_scheduler_candidate(
         return Some("invalid_payload_hash");
     }
     None
+}
+
+/// The scheduler's nonce is the base for the lease: the top 24 bytes match,
+/// its eight-byte tail is zero, and the candidate supplies that tail offset.
+fn validate_nonce_range(
+    lease: &Lease,
+    payload: &CandidateSubmitRequest,
+) -> Result<String, &'static str> {
+    let task = lease.task.as_deref().ok_or("invalid_lease_task")?;
+    let base = hex32(&task.nonce).ok_or("invalid_lease_task")?;
+    let nonce_hex = payload.nonce_hex.as_deref().unwrap_or(&task.nonce);
+    let nonce = hex32(nonce_hex).ok_or("invalid_nonce")?;
+    let base_tail = u64::from_be_bytes(base[24..].try_into().expect("eight-byte tail"));
+    let offset = u64::from_be_bytes(nonce[24..].try_into().expect("eight-byte tail"));
+    // Older single-nonce leases carry the whole nonce in the task and accept
+    // exactly that base at offset 0. Multi-nonce leases carry a zero tail and
+    // the candidate supplies the offset.
+    let valid = if lease.nonce_count == 1 {
+        nonce == base && payload.nonce == 0
+    } else {
+        base_tail == 0
+            && nonce[..24] == base[..24]
+            && offset == payload.nonce
+            && offset < lease.nonce_count
+    };
+    if !valid {
+        return Err("nonce_out_of_range");
+    }
+    Ok(nonce_hex.to_owned())
 }
 
 fn rejected_candidate(candidate_id: String, reason: &str) -> Response {
@@ -583,8 +625,12 @@ fn rejected_candidate(candidate_id: String, reason: &str) -> Response {
 async fn pull_from_scheduler(
     state: &GatewayState,
     scheduler: &SchedulerView,
-    worker_id: &str,
+    worker: &AuthenticatedWorker,
 ) -> Response {
+    let database = match state.database.as_ref() {
+        Some(database) => database,
+        None => return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable"),
+    };
     let url = format!("{}/v1/leases:grant", scheduler.url.trim_end_matches('/'));
     let response = state
         .http
@@ -592,7 +638,7 @@ async fn pull_from_scheduler(
         .bearer_auth(&scheduler.token)
         .timeout(Duration::from_secs(5))
         .json(&LeaseGrantRequest {
-            worker_id: worker_id.to_owned(),
+            worker_id: worker.worker_id.clone(),
         })
         .send()
         .await;
@@ -629,26 +675,42 @@ async fn pull_from_scheduler(
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "scheduler_malformed_lease");
     };
 
-    if let Some(database) = state.database.as_ref() {
-        if let Err(error) = persist_lease(&database.pool, worker_id, &lease, task).await {
-            tracing::warn!(%error, lease_id = %lease.lease_id, "failed to persist lease");
+    let worker_uuid = match worker_uuid(&database.pool, &worker.worker_id).await {
+        Ok(Some(worker_uuid)) => worker_uuid,
+        Ok(None) => return api_error(StatusCode::UNAUTHORIZED, "invalid_token"),
+        Err(error) => {
+            tracing::warn!(%error, "failed to resolve the worker");
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
         }
+    };
+    if let Err(error) = persist_lease(
+        &database.pool,
+        worker_uuid,
+        &worker.worker_key,
+        &lease,
+        task,
+    )
+    .await
+    {
+        tracing::warn!(%error, lease_id = %lease.lease_id, "failed to persist lease");
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
     }
 
-    {
-        let mut inner = state.write();
-        inner.leases.insert(
-            lease.lease_id.clone(),
-            LeaseRecord {
-                worker_id: worker_id.to_owned(),
-                lease: lease.clone(),
-                scheduler: true,
-            },
-        );
-    }
+    // The stored task is authoritative: return exactly what Postgres holds so
+    // a restart cannot lose or mutate the lease payload.
+    let lease = match load_stored_lease(&database.pool, &lease.lease_id, &worker.worker_key).await {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            tracing::warn!(lease_id = %lease.lease_id, "lease was not visible after insert");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to reload the persisted lease");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
+    };
     state.leases_pulled.inc();
-    tracing::info!(%worker_id, lease_id = %lease.lease_id, "lease pulled from scheduler");
+    tracing::info!(worker_id = %worker.worker_id, lease_id = %lease.lease_id, "lease pulled from scheduler");
     (StatusCode::OK, Json(LeasePullResponse { lease })).into_response()
 }
 
@@ -659,11 +721,27 @@ struct VerifierVerdict {
     /// The frame-0 floor and other admission checks passed.
     admissible: bool,
     reason: Option<String>,
+    /// The full verifier response, persisted as `candidates.verifier`.
+    raw: serde_json::Value,
 }
 
 impl VerifierVerdict {
     fn submit_safe(&self) -> bool {
         self.accepted && self.admissible
+    }
+
+    fn rejection_reason(&self) -> Option<String> {
+        if self.submit_safe() {
+            None
+        } else if self.accepted {
+            Some("not_admissible".to_owned())
+        } else {
+            Some(
+                self.reason
+                    .clone()
+                    .unwrap_or_else(|| "verifier_rejected".to_owned()),
+            )
+        }
     }
 }
 
@@ -679,12 +757,7 @@ impl VerifierVerdict {
             CandidateSubmitResponse {
                 candidate_id,
                 status: CandidateStatus::Rejected,
-                reason: Some(if self.accepted {
-                    "not_admissible".to_owned()
-                } else {
-                    self.reason
-                        .unwrap_or_else(|| "verifier_rejected".to_owned())
-                }),
+                reason: self.rejection_reason(),
             }
         }
     }
@@ -722,66 +795,74 @@ async fn call_verifier(
         .await
         .map_err(|_| "verifier_unavailable")?;
     let status = response.status();
-    let body: Option<VerifierBody> = response.json().await.ok();
-    let Some(body) = body else {
-        return Err("verifier_unavailable");
-    };
+    let raw: serde_json::Value = response.json().await.map_err(|_| "verifier_unavailable")?;
+    let body: VerifierBody =
+        serde_json::from_value(raw.clone()).map_err(|_| "verifier_unavailable")?;
     if status.is_success() {
         Ok(VerifierVerdict {
             accepted: body.status == "accepted",
             admissible: body.admissible,
             reason: body.reason,
+            raw,
         })
     } else if status.is_client_error() && body.status == "rejected" {
         Ok(VerifierVerdict {
             accepted: false,
             admissible: false,
             reason: body.reason,
+            raw,
         })
     } else {
         Err("verifier_unavailable")
     }
 }
 
-async fn persist_worker(
-    pool: &PgPool,
-    worker_id: &str,
-    name: &str,
-    version: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO dry_run_workers (worker_id, name, version)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (worker_id) DO UPDATE SET
-            name = EXCLUDED.name,
-            version = EXCLUDED.version",
-    )
-    .bind(worker_id)
-    .bind(name)
-    .bind(version)
-    .execute(pool)
-    .await
-    .map(|_| ())
+fn sha256_hex(value: &str) -> String {
+    hex(&Sha256::digest(value.as_bytes()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+async fn worker_uuid(pool: &PgPool, worker_id: &str) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM workers WHERE worker_id = $1 AND status = 'active'")
+        .bind(worker_id)
+        .fetch_optional(pool)
+        .await
 }
 
 async fn persist_lease(
     pool: &PgPool,
-    worker_id: &str,
+    worker_uuid: Uuid,
+    worker_key: &str,
     lease: &Lease,
     task: &glyph_pool_protocol::LeaseTask,
 ) -> Result<(), sqlx::Error> {
     let task_json = serde_json::to_value(task).map_err(|error| {
         sqlx::Error::Protocol(format!("lease task is not serializable: {error}"))
     })?;
+    let task_bytes = serde_json::to_vec(task).map_err(|error| {
+        sqlx::Error::Protocol(format!("lease task is not serializable: {error}"))
+    })?;
+    let task_payload_hash = hex(&Sha256::digest(&task_bytes));
     sqlx::query(
-        "INSERT INTO dry_run_leases (
-            lease_id, worker_id, identity, epoch, anchor_tick, nonce_start,
-            nonce_count, task_hash, expires_at_tick, task
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)
+        "INSERT INTO leases (
+            lease_id, worker_id, worker_key, identity, epoch, anchor_tick,
+            nonce_start, nonce_count, task_hash, status, expires_at_tick, task,
+            class, parent_tick, parent_index, task_payload_hash
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'issued',$10,$11::jsonb,
+                   'start',$12,$13,$14)
          ON CONFLICT (lease_id) DO NOTHING",
     )
     .bind(&lease.lease_id)
-    .bind(worker_id)
+    .bind(worker_uuid)
+    .bind(worker_key)
     .bind(&lease.identity)
     .bind(saturating_i64(lease.epoch))
     .bind(saturating_i64(lease.anchor_tick))
@@ -790,9 +871,82 @@ async fn persist_lease(
     .bind(&lease.task_hash)
     .bind(saturating_i64(lease.expires_at_tick))
     .bind(task_json)
+    // A scheduler lease is a virtual-root child: parent = (0, 0xffffffff).
+    .bind(0i64)
+    .bind(4_294_967_295i64)
+    .bind(task_payload_hash)
     .execute(pool)
     .await
     .map(|_| ())
+}
+
+fn lease_from_row(row: &sqlx::postgres::PgRow) -> Result<Lease, sqlx::Error> {
+    let task: Option<serde_json::Value> = row.try_get("task")?;
+    let task = match task {
+        Some(value) => Some(Box::new(serde_json::from_value(value).map_err(
+            |error| sqlx::Error::Protocol(format!("stored lease task is invalid: {error}")),
+        )?)),
+        None => None,
+    };
+    let epoch: i64 = row.try_get("epoch")?;
+    let anchor_tick: i64 = row.try_get("anchor_tick")?;
+    let nonce_start: i64 = row.try_get("nonce_start")?;
+    let nonce_count: i64 = row.try_get("nonce_count")?;
+    let expires_at_tick: i64 = row.try_get("expires_at_tick")?;
+    Ok(Lease {
+        lease_id: row.try_get("lease_id")?,
+        identity: row.try_get("identity")?,
+        epoch: epoch.max(0) as u64,
+        anchor_tick: anchor_tick.max(0) as u64,
+        nonce_start: nonce_start.max(0) as u64,
+        nonce_count: nonce_count.max(0) as u64,
+        task_hash: row.try_get("task_hash")?,
+        expires_at_tick: expires_at_tick.max(0) as u64,
+        task,
+    })
+}
+
+async fn load_stored_lease(
+    pool: &PgPool,
+    lease_id: &str,
+    worker_key: &str,
+) -> Result<Option<Lease>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT lease_id, identity, epoch, anchor_tick, nonce_start, nonce_count,
+                task_hash, expires_at_tick, task
+           FROM leases
+          WHERE lease_id = $1 AND worker_key = $2",
+    )
+    .bind(lease_id)
+    .bind(worker_key)
+    .fetch_optional(pool)
+    .await?;
+    row.as_ref().map(lease_from_row).transpose()
+}
+
+async fn load_db_lease(
+    pool: &PgPool,
+    lease_id: &str,
+    worker_key: &str,
+) -> Result<Option<DbLease>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id, worker_id, lease_id, identity, epoch, anchor_tick, nonce_start,
+                nonce_count, task_hash, expires_at_tick, task
+           FROM leases
+          WHERE lease_id = $1 AND worker_key = $2",
+    )
+    .bind(lease_id)
+    .bind(worker_key)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(DbLease {
+        id: row.try_get("id")?,
+        worker_id: row.try_get("worker_id")?,
+        lease: lease_from_row(&row)?,
+    }))
 }
 
 async fn epoch_tick(pool: &PgPool, epoch: u64) -> Result<Option<u64>, sqlx::Error> {
@@ -807,25 +961,26 @@ async fn epoch_tick(pool: &PgPool, epoch: u64) -> Result<Option<u64>, sqlx::Erro
 
 async fn insert_candidate(
     pool: &PgPool,
-    candidate_id: Uuid,
-    lease_id: &str,
-    worker_id: &str,
+    candidate_id: &str,
+    lease_id: Uuid,
+    worker_id: Uuid,
     payload: &CandidateSubmitRequest,
     nonce_hex: &str,
 ) -> Result<bool, sqlx::Error> {
     let result = sqlx::query(
-        "INSERT INTO dry_run_candidates (
-            candidate_id, lease_id, worker_id, nonce, nonce_hex, score,
-            ann_hash, verdict, reason
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',NULL)
+        "INSERT INTO candidates (
+            candidate_id, lease_id, worker_id, nonce, score, payload_hash,
+            status, nonce_hex, child_ann_hash, admissible
+         ) VALUES ($1,$2,$3,$4,$5,$6,'pending',$7,$8,NULL)
          ON CONFLICT (lease_id, nonce) DO NOTHING",
     )
     .bind(candidate_id)
     .bind(lease_id)
     .bind(worker_id)
     .bind(saturating_i64(payload.nonce))
-    .bind(nonce_hex)
     .bind(saturating_i64(payload.score))
+    .bind(&payload.payload_hash)
+    .bind(nonce_hex)
     .bind(payload.child_ann_hash.as_deref())
     .execute(pool)
     .await?;
@@ -834,11 +989,13 @@ async fn insert_candidate(
 
 async fn update_candidate(
     pool: &PgPool,
-    candidate_id: Uuid,
+    candidate_id: &str,
     verdict: &VerifierVerdict,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE dry_run_candidates SET verdict = $2, reason = $3
+        "UPDATE candidates
+            SET status = $2, reason = $3, admissible = $4, verifier = $5,
+                updated_at = now()
           WHERE candidate_id = $1",
     )
     .bind(candidate_id)
@@ -847,14 +1004,16 @@ async fn update_candidate(
     } else {
         "rejected"
     })
-    .bind(verdict.reason.as_deref())
+    .bind(verdict.rejection_reason())
+    .bind(verdict.admissible)
+    .bind(&verdict.raw)
     .execute(pool)
     .await
     .map(|_| ())
 }
 
-async fn delete_candidate(pool: &PgPool, candidate_id: Uuid) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM dry_run_candidates WHERE candidate_id = $1")
+async fn delete_candidate(pool: &PgPool, candidate_id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM candidates WHERE candidate_id = $1")
         .bind(candidate_id)
         .execute(pool)
         .await
@@ -866,7 +1025,56 @@ fn saturating_i64(value: u64) -> i64 {
 }
 
 async fn pool_summary(State(state): State<GatewayState>) -> Json<PoolSummary> {
-    let (demo_epoch, demo_tick, workers_online, leases_active, candidates_verified) = {
+    if state.database.is_some() {
+        if let Some(snapshot) = state.live_snapshot().await {
+            return Json(PoolSummary {
+                mode: if snapshot.stale { "stale" } else { "live" }.to_owned(),
+                epoch: snapshot.epoch,
+                tick: snapshot.tick,
+                stale: snapshot.stale,
+                last_success_at: Some(snapshot.last_success_at.to_rfc3339()),
+                age_secs: Some(snapshot.age_secs),
+                counters_source: "database".to_owned(),
+                workers_online: snapshot.workers_online,
+                leases_active: snapshot.leases_active,
+                candidates_verified: snapshot.candidates_verified,
+                seats: Seats {
+                    target: SEATS_TARGET,
+                    active: snapshot.qualified,
+                    known: snapshot.qualified.is_some(),
+                },
+                fees: Fees {
+                    pool_percent: POOL_FEE_PERCENT,
+                    provider_percent: PROVIDER_FEE_PERCENT,
+                },
+            });
+        }
+        // The database is configured but no indexed snapshot is available.
+        // Never fall back to in-memory demo counters in this mode.
+        return Json(PoolSummary {
+            mode: "demo".to_owned(),
+            epoch: 0,
+            tick: 0,
+            stale: false,
+            last_success_at: None,
+            age_secs: None,
+            counters_source: "database".to_owned(),
+            workers_online: 0,
+            leases_active: 0,
+            candidates_verified: 0,
+            seats: Seats {
+                target: SEATS_TARGET,
+                active: None,
+                known: false,
+            },
+            fees: Fees {
+                pool_percent: POOL_FEE_PERCENT,
+                provider_percent: PROVIDER_FEE_PERCENT,
+            },
+        });
+    }
+
+    let (epoch, tick, workers_online, leases_active, candidates_verified) = {
         let inner = state.read();
         let leases_active = inner
             .leases
@@ -881,58 +1089,27 @@ async fn pool_summary(State(state): State<GatewayState>) -> Json<PoolSummary> {
             inner.candidates_verified,
         )
     };
-
-    let live = state.live_snapshot().await;
-    let summary = match live {
-        Some(snapshot) => {
-            // The in-memory worker/lease demo is not a live accounting source.
-            // Until the scheduler is DB-backed, live/stale summaries report
-            // zero instead of mixing demo counters into live numbers.
-            PoolSummary {
-                mode: if snapshot.stale { "stale" } else { "live" }.to_owned(),
-                epoch: snapshot.epoch,
-                tick: snapshot.tick,
-                stale: snapshot.stale,
-                last_success_at: Some(snapshot.last_success_at.to_rfc3339()),
-                age_secs: Some(snapshot.age_secs),
-                counters_source: "dry_run_db".to_owned(),
-                workers_online: snapshot.workers_online,
-                leases_active: snapshot.leases_active,
-                candidates_verified: snapshot.candidates_verified,
-                seats: Seats {
-                    target: SEATS_TARGET,
-                    active: snapshot.qualified,
-                    known: snapshot.qualified.is_some(),
-                },
-                fees: Fees {
-                    pool_percent: POOL_FEE_PERCENT,
-                    provider_percent: PROVIDER_FEE_PERCENT,
-                },
-            }
-        }
-        None => PoolSummary {
-            mode: "demo".to_owned(),
-            epoch: demo_epoch,
-            tick: demo_tick,
-            stale: false,
-            last_success_at: None,
-            age_secs: None,
-            counters_source: "in_memory_demo".to_owned(),
-            workers_online,
-            leases_active,
-            candidates_verified,
-            seats: Seats {
-                target: SEATS_TARGET,
-                active: None,
-                known: false,
-            },
-            fees: Fees {
-                pool_percent: POOL_FEE_PERCENT,
-                provider_percent: PROVIDER_FEE_PERCENT,
-            },
+    Json(PoolSummary {
+        mode: "demo".to_owned(),
+        epoch,
+        tick,
+        stale: false,
+        last_success_at: None,
+        age_secs: None,
+        counters_source: "in_memory_demo".to_owned(),
+        workers_online,
+        leases_active,
+        candidates_verified,
+        seats: Seats {
+            target: SEATS_TARGET,
+            active: None,
+            known: false,
         },
-    };
-    Json(summary)
+        fees: Fees {
+            pool_percent: POOL_FEE_PERCENT,
+            provider_percent: PROVIDER_FEE_PERCENT,
+        },
+    })
 }
 
 /// Scheduler URL and bearer token, from `SCHEDULER_URL`/`SCHEDULER_TOKEN`.
@@ -1001,18 +1178,53 @@ fn validate_candidate(inner: &Inner, payload: &CandidateSubmitRequest) -> Option
     None
 }
 
-fn authenticate(state: &GatewayState, headers: &HeaderMap) -> Result<String, Response> {
+async fn authenticate(
+    state: &GatewayState,
+    headers: &HeaderMap,
+) -> Result<AuthenticatedWorker, Response> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(parse_bearer_token)
         .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "missing_bearer_token"))?;
-    state
+
+    if let Some(database) = state.database.as_ref() {
+        let token_hash = sha256_hex(token);
+        let row = sqlx::query(
+            "UPDATE workers SET last_seen_at = now()
+              WHERE token_hash = $1 AND status = 'active'
+              RETURNING worker_id",
+        )
+        .bind(&token_hash)
+        .fetch_optional(&database.pool)
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "worker authentication query failed");
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable")
+        })?;
+        let Some(row) = row else {
+            return Err(api_error(StatusCode::UNAUTHORIZED, "invalid_token"));
+        };
+        let worker_id: String = row.try_get("worker_id").map_err(|error| {
+            tracing::warn!(%error, "worker authentication row is malformed");
+            api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable")
+        })?;
+        return Ok(AuthenticatedWorker {
+            worker_id,
+            worker_key: token_hash,
+        });
+    }
+
+    let worker_id = state
         .read()
         .tokens
         .get(token)
         .cloned()
-        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "invalid_token"))
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "invalid_token"))?;
+    Ok(AuthenticatedWorker {
+        worker_id,
+        worker_key: token.to_owned(),
+    })
 }
 
 fn parse_bearer_token(value: &str) -> Option<&str> {
@@ -1043,7 +1255,44 @@ fn is_hex(value: &str) -> bool {
 
 #[cfg(test)]
 mod verdict_tests {
-    use super::VerifierVerdict;
+    use super::{validate_nonce_range, CandidateSubmitRequest, Lease, VerifierVerdict};
+    use glyph_pool_protocol::LeaseTask;
+
+    fn lease_with(task_nonce: &str, nonce_count: u64) -> Lease {
+        Lease {
+            lease_id: "l_1".to_owned(),
+            identity: "ID-1".to_owned(),
+            epoch: 242,
+            anchor_tick: 1000,
+            nonce_start: 0,
+            nonce_count,
+            task_hash: "ab".repeat(32),
+            expires_at_tick: 1010,
+            task: Some(Box::new(LeaseTask {
+                mining_seed: "11".repeat(32),
+                public_key: "22".repeat(32),
+                nonce: task_nonce.to_owned(),
+                anchor: "33".repeat(32),
+                targets: "00".repeat(8828),
+                advance_threshold: 3504,
+                population_threshold: 1024,
+                solution_threshold: 4350,
+                shift_limit: 68,
+            })),
+        }
+    }
+
+    fn payload(nonce: u64, nonce_hex: &str) -> CandidateSubmitRequest {
+        CandidateSubmitRequest {
+            lease_id: "l_1".to_owned(),
+            worker_id: "w_1".to_owned(),
+            nonce,
+            score: 4350,
+            payload_hash: "ab".repeat(32),
+            nonce_hex: Some(nonce_hex.to_owned()),
+            child_ann_hash: Some("275faa40".to_owned()),
+        }
+    }
 
     #[test]
     fn below_floor_verdict_is_not_submit_safe() {
@@ -1051,11 +1300,55 @@ mod verdict_tests {
             accepted: true,
             admissible: false,
             reason: Some("S_OK".to_owned()),
+            raw: serde_json::Value::Null,
         };
         assert!(!verdict.submit_safe());
         assert_eq!(
             verdict.into_response("c_1".to_owned()).reason.as_deref(),
             Some("not_admissible")
+        );
+    }
+
+    #[test]
+    fn single_nonce_lease_accepts_only_the_exact_base_at_offset_zero() {
+        // Older leases pack the whole nonce, including a non-zero tail.
+        let base = "01".repeat(32);
+        let lease = lease_with(&base, 1);
+        assert!(validate_nonce_range(&lease, &payload(0, &base)).is_ok());
+        let other = "02".repeat(32);
+        assert_eq!(
+            validate_nonce_range(&lease, &payload(0, &other)),
+            Err("nonce_out_of_range")
+        );
+        assert_eq!(
+            validate_nonce_range(&lease, &payload(1, &base)),
+            Err("nonce_out_of_range")
+        );
+    }
+
+    #[test]
+    fn multi_nonce_lease_requires_zero_base_tail_and_offset_in_range() {
+        let base = format!("0121{}", "00".repeat(30));
+        let lease = lease_with(&base, 2);
+        let offset_one = format!("0121{}{:016x}", "00".repeat(22), 1);
+        assert!(validate_nonce_range(&lease, &payload(1, &offset_one)).is_ok());
+        // Offset must match the payload nonce and stay below nonce_count.
+        assert_eq!(
+            validate_nonce_range(&lease, &payload(2, &offset_one)),
+            Err("nonce_out_of_range")
+        );
+        let offset_two = format!("0121{}{:016x}", "00".repeat(22), 2);
+        assert_eq!(
+            validate_nonce_range(&lease, &payload(2, &offset_two)),
+            Err("nonce_out_of_range")
+        );
+        // A non-zero base tail is not a multi-nonce base.
+        let tailed = format!("0121{}{:016x}", "00".repeat(22), 5);
+        let tailed_lease = lease_with(&tailed, 2);
+        let tailed_offset = format!("0121{}{:016x}", "00".repeat(22), 6);
+        assert_eq!(
+            validate_nonce_range(&tailed_lease, &payload(6, &tailed_offset)),
+            Err("nonce_out_of_range")
         );
     }
 }

@@ -3,7 +3,7 @@ name = "glyph-pool-submitter"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Glyph Pool submitter service (scaffold)"
+description = "Glyph Pool submitter: sole upstream write path with a persistent breaker"
 
 [[bin]]
 name = "submitter"
@@ -11,7 +11,20 @@ path = "src/main.rs"
 
 [dependencies]
 glyph-pool-common.workspace = true
+glyph-pool-provider.workspace = true
+glyph-pool-provider-write.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+chrono.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
+wiremock.workspace = true
