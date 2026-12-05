@@ -104,7 +104,7 @@ impl SchedulerConfig {
             .filter(|value| !value.is_empty())
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(1)
-            .clamp(1, 2048);
+            .clamp(1, 8192);
         let parent_nonce_count = env::var("LEASE_PARENT_NONCE_COUNT")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -251,6 +251,30 @@ impl SchedulerState {
     pub fn with_nonce_count(mut self, nonce_count: u64) -> Self {
         self.nonce_count = nonce_count.clamp(1, 8192);
         self.parent_nonce_count = self.nonce_count;
+        self
+    }
+
+    pub fn with_nonce_profile(
+        mut self,
+        nonce_l: Option<u8>,
+        nonce_k: Option<u8>,
+        randomize: bool,
+    ) -> Self {
+        self.nonce_l = nonce_l;
+        self.nonce_k = nonce_k;
+        self.randomize_nonce = randomize;
+        self
+    }
+
+    pub fn with_focus(
+        mut self,
+        safe_line: Option<i64>,
+        focus_size: usize,
+        seed_best_nonce: bool,
+    ) -> Self {
+        self.safe_line = safe_line;
+        self.focus_size = focus_size.clamp(0, 225);
+        self.seed_best_nonce = seed_best_nonce;
         self
     }
 
@@ -687,7 +711,7 @@ async fn load_focus(state: &SchedulerState, epoch: i64) -> Result<Vec<String>, G
             AND a.should_mine_for
           GROUP BY a.identity
          HAVING MIN(t.score) IS NULL OR MIN(t.score) > $2
-          ORDER BY MIN(t.score) ASC NULLS FIRST, a.identity
+          ORDER BY MIN(t.score) ASC NULLS LAST, a.identity
           LIMIT $3",
     )
     .bind(epoch)
