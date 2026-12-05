@@ -1,11 +1,8 @@
 //! Single-candidate replay for the verifier.
 //!
-//! Live jobs need trusted epoch state from the indexer (context, task snapshot,
-//! anchor, nonce rules, parent record). That source is not wired on this
-//! branch, so live requests return `not_configured` rather than a self-
-//! contained "accept". Golden fixtures are loaded from a server-owned
-//! directory by id; a request body cannot supply task bytes, a parent network
-//! or a spectrum digest.
+//! Live root-child replay lives in `live`; this module keeps the fixture path.
+//! Golden fixtures are loaded from a server-owned directory by id; a request
+//! body cannot supply task bytes, a parent network or a spectrum digest.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -88,10 +85,14 @@ pub struct Recomputed {
 }
 
 fn admissible(rating: &Recomputed) -> bool {
-    rating.shift > 0 || rating.error <= GpConfig::production().solution_threshold
+    admissible_with(rating, GpConfig::production().solution_threshold)
 }
 
-#[derive(Debug, Serialize)]
+pub(crate) fn admissible_with(rating: &Recomputed, solution_threshold: u32) -> bool {
+    rating.shift > 0 || rating.error <= solution_threshold
+}
+
+#[derive(Debug, Serialize, Clone)]
 pub struct Claimed {
     pub score: Option<u32>,
     pub shift: Option<u32>,
@@ -101,6 +102,18 @@ pub struct Claimed {
 #[derive(Clone)]
 pub struct Service {
     pub fixtures: Arc<PathBuf>,
+    /// Indexed state for live root-child replay. `None` keeps the service
+    /// fixture-only and every live request returns `not_configured`.
+    pub database: Option<sqlx::PgPool>,
+}
+
+impl Service {
+    pub fn new(fixtures: PathBuf, database: Option<sqlx::PgPool>) -> Self {
+        Self {
+            fixtures: Arc::new(fixtures),
+            database,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -127,6 +140,48 @@ impl Verdict {
         }
     }
 
+    /// Live verdict: the claim was compared against a recompute derived from
+    /// trusted indexed state, never from the request body.
+    pub(crate) fn accepted_live(
+        recomputed: Recomputed,
+        claimed: Claimed,
+        solution_threshold: u32,
+    ) -> Self {
+        let admissible = admissible_with(&recomputed, solution_threshold);
+        Self {
+            status: "accepted",
+            reason: "S_OK".to_owned(),
+            detail: "recomputed live root-child rating matches the claim",
+            engine: "scalar",
+            admissible,
+            recomputed: Some(recomputed),
+            claimed: Some(claimed),
+        }
+    }
+
+    pub(crate) fn rejected_with_claim(
+        reason: Reason,
+        detail: &'static str,
+        recomputed: Option<Recomputed>,
+        claimed: Claimed,
+        solution_threshold: Option<u32>,
+    ) -> Self {
+        let admissible = recomputed.as_ref().is_some_and(|rating| {
+            solution_threshold
+                .map(|threshold| admissible_with(rating, threshold))
+                .unwrap_or(false)
+        });
+        Self {
+            status: "rejected",
+            reason: reason.code().to_owned(),
+            detail,
+            engine: "scalar",
+            admissible,
+            recomputed,
+            claimed: Some(claimed),
+        }
+    }
+
     fn rejected(reason: Reason, detail: &'static str, recomputed: Option<Recomputed>) -> Self {
         let admissible = recomputed.as_ref().is_some_and(admissible);
         Self {
@@ -144,7 +199,7 @@ impl Verdict {
         Self {
             status: "not_configured",
             reason: Reason::NotConfigured.code().to_owned(),
-            detail: "live epoch state, task snapshot and parent record are not wired; no verdict",
+            detail: "live epoch, task or root state is missing or stale; no verdict",
             engine: "scalar",
             admissible: false,
             recomputed: None,
@@ -281,7 +336,7 @@ pub fn verify(service: &Service, request: &VerifyRequest) -> Result<Verdict, Fai
     Ok(Verdict::accepted(recomputed, claimed))
 }
 
-fn map_scorer_error(error: glyph_pool_scorer::ScorerError) -> Reason {
+pub(crate) fn map_scorer_error(error: glyph_pool_scorer::ScorerError) -> Reason {
     use glyph_pool_scorer::ScorerError::*;
     match error {
         NonCanonicalNonce => Reason::Nonce,
@@ -449,9 +504,7 @@ mod tests {
 
     fn service() -> Service {
         let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/scorer/tests/data");
-        Service {
-            fixtures: Arc::new(fixtures),
-        }
+        Service::new(fixtures, None)
     }
 
     fn request() -> VerifyRequest {

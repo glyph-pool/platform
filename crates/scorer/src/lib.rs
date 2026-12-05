@@ -41,6 +41,11 @@ mod ffi {
             error_len: usize,
         ) -> *mut GpScorer;
         pub fn gp_scorer_free(handle: *mut GpScorer);
+        pub fn gp_scorer_load_targets(
+            handle: *mut GpScorer,
+            targets: *const u8,
+            count: usize,
+        ) -> u32;
         pub fn gp_scorer_kernel(handle: *const GpScorer) -> i32;
         pub fn gp_scorer_ann_size() -> u32;
         pub fn gp_scorer_score(
@@ -237,6 +242,47 @@ impl Scorer {
             )
         };
         let handle = NonNull::new(handle).ok_or_else(|| c_error(&error))?;
+        Ok(Self {
+            handle,
+            ann_size: unsafe { ffi::gp_scorer_ann_size() } as usize,
+            config,
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Create a scorer from a 32-byte seed and target bytes only.
+    ///
+    /// The verifier's live path has the provider's target column, not the
+    /// serialized task file. Each byte is one target (0..=2); the kernel pads
+    /// the remaining sequence positions with zero. Length and value checks are
+    /// the caller's responsibility: the task hash and target count are bound
+    /// against trusted indexed state before this point.
+    pub fn new_targets(
+        seed: &[u8; 32],
+        targets: &[u8],
+        config: GpConfig,
+        engine: Engine,
+    ) -> Result<Self, String> {
+        let mut error = [0i8; 256];
+        let handle = unsafe {
+            ffi::gp_scorer_new(
+                seed.as_ptr(),
+                std::ptr::null(),
+                0,
+                &config,
+                engine.ffi(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        let handle = NonNull::new(handle).ok_or_else(|| c_error(&error))?;
+        let status = unsafe {
+            ffi::gp_scorer_load_targets(handle.as_ptr(), targets.as_ptr(), targets.len())
+        };
+        if status != STATUS_OK {
+            unsafe { ffi::gp_scorer_free(handle.as_ptr()) };
+            return Err("native scorer rejected the target bytes".to_owned());
+        }
         Ok(Self {
             handle,
             ann_size: unsafe { ffi::gp_scorer_ann_size() } as usize,
@@ -495,6 +541,31 @@ mod tests {
         assert!(!is_canonical_nonce(&nonce, true));
         nonce[1] = 0xea; // reserved high bits
         assert!(!is_canonical_nonce(&nonce, true));
+    }
+
+    #[test]
+    fn target_bytes_constructor_scores_a_lease_target_set() {
+        let config = GpConfig {
+            advance_threshold: 3504,
+            population: 1024,
+            solution_threshold: 4350,
+            shift_limit: 8,
+        };
+        let seed = [7u8; 32];
+        let pubkey = [9u8; 32];
+        let anchor = [3u8; 32];
+        let targets = vec![0u8; 8760 + 8];
+        let mut scorer = Scorer::new_targets(&seed, &targets, config, Engine::Scalar).unwrap();
+        let (root, _) = scorer.derive_root(&pubkey, true);
+        let mut nonce = [0u8; 32];
+        nonce[0] = 1;
+        nonce[1] = 0x21;
+        nonce[2] = 1;
+        let outcome = scorer
+            .compute_from_parent(&root, 0, 8, &pubkey, &nonce, &anchor, false)
+            .expect("root-child walk");
+        assert!(outcome.valid);
+        assert_ne!(outcome.error, u32::MAX);
     }
 
     #[test]
