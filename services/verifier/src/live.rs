@@ -1404,8 +1404,10 @@ fn parent_is_stale(
     parent_anchor_tick: Option<i64>,
 ) -> bool {
     let in_window = |value: i64| {
+        // Provider task anchors can lead the last indexed context tick by a
+        // few blocks; reject only genuinely stale data, not that short lead.
         if window > 0 {
-            value <= tick && value >= tick.saturating_sub(window)
+            value <= tick.saturating_add(600) && value >= tick.saturating_sub(window)
         } else {
             value == tick
         }
