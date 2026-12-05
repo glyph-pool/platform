@@ -667,6 +667,7 @@ struct ContextRow {
 struct ParentNode {
     tick: i64,
     index: i64,
+    anchor_tick: i64,
     ann: String,
     shift: u32,
     score: u32,
@@ -826,7 +827,7 @@ async fn select_lease(
     // One monotonic counter drives both the exploration share, the nonce
     // offset, and the anchor portfolio.
     let ordinal = state.counter.fetch_add(1, Ordering::Relaxed);
-    let task = load_task(
+    let latest_task = load_task(
         state,
         context.epoch,
         ordinal,
@@ -834,12 +835,7 @@ async fn select_lease(
         context.freshness_window,
     )
     .await?;
-    let anchor_tick = task.anchor_tick;
-    let shift_limit = task.shift_limit;
-    let target_bytes = targets_from_bits(&task.targets, shift_limit).map_err(|reason| {
-        tracing::warn!(%reason, epoch = context.epoch, "task targets unusable");
-        miss(StatusCode::NOT_FOUND, "invalid_targets")
-    })?;
+    let shift_limit = latest_task.shift_limit;
 
     let (l_min, l_max, k_min, k_max) = nonce_rules(&context.nonce_rules).ok_or_else(|| {
         tracing::warn!(epoch = context.epoch, "nonce rules unusable");
@@ -888,6 +884,16 @@ async fn select_lease(
         state.parent_attempts,
     )
     .await?;
+    // Anchor after parent: a child must never be anchored before its parent's
+    // task. Root leases can rotate through older recent anchors; parent leases
+    // take the newest eligible anchor.
+    let task = choose_task(state, context.epoch, ordinal, parent.as_ref()).await?;
+    let anchor_tick = task.anchor_tick;
+    let shift_limit = task.shift_limit;
+    let target_bytes = targets_from_bits(&task.targets, shift_limit).map_err(|reason| {
+        tracing::warn!(%reason, epoch = context.epoch, "task targets unusable");
+        miss(StatusCode::NOT_FOUND, "invalid_targets")
+    })?;
     let k = if parent.is_some() { k_min } else { 0 };
     // Byte 0 is the algorithm and byte 1 packs mode 2 with L. A virtual-root
     // child needs K = 0; an ant child draws K from the epoch rules.
@@ -1245,7 +1251,7 @@ async fn load_parent_node(
 ) -> Result<(Option<ParentNode>, ParentReason), GrantError> {
     let min_anchor = tick.saturating_sub(freshness_window.max(0));
     let rows = sqlx::query(
-        "SELECT n.self_tick, n.self_index, n.shift, n.score,
+        "SELECT n.self_tick, n.self_index, n.anchor_tick, n.shift, n.score,
                 p.ann_hex, p.ann_bytes, p.ann_sha256,
                 (SELECT count(*)
                    FROM leases attempted
@@ -1342,6 +1348,7 @@ async fn load_parent_node(
         };
         let self_tick: i64 = row.try_get("self_tick").map_err(db_error)?;
         let self_index: i64 = row.try_get("self_index").map_err(db_error)?;
+        let anchor_tick: i64 = row.try_get("anchor_tick").map_err(db_error)?;
         let attempts: i64 = row.try_get("attempts").map_err(db_error)?;
         let score: i64 = row.try_get("score").map_err(db_error)?;
         let Ok(score) = u32::try_from(score) else {
@@ -1351,6 +1358,7 @@ async fn load_parent_node(
         nodes.push(ParentNode {
             tick: self_tick,
             index: self_index,
+            anchor_tick,
             ann,
             shift,
             score,
@@ -1463,14 +1471,70 @@ async fn load_task(
     if rows.is_empty() {
         return Err(miss(StatusCode::NOT_FOUND, "no_task_data"));
     }
-    // 3 of 4 leases use the newest anchor; the fourth rotates through the
-    // recent anchors so the forest explores anchor-specific luck.
-    let index = if rows.len() > 1 && ordinal.is_multiple_of(4) {
-        1 + ((ordinal / 4) as usize % (rows.len() - 1))
+    // Always anchor on the newest task. A child must not be anchored before
+    // its parent's task; the anchor portfolio only becomes safe once the
+    // parent selection can veto older anchors.
+    let _ = ordinal;
+    let row = rows.into_iter().next().expect("rows checked above");
+    let anchor_tick: i64 = row.try_get("anchor_tick").map_err(db_error)?;
+    let shift_limit: i64 = row.try_get("shift_limit").map_err(db_error)?;
+    let targets: String = row.try_get("targets").map_err(db_error)?;
+    let digest: String = row.try_get("digest").map_err(db_error)?;
+    let anchor =
+        canonical_hex32(&digest).ok_or_else(|| miss(StatusCode::NOT_FOUND, "invalid_anchor"))?;
+    if shift_limit <= 0 || shift_limit > 100_000 {
+        return Err(miss(StatusCode::NOT_FOUND, "invalid_shift_limit"));
+    }
+    Ok(TaskRow {
+        anchor_tick,
+        shift_limit,
+        targets,
+        anchor,
+    })
+}
+
+async fn choose_task(
+    state: &SchedulerState,
+    epoch: i64,
+    ordinal: u64,
+    parent: Option<&ParentNode>,
+) -> Result<TaskRow, GrantError> {
+    let rows = sqlx::query(
+        "SELECT t.anchor_tick, t.shift_limit, t.targets, a.digest
+           FROM task_data t
+           JOIN anchors a ON a.epoch = t.epoch AND a.tick = t.anchor_tick
+          WHERE t.epoch = $1
+            AND t.valid
+            AND t.shift_limit IS NOT NULL
+            AND t.targets IS NOT NULL
+            AND a.digest IS NOT NULL
+          ORDER BY t.anchor_tick DESC
+          LIMIT 8",
+    )
+    .bind(epoch)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_error)?;
+    if rows.is_empty() {
+        return Err(miss(StatusCode::NOT_FOUND, "no_task_data"));
+    }
+    let mut eligible: Vec<_> = rows
+        .into_iter()
+        .filter(|row| {
+            let anchor: i64 = row.try_get("anchor_tick").unwrap_or(0);
+            let shift: i64 = row.try_get("shift_limit").unwrap_or(0);
+            parent.is_none_or(|node| anchor >= node.anchor_tick && shift >= node.shift as i64)
+        })
+        .collect();
+    if eligible.is_empty() {
+        return Err(miss(StatusCode::NOT_FOUND, "no_eligible_anchor"));
+    }
+    let index = if parent.is_none() && eligible.len() > 1 && ordinal.is_multiple_of(4) {
+        1 + ((ordinal / 4) as usize % (eligible.len() - 1))
     } else {
         0
     };
-    let row = rows.into_iter().nth(index).expect("index checked above");
+    let row = eligible.remove(index);
     let anchor_tick: i64 = row.try_get("anchor_tick").map_err(db_error)?;
     let shift_limit: i64 = row.try_get("shift_limit").map_err(db_error)?;
     let targets: String = row.try_get("targets").map_err(db_error)?;
