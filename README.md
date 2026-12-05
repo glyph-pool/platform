@@ -201,12 +201,12 @@ The scheduler builds a lease only from indexed state; it never invents data:
 | `mining_seed` | `epoch_contexts.spectrum_digest` |
 | `public_key` | base64-decoded `pool_assignments.public_key` (32 bytes) |
 | `anchor` | `anchors.digest` for the task's anchor tick |
-| `targets` | `task_data.targets` 0/1 bitstring, packed to bytes, hex |
+| `targets` | `task_data.targets` one 0/1 character per target, mapped to bytes, hex |
 | `advance_threshold` / `population_threshold` / `solution_threshold` | `epoch_contexts.advance_threshold` / `population_threshold` / `threshold` |
 | `shift_limit` | `task_data.shift_limit` |
 
-`targets` must contain at least `8760 + shift_limit` bytes (8828 for the live
-`shift_limit` of 68). `task_hash` is the lowercase hex SHA-256 of those decoded
+`targets` must contain at least `8760 + shift_limit` characters (8828 for the
+live `shift_limit` of 68), each mapped to one 0/1 target byte. `task_hash` is the lowercase hex SHA-256 of those decoded
 target bytes. The nonce is canonical and deterministic:
 `byte0 = 1`, `byte1 = L | (2 << 4)` with `L` from the epoch nonce rules,
 `byte2 = 0` (K, root-child), and `bytes3..31 = SHA-256(worker_id|lease_id|counter|epoch)[..29]`.

@@ -73,7 +73,8 @@ fn public_key_base64() -> String {
 }
 
 fn targets_bits(shift_limit: usize) -> String {
-    "0".repeat((WINDOW_WIDTH + shift_limit) * 8)
+    // Provider task data is one character per target.
+    "0".repeat(WINDOW_WIDTH + shift_limit)
 }
 
 async fn seed_index(pool: &PgPool, epoch: i64, last_success_sql: &str) {
@@ -192,19 +193,24 @@ async fn grant(app: &Router, token: Option<&str>, worker_id: &str) -> (StatusCod
 }
 
 #[test]
-fn targets_require_window_plus_shift_and_pack_msb_first() {
+fn targets_require_window_plus_shift_and_keep_one_byte_per_target() {
     assert!(targets_from_bits("1000000", 68).is_err());
     let negative = targets_from_bits("10000001", -1).unwrap_err();
     assert!(negative.contains("negative"));
+    assert!(targets_from_bits("2".repeat(WINDOW_WIDTH + 68).as_str(), 68).is_err());
 
-    // `shift_limit` is added to WINDOW_WIDTH, so test packing on a full-size
-    // buffer instead of a short one.
-    let mut bits = String::from("10000001");
-    bits.push_str(&"0".repeat((WINDOW_WIDTH + 68) * 8 - 8));
-    let bytes = targets_from_bits(&bits, 68).unwrap();
-    assert_eq!(bytes.len(), WINDOW_WIDTH + 68);
-    assert_eq!(bytes[0], 0x81);
-    assert_eq!(bytes[1], 0x00);
+    // A real provider target string is one character per target.
+    let mut raw = String::from("0101");
+    raw.push_str(&"1".repeat(WINDOW_WIDTH + 68 - 4));
+    let bytes = targets_from_bits(&raw, 68).unwrap();
+    assert_eq!(bytes.len(), 8828);
+    assert_eq!(&bytes[..4], &[0, 1, 0, 1]);
+    assert_eq!(bytes[4], 1);
+
+    // Trailing characters past the required window are ignored.
+    let mut longer = raw.clone();
+    longer.push_str("0101");
+    assert_eq!(targets_from_bits(&longer, 68).unwrap(), bytes);
 }
 
 #[tokio::test]

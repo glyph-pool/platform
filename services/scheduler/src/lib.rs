@@ -401,10 +401,11 @@ fn canonical_nonce(worker_id: &str, lease_id: &str, counter: u64, epoch: i64, l:
     nonce
 }
 
-/// Convert the provider's 0/1 bitstring into one byte per target.
+/// Convert the provider's target sequence into one target byte per character.
 ///
-/// `8760 + shift_limit` bytes are required and returned; extra trailing bits
-/// are ignored. Bits are packed most-significant-first within each byte.
+/// `task_data.targets` is one character per target (`"0101..."`), not a packed
+/// bitstream. `8760 + shift_limit` characters are required; each becomes one
+/// 0/1 byte and trailing characters are ignored.
 pub fn targets_from_bits(raw: &str, shift_limit: i64) -> Result<Vec<u8>, &'static str> {
     if shift_limit < 0 {
         return Err("shift_limit is negative");
@@ -412,26 +413,20 @@ pub fn targets_from_bits(raw: &str, shift_limit: i64) -> Result<Vec<u8>, &'stati
     let required = WINDOW_WIDTH
         .checked_add(shift_limit as usize)
         .ok_or("target length overflows")?;
-    let required_bits = required.checked_mul(8).ok_or("target length overflows")?;
     let bytes = raw.as_bytes();
-    if bytes.len() < required_bits {
-        return Err("target bitstring is shorter than WINDOW_WIDTH+shift_limit");
+    if bytes.len() < required {
+        return Err("target sequence is shorter than WINDOW_WIDTH+shift_limit");
     }
-    if !bytes[..required_bits]
+    if !bytes[..required]
         .iter()
         .all(|byte| *byte == b'0' || *byte == b'1')
     {
-        return Err("target bitstring contains bytes other than 0 and 1");
+        return Err("target sequence contains bytes other than 0 and 1");
     }
-    let mut out = Vec::with_capacity(required);
-    for chunk in bytes[..required_bits].as_chunks::<8>().0 {
-        let mut value = 0u8;
-        for bit in chunk {
-            value = (value << 1) | u8::from(*bit == b'1');
-        }
-        out.push(value);
-    }
-    Ok(out)
+    Ok(bytes[..required]
+        .iter()
+        .map(|byte| u8::from(*byte == b'1'))
+        .collect())
 }
 
 fn u32_field(value: i64, field: &'static str) -> Result<u32, GrantError> {
