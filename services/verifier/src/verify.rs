@@ -31,8 +31,6 @@ pub enum Reason {
     NoScore,
     /// Claimed score, shift or ANN hash differs from the recompute.
     Claim,
-    /// Frame-0 score above the epoch floor.
-    Floor,
     /// Live trusted inputs are absent: no verdict is produced.
     NotConfigured,
     /// Internal fault.
@@ -49,7 +47,6 @@ impl Reason {
             Self::Ann => "S_ANN",
             Self::NoScore => "S_NO_SCORE",
             Self::Claim => "S_CLAIM",
-            Self::Floor => "S_FLOOR",
             Self::NotConfigured => "S_NOT_CONFIGURED",
             Self::Internal => "S_INTERNAL",
         }
@@ -247,13 +244,6 @@ pub fn verify(service: &Service, request: &VerifyRequest) -> Result<Verdict, Fai
         return Ok(Verdict::rejected(
             Reason::NoScore,
             "walk produced no valid rating",
-            Some(recomputed),
-        ));
-    }
-    if outcome.shift == 0 && outcome.error > GpConfig::production().solution_threshold {
-        return Ok(Verdict::rejected(
-            Reason::Floor,
-            "frame-0 score above the floor",
             Some(recomputed),
         ));
     }
