@@ -20,7 +20,8 @@ crates/provider     typed read-only provider client (no submit/claim/release)
 crates/protocol     serde types for the gateway contract (unit tested)
 crates/scorer       native bpp9000 scorer core + safe Rust wrapper + vector CLI
 services/gateway    worker registration, leases, candidate intake, pool summary
-services/scheduler  POST /v1/leases:grant (internal), GET /v1/scheduler/status
+services/scheduler  POST /v1/leases:grant (internal), GET /v1/scheduler/status,
+                    GET /v1/scheduler/predictions (prediction desk)
 services/verifier   POST /v1/verify              -> fixture replay + DB-bound live root-child replay
 services/indexer    live provider indexer: GET /v1/indexer/status
 services/submitter  GET  /v1/submitter/status
@@ -113,6 +114,14 @@ Environment:
 - `VERIFIER_URL` — verifier base URL used for scheduler-issued candidates.
 - `SCHEDULER_STALENESS_SECS` — age after which the scheduler refuses to grant
   from the indexed epoch, default `180`.
+- `SCHEDULER_SEAT_MODE` — deterministic seat policy: `bootstrap` gives work to
+  unqualified/near-cutoff identities, `incumbent` protects qualified and funded
+  seats, `balanced` alternates both orders. Default `incumbent`.
+- `SCHEDULER_EXPLORE_PERCENT` — share of leases routed to the frontier parent
+  branch, `0`-`100`, default `0`. Explore leases select a non-best parent from
+  the trusted top-N list.
+- `SCHEDULER_FRONTIER_TOP_N` — number of trustworthy parents retained for the
+  explore branch, default `4` (clamped to `1..=16`).
 - `PAYOUT_TOKEN` — internal bearer for payout plan/approve/cancel/instruction
   and reconcile. The payout service is DB-only: no seed, key or provider
   write path.
@@ -268,6 +277,26 @@ target bytes. The nonce is canonical and deterministic:
 Missing or stale indexed data is a typed scheduler error: `503 no_fresh_epoch`,
 `503 nonce_rules_unavailable`, `404 no_eligible_identity`, `404 no_task_data`,
 `404 invalid_targets`, `404 invalid_anchor`. There is no provider write.
+
+Seat lanes are ranked from `pool_assignments` plus a fresh
+`prediction_identities` row (`qualified`, `next_epoch_position`, `observed_tick`)
+and the indexed balance. A prediction outside the context freshness window is
+ignored and the assignment snapshot is used instead. `bootstrap` prefers
+unqualified lanes near the observed cutoff, `incumbent` prefers qualified and
+funded lanes, and `balanced` alternates the two orders. The selected seat reason
+and the parent reason (`best`, `explore_top_n`, `bootstrap_root`, `rescue`) are
+returned with the lease and recorded in `GET /v1/scheduler/status`.
+
+Parents come from verified `tree_nodes`/`parent_anns` rows only, excluding the
+child cap and parents with an active child lease. Normal leases take the best
+parent; the `SCHEDULER_EXPLORE_PERCENT` share rotates deterministically through
+the top `SCHEDULER_FRONTIER_TOP_N` parents instead. A parent that fails ANN
+validation is skipped with reason `rescue`; no usable parent falls back to a
+virtual-root (`bootstrap_root`) lease. `GET /v1/scheduler/predictions` is a
+read-only prediction desk: effective qualification/position, best shift/error,
+last accepted anchor tick/index, and a `prediction_required`/`deadline_tick`
+signal. Answer history is not fetched or indexed, so the desk reports it as
+unavailable rather than synthesizing rows.
 
 Candidates for scheduler leases carry `nonce_hex` (the lease nonce) and
 `child_ann_hash` (first 32 bits of `K12(ANN)` little-endian, 8 hex chars). The
