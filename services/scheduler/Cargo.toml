@@ -3,7 +3,11 @@ name = "glyph-pool-scheduler"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Glyph Pool scheduler service (scaffold)"
+description = "Glyph Pool scheduler service (Phase 1A dry-run lease grant)"
+
+[lib]
+name = "glyph_pool_scheduler"
+path = "src/lib.rs"
 
 [[bin]]
 name = "scheduler"
@@ -11,7 +15,19 @@ path = "src/main.rs"
 
 [dependencies]
 glyph-pool-common.workspace = true
+glyph-pool-protocol.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+sqlx.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+serde_json.workspace = true
+tower.workspace = true

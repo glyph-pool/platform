@@ -4,11 +4,13 @@ Rust workspace for the Glyph Pool control plane: a gateway plus the service
 skeletons that will grow into scheduling, verification, indexing, submission,
 accounting, payouts and governance.
 
-The gateway still implements the worker/lease demo against **in-memory state**,
-but the indexer is real: it polls a read-only upstream provider, persists the
-epoch context, hosted assignments, tenant float and anchors/task data in
-Postgres, and the gateway reports `mode: "live"` from that snapshot when it is
-fresh. The verifier has a real bpp9000 scorer core (`crates/scorer`) and replays pinned golden fixtures; live verification returns `not_configured` until indexer-bound epoch/task state is wired. Submission and payouts remain placeholders.
+The gateway keeps its in-memory worker/lease demo for local use, but now also
+forwards lease pulls to the scheduler when one is configured: the scheduler
+selects a fresh indexed epoch plus a live hosted identity, anchor, task and
+virtual root, and returns a task-bearing lease the real bpp9000 miner can run.
+The indexer is real: it polls a read-only upstream provider, persists the epoch
+context, hosted assignments, tenant float and anchors/task data in Postgres,
+and the gateway reports `mode: "live"` from that snapshot when it is fresh. The verifier has a real bpp9000 scorer core (`crates/scorer`) and replays pinned golden fixtures; live verification returns `not_configured` until indexer-bound epoch/task state is wired. Submission and payouts remain placeholders.
 
 ## Layout
 
@@ -18,7 +20,7 @@ crates/provider     typed read-only provider client (no submit/claim/release)
 crates/protocol     serde types for the gateway contract (unit tested)
 crates/scorer       native bpp9000 scorer core + safe Rust wrapper + vector CLI
 services/gateway    worker registration, leases, candidate intake, pool summary
-services/scheduler  GET  /v1/scheduler/status
+services/scheduler  POST /v1/leases:grant (internal), GET /v1/scheduler/status
 services/verifier   POST /v1/verify              -> bpp9000 replay (golden fixtures; live not_configured)
 services/indexer    live provider indexer: GET /v1/indexer/status
 services/submitter  GET  /v1/submitter/status
@@ -65,6 +67,13 @@ Environment:
   read per identity.
 - `GATEWAY_STALENESS_SECS` — age after which the gateway summary falls back to
   `demo`, default `180`.
+- `SCHEDULER_URL` — internal scheduler base URL. When set together with
+  `SCHEDULER_TOKEN`, `POST /v1/leases:pull` delegates to the scheduler.
+- `SCHEDULER_TOKEN` — bearer token the gateway presents to the scheduler. It is
+  never exposed to clients.
+- `VERIFIER_URL` — verifier base URL used for scheduler-issued candidates.
+- `SCHEDULER_STALENESS_SECS` — age after which the scheduler refuses to grant
+  from the indexed epoch, default `180`.
 
 ## Run locally
 
@@ -175,6 +184,50 @@ worker/lease/candidate accounting is persisted and counted from Postgres;
 demo summaries use `counters_source: "in_memory_demo"`. Counters are never
 mixed across modes.
 
+## Phase 1A dry-run leases
+
+Set `SCHEDULER_URL`, `SCHEDULER_TOKEN` and `VERIFIER_URL` and the gateway stops
+issuing demo leases: `POST /v1/leases:pull` calls `POST /v1/leases:grant` on the
+scheduler with `{worker_id}` and the scheduler bearer token, persists the
+returned lease in `dry_run_leases`, and returns it unchanged. Worker
+registrations are persisted in `dry_run_workers`. With no scheduler configured
+the endpoint returns `503 leases_not_configured` (demo leases are opt-in via
+`ALLOW_DEMO_LEASES=1`).
+
+The scheduler builds a lease only from indexed state; it never invents data:
+
+| Field | Source |
+|-------|--------|
+| `mining_seed` | `epoch_contexts.spectrum_digest` |
+| `public_key` | base64-decoded `pool_assignments.public_key` (32 bytes) |
+| `anchor` | `anchors.digest` for the task's anchor tick |
+| `targets` | `task_data.targets` 0/1 bitstring, packed to bytes, hex |
+| `advance_threshold` / `population_threshold` / `solution_threshold` | `epoch_contexts.advance_threshold` / `population_threshold` / `threshold` |
+| `shift_limit` | `task_data.shift_limit` |
+
+`targets` must contain at least `8760 + shift_limit` bytes (8828 for the live
+`shift_limit` of 68). `task_hash` is the lowercase hex SHA-256 of those decoded
+target bytes. The nonce is canonical and deterministic:
+`byte0 = 1`, `byte1 = L | (2 << 4)` with `L` from the epoch nonce rules,
+`byte2 = 0` (K, root-child), and `bytes3..31 = SHA-256(worker_id|lease_id|counter|epoch)[..29]`.
+`nonce_count` is 1.
+
+Missing or stale indexed data is a typed scheduler error: `503 no_fresh_epoch`,
+`503 nonce_rules_unavailable`, `404 no_eligible_identity`, `404 no_task_data`,
+`404 invalid_targets`, `404 invalid_anchor`. There is no provider write.
+
+Candidates for scheduler leases carry `nonce_hex` (the lease nonce) and
+`child_ann_hash` (first 32 bits of `K12(ANN)` little-endian, 8 hex chars). The
+gateway checks worker ownership, lease expiry (against the indexed epoch tick),
+nonce range and evidence, inserts the candidate in `dry_run_candidates`
+(`(lease_id, nonce)` is unique, so a replay is rejected as
+`duplicate_candidate`), and posts `{lease_id, nonce_hex, claimed_score,
+claimed_ann_hash}` to `${VERIFIER_URL}/v1/verify`. The verifier verdict is
+stored and returned; a missing verifier (`503 verifier_not_configured`) or an
+unavailable/5xx verifier (`503 verifier_unavailable`) is never treated as
+accepted. Demo leases keep the old in-memory validation and never call the
+verifier.
+
 ## Demo-only behaviour
 
 - State lives in a `RwLock`; it resets on restart and is not shared between
@@ -192,8 +245,9 @@ mixed across modes.
 ## Store schema
 
 `migrations/0001_init.sql` defines workers, leases, candidates, epochs, shares,
-ledger entries, payouts, proposals and votes. `migrations/0002_live_index.sql`
-adds the read-only index: `identities`, `epoch_contexts`, `pool_snapshots`,
+ledger entries, payouts, proposals and votes. `migrations/0003_dry_run.sql`
+adds the Phase 1A `dry_run_workers`, `dry_run_leases` and `dry_run_candidates`
+tables. `migrations/0002_live_index.sql` adds the read-only index: `identities`, `epoch_contexts`, `pool_snapshots`,
 `pool_assignments`, `tenants`, `anchors`, `task_data`, `provider_roots`,
 `prediction_identities`, `tree_nodes`, `parent_anns`, `solution_receipts` and
 the single-row `indexer_state` cursor/status. All feeds store exact raw bytes
@@ -229,8 +283,8 @@ make check
 ```
 
 CI starts Postgres, applies migrations, then runs formatting, clippy and the
-full test suite (DB-backed indexer writes and gateway live/demo selection
-included). Locally, set `DATABASE_URL` (or `TEST_DATABASE_URL`) to a disposable
+full test suite (DB-backed indexer writes, scheduler selection/nonce/targets,
+and gateway live/demo/scheduler/verifier paths included). Locally, set `DATABASE_URL` (or `TEST_DATABASE_URL`) to a disposable
 database to run the DB tests; they skip cleanly when neither is set.
 
 CI runs formatting, clippy and tests on every push and pull request. On `main`
@@ -241,9 +295,9 @@ to GHCR with the workflow token via stdin.
 
 ## Production gaps
 
-- Durable storage for workers, leases and candidates so live mode can report
-  them; the index tables are already persisted.
-- DB-backed worker/lease/candidate accounting in the live summary.
+- Durable storage for worker tokens and DB-backed accounting in the live
+  summary; dry-run workers, leases and candidates are persisted but the summary
+  still reports `not_indexed`.
 - Hashed worker tokens, token rotation/revocation, rate limiting and audit.
 - Real epoch/tick/seat accounting and on-chain identity validation.
 - bpp9000 replay verification and candidate scoring.

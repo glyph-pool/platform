@@ -1,7 +1,9 @@
 use std::time::Duration;
 
 use glyph_pool_common::{service_name, Metrics};
-use glyph_pool_gateway::{router, staleness_from_env, GatewayState};
+use glyph_pool_gateway::{
+    router, scheduler_from_env, staleness_from_env, verifier_from_env, GatewayState,
+};
 use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
@@ -22,6 +24,13 @@ async fn main() -> anyhow::Result<()> {
                 .connect_lazy(database_url.trim())?;
             state = state.with_database(pool, staleness_from_env());
         }
+    }
+
+    if let Some((url, token)) = scheduler_from_env() {
+        state = state.with_scheduler(url, token);
+    }
+    if let Some(url) = verifier_from_env() {
+        state = state.with_verifier(url);
     }
 
     glyph_pool_common::serve_with_metrics(service, router(state), metrics).await

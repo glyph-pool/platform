@@ -45,6 +45,47 @@ pub struct Lease {
     pub nonce_count: u64,
     pub task_hash: String,
     pub expires_at_tick: u64,
+    /// Scheduler-issued task payload. Demo leases carry none; the field is
+    /// omitted from JSON when absent so the demo contract is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<Box<LeaseTask>>,
+}
+
+/// Task payload for a scheduler-issued lease.
+///
+/// This is the exact shape the miner consumes: all digests are 32-byte hex and
+/// `targets` is one byte per target, hex encoded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseTask {
+    /// 32-byte epoch mining seed (the indexed `spectrum_digest`), hex.
+    pub mining_seed: String,
+    /// 32-byte identity public key, hex.
+    pub public_key: String,
+    /// 32-byte canonical nonce, hex.
+    pub nonce: String,
+    /// 32-byte anchor digest; empty for standalone leases.
+    #[serde(default)]
+    pub anchor: String,
+    /// Target sequence, one byte per target, hex.
+    pub targets: String,
+    /// Epoch gate: frame error that still advances the shift.
+    #[serde(default)]
+    pub advance_threshold: u32,
+    /// Epoch neuron count.
+    #[serde(default)]
+    pub population_threshold: u32,
+    /// Epoch frame-0 floor.
+    #[serde(default)]
+    pub solution_threshold: u32,
+    /// Highest frame whose targets are loaded.
+    #[serde(default)]
+    pub shift_limit: u32,
+}
+
+/// Request body for the internal `POST /v1/leases:grant` scheduler call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseGrantRequest {
+    pub worker_id: String,
 }
 
 /// Response body for a successful `POST /v1/leases:pull`.
@@ -54,6 +95,9 @@ pub struct LeasePullResponse {
 }
 
 /// Request body for `POST /v1/candidates`.
+///
+/// `nonce_hex` and `child_ann_hash` are the Phase 1A evidence fields. They are
+/// optional so the demo body (integer `nonce`, no evidence) keeps working.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateSubmitRequest {
     pub lease_id: String,
@@ -61,6 +105,12 @@ pub struct CandidateSubmitRequest {
     pub nonce: u64,
     pub score: u64,
     pub payload_hash: String,
+    /// Full 32-byte lease nonce, hex. Required for scheduler-issued leases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce_hex: Option<String>,
+    /// First 32 bits of `K12(ANN)` read little-endian, 8 hex chars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_ann_hash: Option<String>,
 }
 
 /// Outcome of candidate intake.
@@ -198,6 +248,7 @@ mod tests {
             nonce_count: 1_000,
             task_hash: "ab".repeat(32),
             expires_at_tick: 120,
+            task: None,
         };
         let encoded = serde_json::to_value(LeasePullResponse { lease }).unwrap();
         let fields = encoded["lease"].as_object().unwrap();
@@ -297,5 +348,70 @@ mod tests {
             serde_json::to_value(&listing).unwrap(),
             json!({"proposals": []})
         );
+    }
+
+    #[test]
+    fn lease_task_round_trips_and_is_omitted_when_absent() {
+        let task = LeaseTask {
+            mining_seed: "11".repeat(32),
+            public_key: "22".repeat(32),
+            nonce: "23".repeat(32),
+            anchor: "33".repeat(32),
+            targets: "00".repeat(4),
+            advance_threshold: 3504,
+            population_threshold: 1024,
+            solution_threshold: 4350,
+            shift_limit: 68,
+        };
+        let lease = Lease {
+            lease_id: "l_242_abc".into(),
+            identity: "A".repeat(60),
+            epoch: 242,
+            anchor_tick: 7,
+            nonce_start: 1,
+            nonce_count: 1,
+            task_hash: "ab".repeat(32),
+            expires_at_tick: 120,
+            task: Some(Box::new(task.clone())),
+        };
+        let encoded = serde_json::to_value(LeasePullResponse { lease }).unwrap();
+        assert_eq!(encoded["lease"]["task"]["shift_limit"], 68);
+        let decoded: LeasePullResponse = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.lease.task.as_deref(), Some(&task));
+
+        let demo = Lease {
+            task: None,
+            ..decoded.lease
+        };
+        let encoded = serde_json::to_value(LeasePullResponse { lease: demo }).unwrap();
+        assert!(encoded["lease"].get("task").is_none());
+    }
+
+    #[test]
+    fn candidate_evidence_fields_are_optional() {
+        let request: CandidateSubmitRequest = serde_json::from_value(json!({
+            "lease_id": "l_1",
+            "worker_id": "w_1",
+            "nonce": 7,
+            "score": 9,
+            "payload_hash": "ab"
+        }))
+        .unwrap();
+        assert!(request.nonce_hex.is_none());
+        assert!(request.child_ann_hash.is_none());
+
+        let request: CandidateSubmitRequest = serde_json::from_value(json!({
+            "lease_id": "l_1",
+            "worker_id": "w_1",
+            "nonce": 7,
+            "score": 9,
+            "payload_hash": "ab",
+            "nonce_hex": "22".repeat(32),
+            "child_ann_hash": "275faa40"
+        }))
+        .unwrap();
+        let expected = "22".repeat(32);
+        assert_eq!(request.nonce_hex.as_deref(), Some(expected.as_str()));
+        assert_eq!(request.child_ann_hash.as_deref(), Some("275faa40"));
     }
 }

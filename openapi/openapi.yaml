@@ -3,11 +3,13 @@ info:
   title: Glyph Pool Gateway API
   version: 0.1.0
   description: |
-    Gateway contract. Worker/lease state is in-memory and resets on restart;
-    worker tokens are stored in plaintext for the demo only. The pool summary
-    switches to `mode: live` only when the provider indexer has a fresh
-    persisted snapshot; the indexer status endpoint lives on the indexer
-    service (same path, separate port).
+    Gateway contract. With `SCHEDULER_URL`/`SCHEDULER_TOKEN` set, lease pulls
+    are delegated to the internal scheduler and persisted in
+    `dry_run_leases`; without them the in-memory demo lease path applies
+    (worker tokens are demo-only). The pool summary switches to `mode: live`
+    only when the provider indexer has a fresh persisted snapshot; the
+    indexer status endpoint lives on the indexer service (same path,
+    separate port).
 servers:
   - url: http://localhost:8080
     description: Local gateway
@@ -18,6 +20,7 @@ tags:
   - name: pool
   - name: governance
   - name: indexer
+  - name: scheduler
   - name: ops
 paths:
   /healthz:
@@ -87,6 +90,10 @@ paths:
       tags: [leases]
       operationId: pullLease
       summary: Pull a lease of nonce work
+      description: |
+        Delegates to the internal scheduler when configured and returns the
+        persisted task-bearing lease; otherwise issues an in-memory demo
+        lease (only when demo leases are enabled).
       security:
         - bearerAuth: []
       requestBody:
@@ -110,6 +117,21 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Scheduler found no eligible identity/task/anchor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: |
+            `leases_not_configured` (no scheduler and demo leases disabled),
+            `scheduler_unavailable`, `no_fresh_epoch`, `database_unavailable`
+            or `scheduler_malformed_lease`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v1/candidates:
     post:
       tags: [candidates]
@@ -134,6 +156,63 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '503':
+          description: |
+            `verifier_not_configured` or `verifier_unavailable` for a
+            scheduler-issued lease; never returned as accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /v1/leases:grant:
+    post:
+      tags: [scheduler]
+      operationId: grantLease
+      summary: Internal scheduler lease grant
+      description: |
+        Served by the scheduler binary, not the gateway. Requires the
+        scheduler bearer token (`SCHEDULER_TOKEN`); the gateway never exposes
+        it. Selects a fresh indexed epoch, a live `should_mine_for` identity
+        with a root ANN, an anchor and task data, and returns a canonical
+        task-bearing lease without any provider write. Missing data is a
+        typed 404; stale or unreadable index state is a typed 503.
+      security:
+        - schedulerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeaseGrantRequest'
+      responses:
+        '200':
+          description: A task-bearing lease was granted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeasePullResponse'
+        '401':
+          description: Invalid scheduler token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: |
+            `no_eligible_identity`, `no_task_data`, `invalid_targets` or
+            `invalid_anchor`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: |
+            `no_fresh_epoch`, `nonce_rules_unavailable` or
+            `database_unavailable`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /v1/pool/summary:
     get:
       tags: [pool]
@@ -180,6 +259,10 @@ components:
       type: http
       scheme: bearer
       description: Worker token returned by `POST /v1/workers/register`.
+    schedulerAuth:
+      type: http
+      scheme: bearer
+      description: Internal `SCHEDULER_TOKEN`, gateway-to-scheduler only.
   responses:
     BadRequest:
       description: Invalid request
@@ -297,6 +380,65 @@ components:
           type: integer
           format: int64
           example: 120
+        task:
+          $ref: '#/components/schemas/LeaseTask'
+    LeaseTask:
+      type: object
+      description: |
+        Task payload for a scheduler-issued lease. `targets` is one byte per
+        target, hex encoded, holding at least `8760 + shift_limit` bytes.
+        `task_hash` on the lease is the hex SHA-256 of the decoded target
+        bytes. All digests are 32-byte lowercase hex.
+      required:
+        - mining_seed
+        - public_key
+        - nonce
+        - targets
+        - advance_threshold
+        - population_threshold
+        - solution_threshold
+        - shift_limit
+      properties:
+        mining_seed:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: 'Source: `epoch_contexts.spectrum_digest`.'
+        public_key:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: 'Base64-decoded `pool_assignments.public_key`.'
+        nonce:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: |
+            Canonical nonce: algo 1, mode 2 + L, K = 0 for root-child, then
+            SHA-256(worker_id|lease_id|counter|epoch) bytes.
+        anchor:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: '`anchors.digest`; empty for standalone leases.'
+        targets:
+          type: string
+          description: Target bytes, hex (`8760 + shift_limit` bytes or more).
+        advance_threshold:
+          type: integer
+          format: int32
+        population_threshold:
+          type: integer
+          format: int32
+        solution_threshold:
+          type: integer
+          format: int32
+        shift_limit:
+          type: integer
+          format: int32
+    LeaseGrantRequest:
+      type: object
+      required: [worker_id]
+      properties:
+        worker_id:
+          type: string
+          example: w_000001
     LeasePullResponse:
       type: object
       required: [lease]
@@ -325,6 +467,16 @@ components:
         payload_hash:
           type: string
           example: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+        nonce_hex:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Full lease nonce; required for scheduler-issued leases.
+        child_ann_hash:
+          type: string
+          pattern: '^[0-9a-f]{8}$'
+          description: |
+            First 32 bits of `K12(ANN)` read little-endian, 8 hex chars
+            (the reference `childAnnHash` encoding).
     CandidateSubmitResponse:
       type: object
       required: [candidate_id, status, reason]
@@ -345,6 +497,9 @@ components:
             - nonce_out_of_range
             - score_not_positive
             - invalid_payload_hash
+            - invalid_nonce
+            - nonce_mismatch
+            - duplicate_candidate
     PoolSummary:
       type: object
       required:

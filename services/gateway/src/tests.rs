@@ -371,7 +371,7 @@ mod database {
         time::Duration,
     };
 
-    use sqlx::{postgres::PgPoolOptions, PgPool};
+    use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 
     use super::*;
 
@@ -413,6 +413,10 @@ mod database {
             .await
             .ok()?;
         sqlx::raw_sql(include_str!("../../../migrations/0002_live_index.sql"))
+            .execute(&pool)
+            .await
+            .ok()?;
+        sqlx::raw_sql(include_str!("../../../migrations/0003_dry_run.sql"))
             .execute(&pool)
             .await
             .ok()?;
@@ -616,6 +620,301 @@ mod database {
         assert_eq!(summary["epoch"], 228);
         assert!(summary["seats"]["active"].is_null());
         assert_eq!(summary["seats"]["known"], false);
+    }
+
+    use wiremock::{
+        matchers::{header, method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    fn scheduler_nonce() -> String {
+        format!("0121{}", "00".repeat(30))
+    }
+
+    fn scheduler_lease() -> Value {
+        json!({
+            "lease": {
+                "lease_id": "l_test_1",
+                "identity": "A".repeat(60),
+                "epoch": 242,
+                "anchor_tick": 1000,
+                "nonce_start": 1,
+                "nonce_count": 1,
+                "task_hash": "ab".repeat(32),
+                "expires_at_tick": 1010,
+                "task": {
+                    "mining_seed": "11".repeat(32),
+                    "public_key": "22".repeat(32),
+                    "nonce": scheduler_nonce(),
+                    "anchor": "33".repeat(32),
+                    "targets": "00".repeat(8828),
+                    "advance_threshold": 3504,
+                    "population_threshold": 1024,
+                    "solution_threshold": 4350,
+                    "shift_limit": 68
+                }
+            }
+        })
+    }
+
+    async fn scheduler_app(
+        pool: PgPool,
+        scheduler: &MockServer,
+        verifier: Option<&MockServer>,
+    ) -> Router {
+        let mut state = GatewayState::new(Metrics::new("gateway"))
+            .with_demo_leases(false)
+            .with_database(pool, Duration::from_secs(180))
+            .with_scheduler(scheduler.uri(), "sched-token");
+        if let Some(verifier) = verifier {
+            state = state.with_verifier(verifier.uri());
+        }
+        router(state)
+    }
+
+    async fn seed_epoch_tick(pool: &PgPool, epoch: i64, tick: i64) {
+        sqlx::query(
+            "INSERT INTO epoch_contexts (
+                epoch, tick, initial_tick, threshold, advance_threshold,
+                population_threshold, freshness_window, spectrum_digest,
+                topology_hash, data_hash, nonce_rules, raw, raw_bytes, raw_sha256
+             ) VALUES ($1, $2, $2 - 1, 4350, 3504, 1024, 15000,
+                       $3, $3, $3, '{}'::jsonb, '{}'::jsonb, '{}'::bytea, $3)
+             ON CONFLICT (epoch) DO UPDATE SET tick = EXCLUDED.tick",
+        )
+        .bind(epoch)
+        .bind(tick)
+        .bind("ab".repeat(32))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn mock_scheduler() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/leases:grant"))
+            .and(header("authorization", "Bearer sched-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(scheduler_lease()))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn scheduler_candidate(lease: &Value, worker_id: &str) -> Value {
+        json!({
+            "lease_id": lease["lease_id"],
+            "worker_id": worker_id,
+            "nonce": lease["nonce_start"],
+            "score": 4350,
+            "payload_hash": "ab".repeat(32),
+            "nonce_hex": scheduler_nonce(),
+            "child_ann_hash": "275faa40"
+        })
+    }
+
+    #[tokio::test]
+    async fn scheduler_pull_returns_and_persists_task_lease() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        let scheduler = mock_scheduler().await;
+        let app = scheduler_app(pool.clone(), &scheduler, None).await;
+        let (worker_id, token) = register(&app, "rig-live").await;
+
+        let lease = pull(&app, &worker_id, &token).await;
+        assert_eq!(lease["lease_id"], "l_test_1");
+        assert_eq!(lease["task"]["shift_limit"], 68);
+        assert_eq!(lease["task"]["targets"].as_str().unwrap().len(), 8828 * 2);
+
+        let row = sqlx::query(
+            "SELECT worker_id, task, task_hash FROM dry_run_leases WHERE lease_id = 'l_test_1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("worker_id"), worker_id);
+        assert_eq!(row.get::<String, _>("task_hash"), "ab".repeat(32));
+        let task: Value = row.get("task");
+        assert_eq!(task["nonce"], scheduler_nonce());
+        assert_eq!(task["targets"].as_str().unwrap().len(), 8828 * 2);
+
+        let requests = scheduler.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["worker_id"], worker_id);
+    }
+
+    #[tokio::test]
+    async fn candidate_is_verified_and_recorded() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch_tick(&pool, 242, 900).await;
+        let scheduler = mock_scheduler().await;
+        let verifier = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/verify"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "accepted",
+                "reason": "S_OK",
+                "admissible": true
+            })))
+            .expect(1)
+            .mount(&verifier)
+            .await;
+        let app = scheduler_app(pool.clone(), &scheduler, Some(&verifier)).await;
+        let (worker_id, token) = register(&app, "rig-live").await;
+        let lease = pull(&app, &worker_id, &token).await;
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/candidates",
+            Some(&token),
+            Some(scheduler_candidate(&lease, &worker_id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let body = body.unwrap();
+        assert_eq!(body["status"], "accepted");
+        assert!(body["candidate_id"].as_str().unwrap().contains('-'));
+
+        let verdict: String = sqlx::query_scalar(
+            "SELECT verdict FROM dry_run_candidates WHERE lease_id = 'l_test_1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(verdict, "accepted");
+
+        let requests = verifier.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["lease_id"], "l_test_1");
+        assert_eq!(body["nonce_hex"], scheduler_nonce());
+        assert_eq!(body["claimed_score"], 4350);
+        assert_eq!(body["claimed_ann_hash"], "275faa40");
+    }
+
+    #[tokio::test]
+    async fn verifier_rejection_is_recorded() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch_tick(&pool, 242, 900).await;
+        let scheduler = mock_scheduler().await;
+        let verifier = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/verify"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "status": "rejected",
+                "reason": "S_CLAIM"
+            })))
+            .mount(&verifier)
+            .await;
+        let app = scheduler_app(pool.clone(), &scheduler, Some(&verifier)).await;
+        let (worker_id, token) = register(&app, "rig-live").await;
+        let lease = pull(&app, &worker_id, &token).await;
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/candidates",
+            Some(&token),
+            Some(scheduler_candidate(&lease, &worker_id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body.unwrap()["reason"], "S_CLAIM");
+
+        let (verdict, reason): (String, Option<String>) = sqlx::query_as(
+            "SELECT verdict, reason FROM dry_run_candidates WHERE lease_id = 'l_test_1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(verdict, "rejected");
+        assert_eq!(reason.as_deref(), Some("S_CLAIM"));
+    }
+
+    #[tokio::test]
+    async fn missing_verifier_is_a_503() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        let scheduler = mock_scheduler().await;
+        let app = scheduler_app(pool.clone(), &scheduler, None).await;
+        let (worker_id, token) = register(&app, "rig-live").await;
+        let lease = pull(&app, &worker_id, &token).await;
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/candidates",
+            Some(&token),
+            Some(scheduler_candidate(&lease, &worker_id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body.unwrap()["error"], "verifier_not_configured");
+    }
+
+    #[tokio::test]
+    async fn duplicate_candidate_is_rejected_without_a_second_verify() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch_tick(&pool, 242, 900).await;
+        let scheduler = mock_scheduler().await;
+        let verifier = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/verify"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "status": "accepted",
+                "reason": "S_OK"
+            })))
+            .expect(1)
+            .mount(&verifier)
+            .await;
+        let app = scheduler_app(pool.clone(), &scheduler, Some(&verifier)).await;
+        let (worker_id, token) = register(&app, "rig-live").await;
+        let lease = pull(&app, &worker_id, &token).await;
+        let candidate = scheduler_candidate(&lease, &worker_id);
+
+        let (_, first) = call(
+            &app,
+            "POST",
+            "/v1/candidates",
+            Some(&token),
+            Some(candidate.clone()),
+        )
+        .await;
+        assert_eq!(first.unwrap()["status"], "accepted");
+
+        let (status, second) = call(
+            &app,
+            "POST",
+            "/v1/candidates",
+            Some(&token),
+            Some(candidate),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let second = second.unwrap();
+        assert_eq!(second["status"], "rejected");
+        assert_eq!(second["reason"], "duplicate_candidate");
+
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM dry_run_candidates")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }
 

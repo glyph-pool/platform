@@ -1,16 +1,21 @@
-use axum::{routing::get, Json, Router};
+use std::time::Duration;
+
 use glyph_pool_common::{service_name, Metrics};
-use serde_json::{json, Value};
+use glyph_pool_scheduler::{router, SchedulerConfig, SchedulerState};
+use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let service = service_name("scheduler");
     let metrics = Metrics::new(&service);
-    let app = Router::new().route("/v1/scheduler/status", get(status));
-
-    glyph_pool_common::serve_with_metrics(service, app, metrics).await
-}
-
-async fn status() -> Json<Value> {
-    Json(json!({"status": "not_implemented", "service": "scheduler"}))
+    let config = SchedulerConfig::from_env()?;
+    // The scheduler cannot serve without its index, so connect eagerly and
+    // fail fast instead of answering every grant with a database error.
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .acquire_timeout(Duration::from_secs(2))
+        .connect(&config.database_url)
+        .await?;
+    let state = SchedulerState::new(pool, config.token, config.staleness, &metrics);
+    glyph_pool_common::serve_with_metrics(service, router(state), metrics).await
 }
