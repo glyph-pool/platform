@@ -1,3 +1,4 @@
+// Deployment marker: parent-score lease field and verified ANN hand-off.
 //! Gateway service for the Glyph Pool control plane.
 //!
 //! With a database the gateway is the canonical control plane: worker tokens

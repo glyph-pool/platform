@@ -1,3 +1,4 @@
+// Deployment marker: parent-score lease field and verified ANN hand-off.
 // Deployment marker: verified ANN hand-off is enabled with the scheduler parent-score gate.
 //! Verifier service surface: fixture replay and DB-bound live root-child
 //! replay behind one `POST /v1/verify` route.

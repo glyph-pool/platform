@@ -1,3 +1,4 @@
+// Deployment marker: parent-score lease field and verified ANN hand-off.
 // Deployment marker: verified ANNs are published as soon as the receipt lands.
 //! Postgres access for the submitter. All writes are local control-plane
 //! writes; the only upstream write is the provider POST in `runner`.
