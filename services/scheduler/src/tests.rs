@@ -58,6 +58,7 @@ async fn test_pool() -> Option<PgPool> {
         include_str!("../../../migrations/0002_live_index.sql"),
         include_str!("../../../migrations/0003_dry_run.sql"),
         include_str!("../../../migrations/0004_control_plane.sql"),
+        include_str!("../../../migrations/0010_lease_singleton.sql"),
     ] {
         sqlx::raw_sql(migration).execute(&pool).await.ok()?;
     }
@@ -383,6 +384,27 @@ async fn grant_returns_task_bearing_lease() {
 
     let public_key = task["public_key"].as_str().unwrap();
     assert_eq!(public_key, hex_encode(&[0x42u8; 32]));
+}
+
+#[tokio::test]
+async fn a_second_grant_waits_for_the_first_reservation() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let app = app(pool.clone());
+
+    let (status, _) = grant(&app, Some(TOKEN), "w_first").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = grant(&app, Some(TOKEN), "w_second").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "no_eligible_identity");
+    let reservations: i64 = sqlx::query_scalar("SELECT count(*) FROM lease_reservations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(reservations, 1);
 }
 
 #[tokio::test]

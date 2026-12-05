@@ -891,6 +891,15 @@ async fn pull_from_scheduler(
         tracing::warn!(%error, lease_id = %lease.lease_id, "failed to persist lease");
         return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
     }
+    // The scheduler reservation is a short-lived selection lock. The persisted
+    // lease is now the authoritative one-in-flight row.
+    if let Err(error) = sqlx::query("DELETE FROM lease_reservations WHERE lease_id = $1")
+        .bind(&lease.lease_id)
+        .execute(&database.pool)
+        .await
+    {
+        tracing::warn!(%error, lease_id = %lease.lease_id, "failed to release lease reservation");
+    }
 
     // The stored task is authoritative: return exactly what Postgres holds so
     // a restart cannot lose or mutate the lease payload.

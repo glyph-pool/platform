@@ -405,7 +405,7 @@ async fn grant(
         return api_error(StatusCode::BAD_REQUEST, "invalid_worker_id");
     }
 
-    match select_lease(&state, worker_id).await {
+    match reserve_and_select(&state, worker_id).await {
         Ok(SelectedLease {
             lease,
             parent_reason,
@@ -518,6 +518,75 @@ struct SeatSelection {
     identity: String,
     public_key: [u8; 32],
     reason: &'static str,
+}
+
+async fn reserve_and_select(
+    state: &SchedulerState,
+    worker_id: &str,
+) -> Result<SelectedLease, GrantError> {
+    let mut tx = state.pool.begin().await.map_err(db_error)?;
+    // All grant paths serialize here. The lock is transaction-scoped, so a
+    // scheduler crash cannot leave it held; it only protects selection and the
+    // reservation insert against concurrent grants.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('glyph_pool_lease_grant'))")
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+    let tick: Option<i64> =
+        sqlx::query_scalar("SELECT tick FROM epoch_contexts ORDER BY epoch DESC LIMIT 1")
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_error)?;
+    let tick = tick.unwrap_or(0);
+    sqlx::query(
+        "UPDATE leases
+            SET status = 'expired'
+          WHERE status IN ('issued', 'active', 'submitted')
+            AND expires_at_tick <= $1",
+    )
+    .bind(tick)
+    .execute(&mut *tx)
+    .await
+    .map_err(db_error)?;
+    sqlx::query("DELETE FROM lease_reservations WHERE expires_at_tick <= $1")
+        .bind(tick)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+
+    let selected = select_lease(state, worker_id).await?;
+    let parent_tick =
+        (selected.lease.parent_tick != 0).then_some(selected.lease.parent_tick as i64);
+    let parent_index = parent_tick.map(|_| selected.lease.parent_index as i64);
+    let reservation = sqlx::query(
+        "INSERT INTO lease_reservations (
+            lease_id, worker_id, epoch, identity, parent_tick, parent_index,
+            expires_at_tick
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(&selected.lease.lease_id)
+    .bind(worker_id)
+    .bind(selected.lease.epoch as i64)
+    .bind(&selected.lease.identity)
+    .bind(parent_tick)
+    .bind(parent_index)
+    .bind(selected.lease.expires_at_tick as i64)
+    .execute(&mut *tx)
+    .await;
+    match reservation {
+        Ok(_) => {}
+        Err(error) if is_unique_violation(&error) => {
+            return Err(miss(StatusCode::CONFLICT, "lease_conflict"));
+        }
+        Err(error) => return Err(db_error(error)),
+    }
+    tx.commit().await.map_err(db_error)?;
+    Ok(selected)
+}
+
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::Database(database) if database.code().as_deref() == Some("23505"))
 }
 
 async fn select_lease(
@@ -682,6 +751,12 @@ async fn load_identity(
                    AND l.status IN ('issued', 'active', 'submitted', 'settled')
                    AND l.expires_at_tick > $2
             )
+            AND NOT EXISTS (
+                SELECT 1 FROM lease_reservations r
+                 WHERE r.epoch = a.epoch
+                   AND r.identity = a.identity
+                   AND r.expires_at_tick > $2
+            )
           ORDER BY a.identity
           LIMIT $4",
     )
@@ -844,6 +919,13 @@ async fn load_parent_node(
                    AND l.parent_index = n.self_index
                    AND l.status IN ('issued', 'active', 'submitted', 'settled')
                    AND l.expires_at_tick > $4
+            )
+            AND NOT EXISTS (
+                SELECT 1 FROM lease_reservations r
+                 WHERE r.epoch = n.epoch
+                   AND r.parent_tick = n.self_tick
+                   AND r.parent_index = n.self_index
+                   AND r.expires_at_tick > $4
             )
           ORDER BY n.shift DESC, n.score ASC, n.self_tick DESC, n.self_index DESC
           LIMIT $7",
