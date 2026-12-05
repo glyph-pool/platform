@@ -219,7 +219,7 @@ async fn record_revenue_handler(
     )
     .bind(body.epoch)
     .bind(&body.identity)
-    .bind(i64::from(body.amount_qu))
+    .bind(body.amount_qu)
     .bind(&body.source)
     .bind(&body.reference)
     .bind(&body.confidence)
