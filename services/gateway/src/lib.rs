@@ -13,7 +13,10 @@ use std::{
 };
 
 use axum::{
-    extract::State,
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
@@ -271,10 +274,201 @@ pub fn router(state: GatewayState) -> Router {
         .route("/v1/workers/register", post(register_worker))
         .route("/v1/leases:pull", post(pull_lease))
         .route("/v1/candidates", post(submit_candidate))
+        .route("/ws/miner", get(ws_miner))
         .route("/v1/pool/summary", get(pool_summary))
         .route("/v1/governance/proposals", get(governance_proposals))
         .with_state(state)
         .layer(CorsLayer::permissive())
+}
+
+/// Miner-facing WebSocket. The session authenticates with the same bearer
+/// token as HTTP and forwards each frame to the local HTTP contract, so the
+/// lease/verifier/accounting semantics stay single-sourced. HTTP remains the
+/// fallback for networks that block WebSocket upgrades.
+async fn ws_miner(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let token = match headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_bearer_token)
+    {
+        Some(token) => token.to_owned(),
+        None => return api_error(StatusCode::UNAUTHORIZED, "missing_bearer_token"),
+    };
+    let worker = match authenticate(&state, &headers).await {
+        Ok(worker) => worker,
+        Err(response) => return response,
+    };
+    ws.on_upgrade(move |socket| ws_session(state, socket, token, worker.worker_id))
+}
+
+async fn ws_session(state: GatewayState, mut socket: WebSocket, token: String, worker_id: String) {
+    let welcome = serde_json::json!({
+        "type": "welcome",
+        "proto": 1,
+        "worker_id": worker_id,
+    });
+    if socket
+        .send(Message::Text(welcome.to_string().into()))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    loop {
+        let Some(Ok(message)) = socket.recv().await else {
+            break;
+        };
+        let text = match message {
+            Message::Text(text) => text.to_string(),
+            Message::Binary(bytes) => match String::from_utf8(bytes.to_vec()) {
+                Ok(text) => text,
+                Err(_) => {
+                    let _ = send_ws_json(
+                        &mut socket,
+                        serde_json::json!({"type": "error", "error": "frame_not_utf8"}),
+                    )
+                    .await;
+                    continue;
+                }
+            },
+            Message::Ping(bytes) => {
+                let _ = socket.send(Message::Pong(bytes)).await;
+                continue;
+            }
+            Message::Pong(_) => continue,
+            Message::Close(_) => break,
+        };
+        let frame: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(frame) => frame,
+            Err(_) => {
+                let _ = send_ws_json(
+                    &mut socket,
+                    serde_json::json!({"type": "error", "error": "invalid_json"}),
+                )
+                .await;
+                continue;
+            }
+        };
+        match frame.get("type").and_then(serde_json::Value::as_str) {
+            Some("ping") => {
+                let _ = send_ws_json(&mut socket, serde_json::json!({"type": "pong"})).await;
+            }
+            Some("lease_request") => {
+                let body = serde_json::json!({
+                    "worker_id": worker_id,
+                    "max_leases": frame
+                        .get("max_leases")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(1),
+                });
+                match ws_forward(&state, &token, "/v1/leases:pull", body).await {
+                    Ok(Some(value)) => {
+                        let _ = send_ws_json(
+                            &mut socket,
+                            serde_json::json!({"type": "lease", "lease": value.get("lease").cloned().unwrap_or(serde_json::Value::Null)}),
+                        )
+                        .await;
+                    }
+                    Ok(None) => {
+                        let _ = send_ws_json(&mut socket, serde_json::json!({"type": "no_lease"}))
+                            .await;
+                    }
+                    Err(error) => {
+                        let _ = send_ws_json(
+                            &mut socket,
+                            serde_json::json!({"type": "error", "error": error}),
+                        )
+                        .await;
+                    }
+                }
+            }
+            Some("candidate") => {
+                let Some(candidate) = frame.get("candidate").cloned() else {
+                    let _ = send_ws_json(
+                        &mut socket,
+                        serde_json::json!({"type": "error", "error": "candidate_required"}),
+                    )
+                    .await;
+                    continue;
+                };
+                match ws_forward(&state, &token, "/v1/candidates", candidate).await {
+                    Ok(Some(value)) => {
+                        let _ = send_ws_json(
+                            &mut socket,
+                            serde_json::json!({"type": "verdict", "verdict": value}),
+                        )
+                        .await;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = send_ws_json(
+                            &mut socket,
+                            serde_json::json!({"type": "error", "error": error}),
+                        )
+                        .await;
+                    }
+                }
+            }
+            Some("drain_ack") | Some("pong") => {}
+            _ => {
+                let _ = send_ws_json(
+                    &mut socket,
+                    serde_json::json!({"type": "error", "error": "unknown_frame"}),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+async fn send_ws_json(socket: &mut WebSocket, value: serde_json::Value) -> Result<(), axum::Error> {
+    socket.send(Message::Text(value.to_string().into())).await
+}
+
+/// Forward one authenticated frame to the local HTTP contract. This keeps the
+/// WS and HTTP paths identical while the WS transport is being introduced.
+async fn ws_forward(
+    state: &GatewayState,
+    token: &str,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<Option<serde_json::Value>, &'static str> {
+    let base =
+        env::var("GATEWAY_LOOPBACK_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_owned());
+    let response = state
+        .http
+        .post(format!("{}{path}", base.trim_end_matches('/')))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(75))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| "backend_unavailable")?;
+    if response.status() == reqwest::StatusCode::NO_CONTENT {
+        return Ok(None);
+    }
+    if !response.status().is_success() {
+        let status = response.status();
+        let value = response.json::<serde_json::Value>().await.ok();
+        let code = value
+            .as_ref()
+            .and_then(|value| value.get("error"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("backend_error");
+        tracing::warn!(%status, code, "ws backend request failed");
+        return Err(if status == reqwest::StatusCode::UNAUTHORIZED {
+            "invalid_token"
+        } else {
+            "backend_error"
+        });
+    }
+    let value = response.json().await.map_err(|_| "backend_malformed")?;
+    Ok(Some(value))
 }
 
 async fn register_worker(

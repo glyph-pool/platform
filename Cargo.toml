@@ -28,7 +28,8 @@ glyph-pool-provider-write = { path = "crates/provider-write" }
 glyph-pool-protocol = { path = "crates/protocol" }
 glyph-pool-scorer = { path = "crates/scorer" }
 anyhow = "1"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
+futures-util = "0.3"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 http-body-util = "0.1"
