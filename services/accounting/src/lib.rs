@@ -114,6 +114,10 @@ pub fn app(state: Arc<Service>) -> Router {
     Router::new()
         .route("/v1/accounting/summary", get(summary_handler))
         .route("/v1/accounting/close", post(close_handler))
+        .route(
+            "/v1/accounting/revenue",
+            get(revenue_handler).post(record_revenue_handler),
+        )
         .with_state(state)
 }
 
@@ -134,6 +138,144 @@ async fn summary_handler(
         Err(error) => {
             tracing::error!(error = ?error, "accounting summary failed");
             api_error(error.status_code(), error.code())
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RevenueBody {
+    epoch: i64,
+    identity: String,
+    amount_qu: i64,
+    source: String,
+    reference: String,
+    #[serde(default = "default_confidence")]
+    confidence: String,
+    #[serde(default = "default_donation_applied")]
+    donation_applied: bool,
+    #[serde(default)]
+    raw: Option<Value>,
+}
+
+fn default_confidence() -> String {
+    "final".to_owned()
+}
+
+fn default_donation_applied() -> bool {
+    true
+}
+
+async fn record_revenue_handler(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(body): Json<RevenueBody>,
+) -> Response {
+    let Some(token) = service.token.as_deref() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "accounting_token_unconfigured",
+        );
+    };
+    if !authorized(&headers, token) {
+        return api_error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let Some(pool) = service.pool.as_ref() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+    };
+    if body.epoch <= 0 || body.amount_qu < 0 {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_revenue");
+    }
+    if body.identity.trim().len() != 60
+        || !body
+            .identity
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_identity");
+    }
+    if !matches!(
+        body.confidence.as_str(),
+        "provisional" | "final" | "attested"
+    ) {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_confidence");
+    }
+    if body.source.trim().is_empty() || body.reference.trim().is_empty() {
+        return api_error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "source_and_reference_required",
+        );
+    }
+    let result = sqlx::query(
+        "INSERT INTO revenue_observations
+             (epoch, identity, amount_qu, source, reference, confidence,
+              donation_applied, raw)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (epoch, identity, source, reference) DO UPDATE SET
+             amount_qu = EXCLUDED.amount_qu,
+             confidence = EXCLUDED.confidence,
+             donation_applied = EXCLUDED.donation_applied,
+             raw = EXCLUDED.raw,
+             observed_at = now()",
+    )
+    .bind(body.epoch)
+    .bind(&body.identity)
+    .bind(i64::from(body.amount_qu))
+    .bind(&body.source)
+    .bind(&body.reference)
+    .bind(&body.confidence)
+    .bind(body.donation_applied)
+    .bind(&body.raw)
+    .execute(pool)
+    .await;
+    match result {
+        Ok(_) => Json(json!({"status":"recorded"})).into_response(),
+        Err(error) => {
+            tracing::error!(%error, "failed to record revenue observation");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error")
+        }
+    }
+}
+
+async fn revenue_handler(
+    State(service): State<Arc<Service>>,
+    Query(query): Query<SummaryQuery>,
+) -> Response {
+    let Some(pool) = service.pool.as_ref() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+    };
+    let rows = sqlx::query(
+        "SELECT epoch, identity, amount_qu, source, reference, confidence,
+                donation_applied, observed_at
+           FROM revenue_observations
+          WHERE ($1::bigint IS NULL OR epoch = $1)
+          ORDER BY epoch DESC, identity
+          LIMIT 500",
+    )
+    .bind(query.epoch)
+    .fetch_all(pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let observations: Vec<Value> = rows
+                .into_iter()
+                .map(|row| {
+                    json!({
+                        "epoch": row.get::<i64,_>("epoch"),
+                        "identity": row.get::<String,_>("identity"),
+                        "amount_qu": row.get::<i64,_>("amount_qu"),
+                        "source": row.get::<String,_>("source"),
+                        "reference": row.get::<String,_>("reference"),
+                        "confidence": row.get::<String,_>("confidence"),
+                        "donation_applied": row.get::<bool,_>("donation_applied"),
+                        "observed_at": row.get::<DateTime<Utc>,_>("observed_at"),
+                    })
+                })
+                .collect();
+            Json(json!({"observations": observations})).into_response()
+        }
+        Err(error) => {
+            tracing::error!(%error, "failed to read revenue observations");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error")
         }
     }
 }
