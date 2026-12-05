@@ -45,10 +45,20 @@ pub struct Lease {
     pub nonce_count: u64,
     pub task_hash: String,
     pub expires_at_tick: u64,
+    /// Parent node tick. The virtual root is `0`.
+    #[serde(default)]
+    pub parent_tick: u64,
+    /// Parent node index. The virtual root is `4294967295`.
+    #[serde(default = "default_parent_index")]
+    pub parent_index: u64,
     /// Scheduler-issued task payload. Demo leases carry none; the field is
     /// omitted from JSON when absent so the demo contract is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<Box<LeaseTask>>,
+}
+
+fn default_parent_index() -> u64 {
+    u32::MAX as u64
 }
 
 /// Task payload for a scheduler-issued lease.
@@ -80,6 +90,13 @@ pub struct LeaseTask {
     /// Highest frame whose targets are loaded.
     #[serde(default)]
     pub shift_limit: u32,
+    /// Exact indexed parent ANN hex when this lease extends a tree node.
+    /// Absent for a virtual-root lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_ann: Option<String>,
+    /// Recorded shift of the parent node. Absent for a virtual-root lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_shift: Option<u32>,
 }
 
 /// Request body for the internal `POST /v1/leases:grant` scheduler call.
@@ -238,6 +255,62 @@ mod tests {
     }
 
     #[test]
+    fn lease_parent_fields_default_to_virtual_root() {
+        let lease: Lease = serde_json::from_value(json!({
+            "lease_id": "l_1",
+            "identity": "A".repeat(60),
+            "epoch": 242,
+            "anchor_tick": 7,
+            "nonce_start": 1,
+            "nonce_count": 1,
+            "task_hash": "ab".repeat(32),
+            "expires_at_tick": 120
+        }))
+        .unwrap();
+        assert_eq!(lease.parent_tick, 0);
+        assert_eq!(lease.parent_index, u32::MAX as u64);
+
+        let encoded = serde_json::to_value(&lease).unwrap();
+        assert_eq!(encoded["parent_tick"], 0);
+        assert_eq!(encoded["parent_index"], u32::MAX as u64);
+    }
+
+    #[test]
+    fn lease_parent_evidence_round_trips() {
+        let lease: Lease = serde_json::from_value(json!({
+            "lease_id": "l_1",
+            "identity": "A".repeat(60),
+            "epoch": 242,
+            "anchor_tick": 7,
+            "nonce_start": 1,
+            "nonce_count": 1,
+            "task_hash": "ab".repeat(32),
+            "expires_at_tick": 120,
+            "parent_tick": 11,
+            "parent_index": 3,
+            "task": {
+                "mining_seed": "11".repeat(32),
+                "public_key": "22".repeat(32),
+                "nonce": "23".repeat(32),
+                "anchor": "33".repeat(32),
+                "targets": "00".repeat(4),
+                "advance_threshold": 3504,
+                "population_threshold": 1024,
+                "solution_threshold": 4350,
+                "shift_limit": 68,
+                "parent_ann": "aa".repeat(560),
+                "parent_shift": 12
+            }
+        }))
+        .unwrap();
+        assert_eq!(lease.parent_tick, 11);
+        assert_eq!(lease.parent_index, 3);
+        let task = lease.task.as_deref().unwrap();
+        assert_eq!(task.parent_ann.as_deref(), Some("aa".repeat(560).as_str()));
+        assert_eq!(task.parent_shift, Some(12));
+    }
+
+    #[test]
     fn lease_pull_response_uses_contract_field_names() {
         let lease = Lease {
             lease_id: "l_000001".into(),
@@ -248,6 +321,8 @@ mod tests {
             nonce_count: 1_000,
             task_hash: "ab".repeat(32),
             expires_at_tick: 120,
+            parent_tick: 0,
+            parent_index: u32::MAX as u64,
             task: None,
         };
         let encoded = serde_json::to_value(LeasePullResponse { lease }).unwrap();
@@ -362,6 +437,8 @@ mod tests {
             population_threshold: 1024,
             solution_threshold: 4350,
             shift_limit: 68,
+            parent_ann: None,
+            parent_shift: None,
         };
         let lease = Lease {
             lease_id: "l_242_abc".into(),
@@ -372,6 +449,8 @@ mod tests {
             nonce_count: 1,
             task_hash: "ab".repeat(32),
             expires_at_tick: 120,
+            parent_tick: 0,
+            parent_index: u32::MAX as u64,
             task: Some(Box::new(task.clone())),
         };
         let encoded = serde_json::to_value(LeasePullResponse { lease }).unwrap();

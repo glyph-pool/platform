@@ -14,7 +14,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 
-use crate::verify::{Claimed, Failure, Reason, Recomputed, Service, Verdict};
+use crate::verify::{admissible_with, Claimed, Failure, Reason, Recomputed, Service, Verdict};
 
 const WINDOW_WIDTH: usize = 8760;
 const MAX_SHIFT_LIMIT: u32 = 168;
@@ -44,6 +44,10 @@ struct LeaseTask {
     targets: Option<String>,
     #[serde(default, alias = "shiftLimit")]
     shift_limit: Option<u32>,
+    #[serde(default, alias = "parentAnn")]
+    parent_ann: Option<String>,
+    #[serde(default, alias = "parentShift")]
+    parent_shift: Option<u32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,7 +253,35 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
             return Err(Failure::NotConfigured);
         }
     }
-    let root = load_root(pool, lease.epoch, &lease.identity).await?;
+    let parent_tick = lease.parent_tick.unwrap_or(0);
+    let parent_index = lease.parent_index.unwrap_or(u32::MAX as i64);
+    let is_root = parent_tick == 0 && parent_index == u32::MAX as i64;
+
+    // Load every awaited trust input before constructing the scorer: the
+    // scorer is not Send, so it must not stay alive across an await.
+    let root_row = if is_root {
+        Some(load_root(pool, lease.epoch, &lease.identity).await?)
+    } else {
+        None
+    };
+    let parent_rows = if is_root {
+        None
+    } else {
+        let ann = load_parent_ann(pool, lease.epoch, parent_tick, parent_index).await?;
+        let node = if ann.is_some() {
+            load_parent_node(
+                pool,
+                lease.epoch,
+                &lease.identity,
+                parent_tick,
+                parent_index,
+            )
+            .await?
+        } else {
+            None
+        };
+        Some((ann, node))
+    };
 
     let config = GpConfig {
         advance_threshold: advance,
@@ -259,64 +291,248 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
     };
     let mut scorer = Scorer::new_targets(&seed, &targets[..required], config, Engine::Scalar)
         .map_err(|_| Failure::NotConfigured)?;
-    let Some(ann) = decode_hex(&root.ann_hex) else {
-        return Ok(Verdict::rejected_with_claim(
-            Reason::Ann,
-            "stored root ANN is not hex",
-            None,
-            claimed,
-            Some(threshold),
-        ));
-    };
-    if ann.len() != scorer.ann_size() {
-        return Ok(Verdict::rejected_with_claim(
-            Reason::Ann,
-            "stored root ANN has the wrong length",
-            None,
-            claimed,
-            Some(threshold),
-        ));
-    }
-    if let Some(ann_bytes) = root.ann_bytes {
-        if ann_bytes != ann.len() as i64 {
+
+    // A virtual root replays exactly as before. Any other parent must have
+    // trusted indexed ANN and node records, and the lease must carry the same
+    // evidence the scheduler selected.
+    let (parent_ann, parent_shift, parent_rating) = if is_root {
+        let Some(root) = root_row else {
+            return Err(Failure::NotConfigured);
+        };
+        let Some(ann) = decode_hex(&root.ann_hex) else {
             return Ok(Verdict::rejected_with_claim(
                 Reason::Ann,
-                "stored root ANN length metadata differs",
+                "stored root ANN is not hex",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        };
+        if ann.len() != scorer.ann_size() {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::Ann,
+                "stored root ANN has the wrong length",
                 None,
                 claimed,
                 Some(threshold),
             ));
         }
-    }
-    let Some(ann_sha256) = root.ann_sha256.as_deref() else {
-        return Err(Failure::NotConfigured);
+        if let Some(ann_bytes) = root.ann_bytes {
+            if ann_bytes != ann.len() as i64 {
+                return Ok(Verdict::rejected_with_claim(
+                    Reason::Ann,
+                    "stored root ANN length metadata differs",
+                    None,
+                    claimed,
+                    Some(threshold),
+                ));
+            }
+        }
+        let Some(ann_sha256) = root.ann_sha256.as_deref() else {
+            return Err(Failure::NotConfigured);
+        };
+        if !sha256_hex(&ann).eq_ignore_ascii_case(ann_sha256) {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::Ann,
+                "stored root ANN SHA-256 differs",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        let (derived, _) = scorer.derive_root(&pubkey, true);
+        if derived != ann {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::Ann,
+                "stored root ANN does not match the assignment public key",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        (ann, 0u32, None)
+    } else {
+        let (parent, node) = parent_rows.unwrap_or((None, None));
+        let Some(parent) = parent else {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "indexed parent ANN is missing",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        };
+        if !parent.status.eq_ignore_ascii_case("ok") {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "indexed parent ANN is not ok",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        let Some(parent_hex) = parent.ann_hex.as_deref() else {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "indexed parent ANN bytes are missing",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        };
+        let Some(parent_ann) = decode_hex(parent_hex) else {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "indexed parent ANN is not hex",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        };
+        if parent_ann.len() != scorer.ann_size() {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "indexed parent ANN has the wrong length",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        if parent
+            .ann_bytes
+            .is_some_and(|value| value != parent_ann.len() as i64)
+        {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "indexed parent ANN length metadata differs",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        let Some(parent_sha256) = parent.ann_sha256.as_deref() else {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "indexed parent ANN SHA-256 is missing",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        };
+        if !sha256_hex(&parent_ann).eq_ignore_ascii_case(parent_sha256) {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "indexed parent ANN SHA-256 differs",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        // The lease must name the exact trusted ANN; a mutated lease task is
+        // never repaired from the index.
+        let Some(lease_ann) = task.parent_ann.as_deref() else {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "lease task carries no parent ANN",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        };
+        if !lease_ann.eq_ignore_ascii_case(parent_hex) {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "lease parent ANN differs from the indexed parent ANN",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        let Some(node) = node else {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "parent tree node is missing for this identity",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        };
+        let Some(node_shift) = node.shift.and_then(|value| u32::try_from(value).ok()) else {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "parent tree node shift is missing or invalid",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        };
+        let Some(node_score) = node.score.and_then(|value| u32::try_from(value).ok()) else {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "parent tree node score is missing or invalid",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        };
+        if node_shift > shift_limit {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "parent shift is above the task shift limit",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        if task.parent_shift != Some(node_shift) {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentUnknown,
+                "lease parent shift differs from the indexed node",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        let child_count = node.child_count.unwrap_or(0);
+        if context.max_children_per_parent > 0 && child_count >= context.max_children_per_parent {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentAtCap,
+                "parent already has the maximum number of children",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        if parent_is_stale(
+            context.tick,
+            context.freshness_window,
+            lease.anchor_tick,
+            parent_tick,
+            node.anchor_tick,
+        ) {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentStale,
+                "parent node, its anchor or the lease anchor is outside freshness",
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+        (parent_ann, node_shift, Some((node_shift, node_score)))
     };
-    if !sha256_hex(&ann).eq_ignore_ascii_case(ann_sha256) {
-        return Ok(Verdict::rejected_with_claim(
-            Reason::Ann,
-            "stored root ANN SHA-256 differs",
-            None,
-            claimed,
-            Some(threshold),
-        ));
-    }
-    let (derived, _) = scorer.derive_root(&pubkey, true);
-    if derived != ann {
-        return Ok(Verdict::rejected_with_claim(
-            Reason::Ann,
-            "stored root ANN does not match the assignment public key",
-            None,
-            claimed,
-            Some(threshold),
-        ));
-    }
 
-    let Ok(outcome) =
-        scorer.compute_from_parent(&ann, 0, shift_limit, &pubkey, &nonce, &anchor, false)
-    else {
+    let Ok(outcome) = scorer.compute_from_parent(
+        &parent_ann,
+        parent_shift,
+        shift_limit,
+        &pubkey,
+        &nonce,
+        &anchor,
+        false,
+    ) else {
         return Ok(Verdict::rejected_with_claim(
             Reason::NoScore,
-            "live root-child replay was refused",
+            "live child replay was refused",
             None,
             claimed,
             Some(threshold),
@@ -334,7 +550,7 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
     if !outcome.valid {
         return Ok(Verdict::rejected_with_claim(
             Reason::NoScore,
-            "live root-child walk produced no valid rating",
+            "live child walk produced no valid rating",
             Some(recomputed),
             claimed,
             Some(threshold),
@@ -357,6 +573,27 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
         ));
     }
 
+    if let Some((parent_shift, parent_score)) = parent_rating {
+        if !strictly_better(outcome.shift, outcome.error, parent_shift, parent_score) {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::ParentNotBetter,
+                "recomputed child does not strictly beat its recorded parent",
+                Some(recomputed),
+                claimed,
+                Some(threshold),
+            ));
+        }
+        if !admissible_with(&recomputed, threshold) {
+            return Ok(Verdict::rejected_with_claim(
+                Reason::BelowFloor,
+                "child is below the frame-0 floor",
+                Some(recomputed),
+                claimed,
+                Some(threshold),
+            ));
+        }
+    }
+
     Ok(Verdict::accepted_live(recomputed, claimed, threshold))
 }
 
@@ -367,12 +604,15 @@ struct LeaseRow {
     nonce_count: u64,
     expires_at_tick: i64,
     task_hash: String,
+    parent_tick: Option<i64>,
+    parent_index: Option<i64>,
     task: Value,
 }
 
 async fn load_lease(pool: &PgPool, lease_id: &str) -> Result<LeaseRow, Failure> {
     let row = sqlx::query(
-        "SELECT identity, epoch, anchor_tick, nonce_count, expires_at_tick, task_hash, task
+        "SELECT identity, epoch, anchor_tick, nonce_count, expires_at_tick, task_hash,
+                parent_tick, parent_index, task
            FROM leases
           WHERE lease_id = $1",
     )
@@ -392,6 +632,8 @@ async fn load_lease(pool: &PgPool, lease_id: &str) -> Result<LeaseRow, Failure> 
         nonce_count: nonce_count as u64,
         expires_at_tick: row.try_get("expires_at_tick").map_err(db_not_configured)?,
         task_hash: row.try_get("task_hash").map_err(db_not_configured)?,
+        parent_tick: row.try_get("parent_tick").map_err(db_not_configured)?,
+        parent_index: row.try_get("parent_index").map_err(db_not_configured)?,
         task: row.try_get("task").map_err(db_not_configured)?,
     })
 }
@@ -408,12 +650,14 @@ struct ContextRow {
     spectrum_digest: String,
     data_hash: String,
     nonce_rules: NonceRules,
+    freshness_window: i64,
+    max_children_per_parent: i64,
 }
 
 async fn load_context(pool: &PgPool, epoch: i64) -> Result<ContextRow, Failure> {
     let row = sqlx::query(
         "SELECT tick, threshold, advance_threshold, population_threshold, spectrum_digest,
-                data_hash, nonce_rules
+                data_hash, nonce_rules, freshness_window, raw
            FROM epoch_contexts
           WHERE epoch = $1",
     )
@@ -424,6 +668,7 @@ async fn load_context(pool: &PgPool, epoch: i64) -> Result<ContextRow, Failure> 
     let row = row.ok_or(Failure::NotConfigured)?;
     let rules: Value = row.try_get("nonce_rules").map_err(db_not_configured)?;
     let nonce_rules = serde_json::from_value(rules).map_err(|_| Failure::NotConfigured)?;
+    let raw: Value = row.try_get("raw").map_err(db_not_configured)?;
     Ok(ContextRow {
         tick: row.try_get("tick").map_err(db_not_configured)?,
         solution_threshold: row.try_get("threshold").map_err(db_not_configured)?,
@@ -436,6 +681,8 @@ async fn load_context(pool: &PgPool, epoch: i64) -> Result<ContextRow, Failure> 
         spectrum_digest: row.try_get("spectrum_digest").map_err(db_not_configured)?,
         data_hash: row.try_get("data_hash").map_err(db_not_configured)?,
         nonce_rules,
+        freshness_window: row.try_get("freshness_window").map_err(db_not_configured)?,
+        max_children_per_parent: max_children_per_parent(&raw),
     })
 }
 
@@ -516,6 +763,115 @@ struct RootRow {
     ann_hex: String,
     ann_bytes: Option<i64>,
     ann_sha256: Option<String>,
+}
+
+struct ParentAnnRow {
+    status: String,
+    ann_hex: Option<String>,
+    ann_bytes: Option<i64>,
+    ann_sha256: Option<String>,
+}
+
+async fn load_parent_ann(
+    pool: &PgPool,
+    epoch: i64,
+    tick: i64,
+    index: i64,
+) -> Result<Option<ParentAnnRow>, Failure> {
+    let row = sqlx::query(
+        "SELECT status, ann_bytes, ann_sha256, ann_hex
+           FROM parent_anns
+          WHERE epoch = $1 AND tick = $2 AND index = $3",
+    )
+    .bind(epoch)
+    .bind(tick)
+    .bind(index)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_not_configured)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(ParentAnnRow {
+        status: row.try_get("status").map_err(db_not_configured)?,
+        ann_hex: row.try_get("ann_hex").map_err(db_not_configured)?,
+        ann_bytes: row.try_get("ann_bytes").map_err(db_not_configured)?,
+        ann_sha256: row.try_get("ann_sha256").map_err(db_not_configured)?,
+    }))
+}
+
+struct ParentNodeRow {
+    shift: Option<i64>,
+    score: Option<i64>,
+    child_count: Option<i64>,
+    anchor_tick: Option<i64>,
+}
+
+async fn load_parent_node(
+    pool: &PgPool,
+    epoch: i64,
+    identity: &str,
+    tick: i64,
+    index: i64,
+) -> Result<Option<ParentNodeRow>, Failure> {
+    let row = sqlx::query(
+        "SELECT shift, score, child_count, anchor_tick
+           FROM tree_nodes
+          WHERE epoch = $1 AND identity = $2 AND self_tick = $3 AND self_index = $4",
+    )
+    .bind(epoch)
+    .bind(identity)
+    .bind(tick)
+    .bind(index)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_not_configured)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(ParentNodeRow {
+        shift: row.try_get("shift").map_err(db_not_configured)?,
+        score: row.try_get("score").map_err(db_not_configured)?,
+        child_count: row.try_get("child_count").map_err(db_not_configured)?,
+        anchor_tick: row.try_get("anchor_tick").map_err(db_not_configured)?,
+    }))
+}
+
+/// Provider context field; zero means the provider did not cap children.
+fn max_children_per_parent(raw: &Value) -> i64 {
+    raw.get("maxChildrenPerParent")
+        .or_else(|| raw.get("max_children_per_parent"))
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .unwrap_or(0)
+}
+
+/// Strict provider ordering: a higher shift wins; at equal shift the lower
+/// error wins.
+fn strictly_better(shift: u32, error: u32, parent_shift: u32, parent_error: u32) -> bool {
+    shift > parent_shift || (shift == parent_shift && error < parent_error)
+}
+
+/// The parent node and both anchors must be inside the provider freshness
+/// window. A non-positive window cannot prove freshness, so only the current
+/// tick is accepted.
+fn parent_is_stale(
+    tick: i64,
+    window: i64,
+    lease_anchor_tick: i64,
+    parent_tick: i64,
+    parent_anchor_tick: Option<i64>,
+) -> bool {
+    let in_window = |value: i64| {
+        if window > 0 {
+            value <= tick && value >= tick.saturating_sub(window)
+        } else {
+            value == tick
+        }
+    };
+    !in_window(lease_anchor_tick)
+        || !in_window(parent_tick)
+        || parent_anchor_tick.is_none_or(|anchor| !in_window(anchor))
 }
 
 async fn load_root(pool: &PgPool, epoch: i64, identity: &str) -> Result<RootRow, Failure> {
@@ -633,6 +989,24 @@ mod tests {
         assert_eq!(decode_targets("0001ff"), Some(vec![0, 1, 255]));
         assert_eq!(decode_targets(""), None);
         assert_eq!(decode_targets("012"), None);
+    }
+
+    #[test]
+    fn parent_reason_codes_and_ordering() {
+        assert_eq!(Reason::ParentUnknown.code(), "S_PARENT_UNKNOWN");
+        assert_eq!(Reason::ParentNotBetter.code(), "S_PARENT_NOT_BETTER");
+        assert_eq!(Reason::ParentAtCap.code(), "S_PARENT_AT_CAP");
+        assert_eq!(Reason::ParentStale.code(), "S_PARENT_STALE");
+        assert_eq!(Reason::BelowFloor.code(), "S_BELOW_FLOOR");
+
+        assert!(strictly_better(1, 9000, 0, 10));
+        assert!(strictly_better(2, 9000, 2, 9001));
+        assert!(!strictly_better(2, 9001, 2, 9001));
+        assert!(!strictly_better(1, 1, 2, 9000));
+
+        assert!(parent_is_stale(120, 15_000, 100, 101, Some(-20_000)));
+        assert!(parent_is_stale(120, 15_000, 100, 101, None));
+        assert!(!parent_is_stale(120, 15_000, 100, 101, Some(100)));
     }
 
     #[test]

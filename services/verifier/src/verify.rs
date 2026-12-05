@@ -28,6 +28,18 @@ pub enum Reason {
     NoScore,
     /// Claimed score, shift or ANN hash differs from the recompute.
     Claim,
+    /// The lease's parent node or its trusted ANN evidence is missing or
+    /// inconsistent with the indexed state.
+    ParentUnknown,
+    /// The recomputed child does not strictly beat its recorded parent.
+    ParentNotBetter,
+    /// The parent already reached `max_children_per_parent`.
+    ParentAtCap,
+    /// The parent node, its anchor, or the lease anchor is outside the
+    /// freshness window.
+    ParentStale,
+    /// The child is a valid walk but does not clear the frame-0 floor.
+    BelowFloor,
     /// Live trusted inputs are absent: no verdict is produced.
     NotConfigured,
     /// Internal fault.
@@ -44,6 +56,11 @@ impl Reason {
             Self::Ann => "S_ANN",
             Self::NoScore => "S_NO_SCORE",
             Self::Claim => "S_CLAIM",
+            Self::ParentUnknown => "S_PARENT_UNKNOWN",
+            Self::ParentNotBetter => "S_PARENT_NOT_BETTER",
+            Self::ParentAtCap => "S_PARENT_AT_CAP",
+            Self::ParentStale => "S_PARENT_STALE",
+            Self::BelowFloor => "S_BELOW_FLOOR",
             Self::NotConfigured => "S_NOT_CONFIGURED",
             Self::Internal => "S_INTERNAL",
         }
@@ -151,7 +168,7 @@ impl Verdict {
         Self {
             status: "accepted",
             reason: "S_OK".to_owned(),
-            detail: "recomputed live root-child rating matches the claim",
+            detail: "recomputed live rating matches the claim",
             engine: "scalar",
             admissible,
             recomputed: Some(recomputed),

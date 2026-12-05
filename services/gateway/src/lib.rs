@@ -570,6 +570,8 @@ async fn pull_lease(
             nonce_count: LEASE_NONCE_COUNT,
             task_hash: task_hash(sequence, epoch, anchor_tick),
             expires_at_tick: anchor_tick.saturating_add(LEASE_TTL_TICKS),
+            parent_tick: 0,
+            parent_index: u32::MAX as u64,
             task: None,
         };
         inner.leases.insert(
@@ -1065,9 +1067,8 @@ async fn persist_lease(
     .bind(&lease.task_hash)
     .bind(saturating_i64(lease.expires_at_tick))
     .bind(task_json)
-    // A scheduler lease is a virtual-root child: parent = (0, 0xffffffff).
-    .bind(0i64)
-    .bind(4_294_967_295i64)
+    .bind(saturating_i64(lease.parent_tick))
+    .bind(saturating_i64(lease.parent_index))
     .bind(task_payload_hash)
     .execute(pool)
     .await
@@ -1087,6 +1088,8 @@ fn lease_from_row(row: &sqlx::postgres::PgRow) -> Result<Lease, sqlx::Error> {
     let nonce_start: i64 = row.try_get("nonce_start")?;
     let nonce_count: i64 = row.try_get("nonce_count")?;
     let expires_at_tick: i64 = row.try_get("expires_at_tick")?;
+    let parent_tick: Option<i64> = row.try_get("parent_tick")?;
+    let parent_index: Option<i64> = row.try_get("parent_index")?;
     Ok(Lease {
         lease_id: row.try_get("lease_id")?,
         identity: row.try_get("identity")?,
@@ -1096,6 +1099,8 @@ fn lease_from_row(row: &sqlx::postgres::PgRow) -> Result<Lease, sqlx::Error> {
         nonce_count: nonce_count.max(0) as u64,
         task_hash: row.try_get("task_hash")?,
         expires_at_tick: expires_at_tick.max(0) as u64,
+        parent_tick: parent_tick.unwrap_or(0).max(0) as u64,
+        parent_index: parent_index.map_or(u32::MAX as u64, |value| value.max(0) as u64),
         task,
     })
 }
@@ -1107,7 +1112,7 @@ async fn load_stored_lease(
 ) -> Result<Option<Lease>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT lease_id, identity, epoch, anchor_tick, nonce_start, nonce_count,
-                task_hash, expires_at_tick, task
+                task_hash, expires_at_tick, parent_tick, parent_index, task
            FROM leases
           WHERE lease_id = $1 AND worker_key = $2",
     )
@@ -1125,7 +1130,7 @@ async fn load_db_lease(
 ) -> Result<Option<DbLease>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT id, worker_id, lease_id, identity, epoch, anchor_tick, nonce_start,
-                nonce_count, task_hash, expires_at_tick, task
+                nonce_count, task_hash, expires_at_tick, parent_tick, parent_index, task
            FROM leases
           WHERE lease_id = $1 AND worker_key = $2",
     )
@@ -1462,6 +1467,8 @@ mod verdict_tests {
             nonce_count,
             task_hash: "ab".repeat(32),
             expires_at_tick: 1010,
+            parent_tick: 0,
+            parent_index: u32::MAX as u64,
             task: Some(Box::new(LeaseTask {
                 mining_seed: "11".repeat(32),
                 public_key: "22".repeat(32),
@@ -1472,6 +1479,8 @@ mod verdict_tests {
                 population_threshold: 1024,
                 solution_threshold: 4350,
                 shift_limit: 68,
+                parent_ann: None,
+                parent_shift: None,
             })),
         }
     }

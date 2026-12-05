@@ -674,6 +674,17 @@ mod database {
         })
     }
 
+    fn scheduler_child_lease(epoch: i64) -> Value {
+        let mut body = scheduler_lease(epoch);
+        let lease = body["lease"].as_object_mut().unwrap();
+        lease.insert("parent_tick".to_owned(), json!(500));
+        lease.insert("parent_index".to_owned(), json!(1));
+        let task = lease["task"].as_object_mut().unwrap();
+        task.insert("parent_ann".to_owned(), json!("deadbeef"));
+        task.insert("parent_shift".to_owned(), json!(5));
+        body
+    }
+
     async fn scheduler_app(
         pool: PgPool,
         scheduler: &MockServer,
@@ -828,6 +839,42 @@ mod database {
         assert_eq!(requests.len(), 1);
         let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
         assert_eq!(body["worker_id"], worker_id);
+    }
+
+    #[tokio::test]
+    async fn scheduler_pull_persists_and_returns_parent_fields() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/leases:grant"))
+            .and(header("authorization", "Bearer sched-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(scheduler_child_lease(242)))
+            .mount(&server)
+            .await;
+        let app = scheduler_app(pool.clone(), &server, None).await;
+        let (worker_id, token) = register(&app, "rig-live").await;
+
+        let lease = pull(&app, &worker_id, &token).await;
+        assert_eq!(lease["parent_tick"], 500);
+        assert_eq!(lease["parent_index"], 1);
+        assert_eq!(lease["task"]["parent_ann"], "deadbeef");
+        assert_eq!(lease["task"]["parent_shift"], 5);
+
+        let row = sqlx::query(
+            "SELECT parent_tick, parent_index, task
+               FROM leases WHERE lease_id = 'l_test_1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<i64, _>("parent_tick"), 500);
+        assert_eq!(row.get::<i64, _>("parent_index"), 1);
+        let task: Value = row.get("task");
+        assert_eq!(task["parent_ann"], "deadbeef");
+        assert_eq!(task["parent_shift"], 5);
     }
 
     #[tokio::test]

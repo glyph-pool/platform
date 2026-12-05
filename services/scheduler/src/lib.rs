@@ -224,6 +224,16 @@ struct ContextRow {
     population_threshold: i64,
     spectrum_digest: String,
     nonce_rules: Value,
+    freshness_window: i64,
+    max_children_per_parent: i64,
+}
+
+/// A verified indexed tree node usable as the new lease's parent.
+struct ParentNode {
+    tick: i64,
+    index: i64,
+    ann: String,
+    shift: u32,
 }
 
 async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, GrantError> {
@@ -241,16 +251,38 @@ async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, 
         tracing::warn!(epoch = context.epoch, "nonce rules unusable");
         miss(StatusCode::SERVICE_UNAVAILABLE, "nonce_rules_unavailable")
     })?;
-    // Byte 0 is the algorithm and byte 1 packs mode 2 with L. This lease is a
-    // virtual-root child, so the walk needs K = 0; the rules must allow it.
-    if !(1..=15).contains(&l_min) || l_min > l_max || k_min != 0 || !(0..=255).contains(&k_max) {
+
+    // A preferred parent must be a verified tree node whose stored parent ANN
+    // is indexed, alive within the anchor freshness window, and readable by
+    // this task's shift limit. If none qualifies, the lease stays a virtual
+    // root child exactly as before.
+    let parent = load_parent_node(
+        state,
+        context.epoch,
+        &identity,
+        context.tick,
+        context.freshness_window,
+        shift_limit,
+        context.max_children_per_parent,
+    )
+    .await?;
+    let k = if parent.is_some() { k_min } else { 0 };
+    // Byte 0 is the algorithm and byte 1 packs mode 2 with L. A virtual-root
+    // child needs K = 0; an ant child draws K from the epoch rules.
+    if !(1..=15).contains(&l_min)
+        || l_min > l_max
+        || !(0..=255).contains(&k_min)
+        || !(0..=255).contains(&k_max)
+        || k_min > k_max
+        || (parent.is_none() && k_min != 0)
+    {
         tracing::warn!(
             epoch = context.epoch,
             l_min,
             l_max,
             k_min,
             k_max,
-            "nonce rules cannot produce a canonical root-child nonce"
+            "nonce rules cannot produce a canonical lease nonce"
         );
         return Err(miss(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -260,7 +292,14 @@ async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, 
 
     let counter = state.counter.fetch_add(1, Ordering::Relaxed);
     let lease_id = format!("l_{}_{}", context.epoch, Uuid::new_v4().simple());
-    let nonce = canonical_nonce(worker_id, &lease_id, counter, context.epoch, l_min as u8);
+    let nonce = canonical_nonce(
+        worker_id,
+        &lease_id,
+        counter,
+        context.epoch,
+        l_min as u8,
+        k as u8,
+    );
     let targets = hex(&target_bytes);
     let task_hash = sha256_hex(&target_bytes);
 
@@ -275,6 +314,8 @@ async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, 
         population_threshold: u32_field(context.population_threshold, "population_threshold")?,
         solution_threshold: u32_field(context.solution_threshold, "solution_threshold")?,
         shift_limit: u32_field(shift_limit, "shift_limit")?,
+        parent_ann: parent.as_ref().map(|node| node.ann.clone()),
+        parent_shift: parent.as_ref().map(|node| node.shift),
     };
 
     Ok(Lease {
@@ -286,8 +327,90 @@ async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, 
         nonce_count: state.nonce_count,
         task_hash,
         expires_at_tick: (context.tick + state.lease_ttl_ticks).max(0) as u64,
+        parent_tick: parent.as_ref().map_or(0, |node| node.tick.max(0) as u64),
+        parent_index: parent
+            .as_ref()
+            .map_or(u32::MAX as u64, |node| node.index.max(0) as u64),
         task: Some(Box::new(task)),
     })
+}
+
+async fn load_parent_node(
+    state: &SchedulerState,
+    epoch: i64,
+    identity: &str,
+    tick: i64,
+    freshness_window: i64,
+    shift_limit: i64,
+    max_children: i64,
+) -> Result<Option<ParentNode>, GrantError> {
+    let min_anchor = tick.saturating_sub(freshness_window.max(0));
+    let rows = sqlx::query(
+        "SELECT n.self_tick, n.self_index, n.shift, p.ann_hex, p.ann_bytes, p.ann_sha256
+           FROM tree_nodes n
+           JOIN parent_anns p
+             ON p.epoch = n.epoch
+            AND p.tick = n.self_tick
+            AND p.index = n.self_index
+          WHERE n.epoch = $1
+            AND n.identity = $2
+            AND NOT (n.self_tick = 0 AND n.self_index = 4294967295)
+            AND n.self_tick <= $4
+            AND n.anchor_tick IS NOT NULL
+            AND n.anchor_tick >= $3
+            AND n.anchor_tick <= $4
+            AND n.shift IS NOT NULL
+            AND n.shift >= 0
+            AND n.shift <= $5
+            AND n.score IS NOT NULL
+            AND ($6 = 0 OR COALESCE(n.child_count, 0) < $6)
+            AND p.status = 'ok'
+            AND p.ann_hex IS NOT NULL
+          ORDER BY n.shift DESC, n.score ASC, n.self_tick DESC, n.self_index DESC
+          LIMIT 8",
+    )
+    .bind(epoch)
+    .bind(identity)
+    .bind(min_anchor)
+    .bind(tick)
+    .bind(shift_limit)
+    .bind(max_children)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_error)?;
+
+    for row in rows {
+        let ann: String = row.try_get("ann_hex").map_err(db_error)?;
+        let Some(bytes) = decode_hex(&ann) else {
+            tracing::warn!(%identity, epoch, "indexed parent ANN is not hex");
+            continue;
+        };
+        let ann_bytes: Option<i64> = row.try_get("ann_bytes").map_err(db_error)?;
+        if ann_bytes.is_some_and(|value| value != bytes.len() as i64) {
+            tracing::warn!(%identity, epoch, "indexed parent ANN length metadata differs");
+            continue;
+        }
+        let ann_sha256: Option<String> = row.try_get("ann_sha256").map_err(db_error)?;
+        if let Some(expected) = ann_sha256 {
+            if !sha256_hex(&bytes).eq_ignore_ascii_case(&expected) {
+                tracing::warn!(%identity, epoch, "indexed parent ANN SHA-256 differs");
+                continue;
+            }
+        }
+        let shift: i64 = row.try_get("shift").map_err(db_error)?;
+        let Ok(shift) = u32::try_from(shift) else {
+            continue;
+        };
+        let self_tick: i64 = row.try_get("self_tick").map_err(db_error)?;
+        let self_index: i64 = row.try_get("self_index").map_err(db_error)?;
+        return Ok(Some(ParentNode {
+            tick: self_tick,
+            index: self_index,
+            ann,
+            shift,
+        }));
+    }
+    Ok(None)
 }
 
 async fn load_context(state: &SchedulerState) -> Result<ContextRow, GrantError> {
@@ -295,7 +418,8 @@ async fn load_context(state: &SchedulerState) -> Result<ContextRow, GrantError> 
         Utc::now() - chrono::Duration::seconds(state.staleness.as_secs() as i64);
     let row = sqlx::query(
         "SELECT c.epoch, c.tick, c.threshold, c.advance_threshold,
-                c.population_threshold, c.spectrum_digest, c.nonce_rules
+                c.population_threshold, c.spectrum_digest, c.nonce_rules,
+                c.freshness_window, c.raw
            FROM epoch_contexts c
            JOIN indexer_state s ON s.epoch = c.epoch
           WHERE s.last_success_at IS NOT NULL
@@ -310,6 +434,7 @@ async fn load_context(state: &SchedulerState) -> Result<ContextRow, GrantError> 
     let Some(row) = row else {
         return Err(miss(StatusCode::SERVICE_UNAVAILABLE, "no_fresh_epoch"));
     };
+    let raw: Value = row.try_get("raw").map_err(db_error)?;
     let context = ContextRow {
         epoch: row.try_get("epoch").map_err(db_error)?,
         tick: row.try_get("tick").map_err(db_error)?,
@@ -318,6 +443,8 @@ async fn load_context(state: &SchedulerState) -> Result<ContextRow, GrantError> 
         population_threshold: row.try_get("population_threshold").map_err(db_error)?,
         spectrum_digest: row.try_get("spectrum_digest").map_err(db_error)?,
         nonce_rules: row.try_get("nonce_rules").map_err(db_error)?,
+        freshness_window: row.try_get("freshness_window").map_err(db_error)?,
+        max_children_per_parent: max_children_per_parent(&raw),
     };
     if context.epoch <= 0 || context.tick <= 0 {
         return Err(miss(StatusCode::SERVICE_UNAVAILABLE, "no_fresh_epoch"));
@@ -419,10 +546,27 @@ fn nonce_rules(rules: &Value) -> Option<(i64, i64, i64, i64)> {
     ))
 }
 
+/// Provider context field; zero means the provider did not cap children.
+fn max_children_per_parent(raw: &Value) -> i64 {
+    raw.get("maxChildrenPerParent")
+        .or_else(|| raw.get("max_children_per_parent"))
+        .and_then(Value::as_i64)
+        .filter(|value| *value > 0)
+        .unwrap_or(0)
+}
+
 /// Canonical nonce bytes: algo 1, mode 2 + L, K, then 29 hash bytes.
 ///
-/// The hash input is `worker_id|lease_id|counter|epoch`.
-fn canonical_nonce(worker_id: &str, lease_id: &str, counter: u64, epoch: i64, l: u8) -> [u8; 32] {
+/// The hash input is `worker_id|lease_id|counter|epoch`. A virtual-root child
+/// carries K = 0; an ant child uses the epoch's minimum K.
+fn canonical_nonce(
+    worker_id: &str,
+    lease_id: &str,
+    counter: u64,
+    epoch: i64,
+    l: u8,
+    k: u8,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(worker_id.as_bytes());
     hasher.update(b"|");
@@ -436,8 +580,7 @@ fn canonical_nonce(worker_id: &str, lease_id: &str, counter: u64, epoch: i64, l:
     let mut nonce = [0u8; 32];
     nonce[0] = 1;
     nonce[1] = (l & 0x0f) | (2 << 4);
-    // Root-child lease: K = 0 is the only canonical value without a parent.
-    nonce[2] = 0;
+    nonce[2] = k;
     nonce[3..24].copy_from_slice(&digest[..21]);
     // The final eight bytes are the worker-selected offset within
     // [0, nonce_count); the base value is zero.

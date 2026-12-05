@@ -257,6 +257,105 @@ async fn grant_returns_task_bearing_lease() {
 }
 
 #[tokio::test]
+async fn grant_prefers_a_verified_parent_tree_node() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    // Ant children draw K from the epoch rules, so require a non-zero K.
+    sqlx::query(
+        "UPDATE epoch_contexts
+            SET nonce_rules = jsonb_set(nonce_rules, '{kMin}', '1')
+          WHERE epoch = 242",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let parent_ann = "deadbeef";
+    let parent_ann_sha = super::sha256_hex(&hex_decode(parent_ann));
+    sqlx::query(
+        "INSERT INTO parent_anns (
+            epoch, tick, index, status, ann_bytes, ann_sha256, ann_hex,
+            raw_sha256, raw_bytes, raw
+         ) VALUES (242, 500, 1, 'ok', 4, $1, $2, $1, '{}'::bytea, '{}'::jsonb)",
+    )
+    .bind(&parent_ann_sha)
+    .bind(parent_ann)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tree_nodes (
+            epoch, identity, self_tick, self_index, parent_tick, parent_index,
+            anchor_tick, depth, score, shift, child_count, nonce,
+            raw, raw_bytes, raw_sha256
+         ) VALUES (242, $1, 500, 1, 400, 2, 92900000, 1, 5000, 5, 0, 'aa',
+                   '{}'::jsonb, '{}'::bytea, $2)",
+    )
+    .bind("A".repeat(60))
+    .bind(hex32("ee"))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = app(pool);
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    let lease = &body["lease"];
+    assert_eq!(lease["parent_tick"], 500);
+    assert_eq!(lease["parent_index"], 1);
+    let task = &lease["task"];
+    assert_eq!(task["parent_ann"], parent_ann);
+    assert_eq!(task["parent_shift"], 5);
+    let nonce = hex_decode(task["nonce"].as_str().unwrap());
+    assert_eq!(nonce[2], 1);
+}
+
+#[tokio::test]
+async fn grant_ignores_a_parent_outside_anchor_freshness() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let parent_ann = "deadbeef";
+    let parent_ann_sha = super::sha256_hex(&hex_decode(parent_ann));
+    sqlx::query(
+        "INSERT INTO parent_anns (
+            epoch, tick, index, status, ann_bytes, ann_sha256, ann_hex,
+            raw_sha256, raw_bytes, raw
+         ) VALUES (242, 500, 1, 'ok', 4, $1, $2, $1, '{}'::bytea, '{}'::jsonb)",
+    )
+    .bind(&parent_ann_sha)
+    .bind(parent_ann)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tree_nodes (
+            epoch, identity, self_tick, self_index, parent_tick, parent_index,
+            anchor_tick, depth, score, shift, child_count, nonce,
+            raw, raw_bytes, raw_sha256
+         ) VALUES (242, $1, 500, 1, 400, 2, 1, 1, 5000, 5, 0, 'aa',
+                   '{}'::jsonb, '{}'::bytea, $2)",
+    )
+    .bind("A".repeat(60))
+    .bind(hex32("ee"))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = app(pool);
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 0);
+    assert_eq!(body["lease"]["parent_index"], u32::MAX as u64);
+    assert!(body["lease"]["task"].get("parent_ann").is_none());
+}
+
+#[tokio::test]
 async fn grant_requires_scheduler_token() {
     let Some(pool) = test_pool().await else {
         eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
