@@ -71,6 +71,7 @@ pub struct SchedulerConfig {
     pub safe_line: Option<i64>,
     pub safe_line_margin: i64,
     pub focus_size: usize,
+    pub parent_attempts: i64,
     pub seed_best_nonce: bool,
     pub lease_ttl_ticks: i64,
     pub seat_mode: SeatMode,
@@ -139,6 +140,13 @@ impl SchedulerConfig {
             .filter(|value| !value.is_empty())
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|value| *value > 0);
+        let parent_attempts = env::var("SCHEDULER_PARENT_ATTEMPTS")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0)
+            .clamp(0, 1000);
         let safe_line_margin = env::var("SCHEDULER_SAFE_LINE_MARGIN")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -187,6 +195,7 @@ impl SchedulerConfig {
             safe_line,
             safe_line_margin,
             focus_size,
+            parent_attempts,
             seed_best_nonce,
             lease_ttl_ticks,
             seat_mode,
@@ -210,6 +219,7 @@ pub struct SchedulerState {
     safe_line: Option<i64>,
     safe_line_margin: i64,
     focus_size: usize,
+    parent_attempts: i64,
     seed_best_nonce: bool,
     lease_ttl_ticks: i64,
     draining: bool,
@@ -242,6 +252,7 @@ impl SchedulerState {
             safe_line: None,
             safe_line_margin: 196,
             focus_size: 0,
+            parent_attempts: 0,
             seed_best_nonce: false,
             lease_ttl_ticks: LEASE_TTL_TICKS,
             draining: std::env::var("SCHEDULER_DRAIN")
@@ -282,11 +293,13 @@ impl SchedulerState {
         safe_line: Option<i64>,
         safe_line_margin: i64,
         focus_size: usize,
+        parent_attempts: i64,
         seed_best_nonce: bool,
     ) -> Self {
         self.safe_line = safe_line;
         self.safe_line_margin = safe_line_margin.clamp(0, 10_000);
         self.focus_size = focus_size.clamp(0, 225);
+        self.parent_attempts = parent_attempts.clamp(0, 1000);
         self.seed_best_nonce = seed_best_nonce;
         self
     }
@@ -764,7 +777,17 @@ async fn select_lease(
     worker_id: &str,
 ) -> Result<SelectedLease, GrantError> {
     let context = load_context(state).await?;
-    let task = load_task(state, context.epoch).await?;
+    // One monotonic counter drives both the exploration share, the nonce
+    // offset, and the anchor portfolio.
+    let ordinal = state.counter.fetch_add(1, Ordering::Relaxed);
+    let task = load_task(
+        state,
+        context.epoch,
+        ordinal,
+        context.tick,
+        context.freshness_window,
+    )
+    .await?;
     let anchor_tick = task.anchor_tick;
     let shift_limit = task.shift_limit;
     let target_bytes = targets_from_bits(&task.targets, shift_limit).map_err(|reason| {
@@ -777,9 +800,6 @@ async fn select_lease(
         miss(StatusCode::SERVICE_UNAVAILABLE, "nonce_rules_unavailable")
     })?;
 
-    // One monotonic counter drives both the exploration share and the nonce
-    // offset, so a restart restarts the deterministic sequence.
-    let ordinal = state.counter.fetch_add(1, Ordering::Relaxed);
     let safe_line = state.safe_line.unwrap_or_else(|| {
         context
             .advance_threshold
@@ -819,6 +839,7 @@ async fn select_lease(
         state.explore_this_lease(ordinal),
         ordinal,
         state.frontier_top_n,
+        state.parent_attempts,
     )
     .await?;
     let k = if parent.is_some() { k_min } else { 0 };
@@ -1129,6 +1150,7 @@ async fn load_parent_node(
     explore: bool,
     ordinal: u64,
     top_n: usize,
+    parent_attempts: i64,
 ) -> Result<(Option<ParentNode>, ParentReason), GrantError> {
     let min_anchor = tick.saturating_sub(freshness_window.max(0));
     let rows = sqlx::query(
@@ -1152,6 +1174,16 @@ async fn load_parent_node(
             AND ($6 = 0 OR COALESCE(n.child_count, 0) < $6)
             AND p.status = 'ok'
             AND p.ann_hex IS NOT NULL
+            AND (
+                $8 = 0
+                OR (
+                    SELECT count(*)
+                      FROM leases attempted
+                     WHERE attempted.epoch = n.epoch
+                       AND attempted.parent_tick = n.self_tick
+                       AND attempted.parent_index = n.self_index
+                ) < $8
+            )
             AND NOT EXISTS (
                 SELECT 1 FROM leases l
                  WHERE l.epoch = n.epoch
@@ -1177,6 +1209,7 @@ async fn load_parent_node(
     .bind(shift_limit)
     .bind(max_children)
     .bind(PARENT_ROW_LIMIT)
+    .bind(parent_attempts)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
@@ -1278,8 +1311,14 @@ struct TaskRow {
     anchor: String,
 }
 
-async fn load_task(state: &SchedulerState, epoch: i64) -> Result<TaskRow, GrantError> {
-    let row = sqlx::query(
+async fn load_task(
+    state: &SchedulerState,
+    epoch: i64,
+    ordinal: u64,
+    tick: i64,
+    freshness_window: i64,
+) -> Result<TaskRow, GrantError> {
+    let rows = sqlx::query(
         "SELECT t.anchor_tick, t.shift_limit, t.targets, a.digest
            FROM task_data t
            JOIN anchors a ON a.epoch = t.epoch AND a.tick = t.anchor_tick
@@ -1288,16 +1327,28 @@ async fn load_task(state: &SchedulerState, epoch: i64) -> Result<TaskRow, GrantE
             AND t.shift_limit IS NOT NULL
             AND t.targets IS NOT NULL
             AND a.digest IS NOT NULL
+            AND t.anchor_tick >= $2
+            AND t.anchor_tick <= $3
           ORDER BY t.anchor_tick DESC
-          LIMIT 1",
+          LIMIT 6",
     )
     .bind(epoch)
-    .fetch_optional(&state.pool)
+    .bind(tick.saturating_sub(freshness_window.max(0)))
+    .bind(tick)
+    .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
-    let Some(row) = row else {
+    if rows.is_empty() {
         return Err(miss(StatusCode::NOT_FOUND, "no_task_data"));
+    }
+    // 3 of 4 leases use the newest anchor; the fourth rotates through the
+    // recent anchors so the forest explores anchor-specific luck.
+    let index = if rows.len() > 1 && ordinal.is_multiple_of(4) {
+        1 + ((ordinal / 4) as usize % (rows.len() - 1))
+    } else {
+        0
     };
+    let row = rows.into_iter().nth(index).expect("index checked above");
     let anchor_tick: i64 = row.try_get("anchor_tick").map_err(db_error)?;
     let shift_limit: i64 = row.try_get("shift_limit").map_err(db_error)?;
     let targets: String = row.try_get("targets").map_err(db_error)?;

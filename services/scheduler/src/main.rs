@@ -23,6 +23,7 @@ async fn main() -> anyhow::Result<()> {
             config.safe_line,
             config.safe_line_margin,
             config.focus_size,
+            config.parent_attempts,
             config.seed_best_nonce,
         )
         .with_lease_ttl_ticks(config.lease_ttl_ticks)
