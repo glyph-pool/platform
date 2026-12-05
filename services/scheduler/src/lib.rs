@@ -1778,9 +1778,9 @@ async fn load_task(
 async fn choose_task(
     state: &SchedulerState,
     epoch: i64,
-    ordinal: u64,
+    _ordinal: u64,
     parent: Option<&ParentNode>,
-    arm_stats: &HashMap<(String, String), policy::ArmStat>,
+    _arm_stats: &HashMap<(String, String), policy::ArmStat>,
 ) -> Result<TaskRow, GrantError> {
     let rows = sqlx::query(
         "SELECT t.anchor_tick, t.shift_limit, t.targets, a.digest
@@ -1828,30 +1828,9 @@ async fn choose_task(
             return Err(miss(StatusCode::NOT_FOUND, "no_task_data"));
         }
     }
-    let index = if parent.is_none() && eligible.len() > 1 {
-        let anchor_stats: Vec<policy::ArmStat> = eligible
-            .iter()
-            .map(|row| {
-                let anchor: i64 = row.try_get("anchor_tick").unwrap_or(0);
-                arm_stats
-                    .get(&("anchor".to_owned(), anchor.to_string()))
-                    .copied()
-                    .unwrap_or_default()
-            })
-            .collect();
-        if anchor_stats.iter().any(|stat| stat.pulls > 0) {
-            // Root leases are free to pick the anchor whose outcomes have been
-            // best for this epoch. A parent lease must stay on the newest
-            // eligible anchor because a child cannot precede its parent.
-            policy::arm_ucb_choose(&anchor_stats, state.ant_colony.arm_ucb_c, ordinal)
-        } else if ordinal.is_multiple_of(4) {
-            1 + ((ordinal / 4) as usize % (eligible.len() - 1))
-        } else {
-            0
-        }
-    } else {
-        0
-    };
+    // Always anchor a root lease on the newest task data. Exploring older
+    // anchors cannot produce an extendable frontier and wastes the full scan.
+    let index = 0usize;
     let row = eligible.remove(index);
     let anchor_tick: i64 = row.try_get("anchor_tick").map_err(db_error)?;
     let shift_limit: i64 = row.try_get("shift_limit").map_err(db_error)?;

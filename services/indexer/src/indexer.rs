@@ -626,7 +626,15 @@ impl IndexerState {
                 self.counters.anchors_fetched.inc();
                 if fetched.value.status == "ok" {
                     if let Some(tick) = fetched.value.tick {
-                        if tick >= 0 && tick <= context.tick {
+                        // Provider anchor ticks can lead the latest context tick
+                        // by a few ticks; accept anchors inside the freshness
+                        // horizon instead of dropping the newest task data.
+                        if tick >= 0
+                            && tick
+                                <= context
+                                    .tick
+                                    .saturating_add(context.freshness_window_ticks.max(0))
+                        {
                             if let Ok(task) = self.provider.task_data(tick).await {
                                 self.counters.task_data_fetched.inc();
                                 task_data = Some(task);
