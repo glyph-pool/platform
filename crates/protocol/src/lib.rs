@@ -82,10 +82,18 @@ pub struct CandidateSubmitResponse {
 /// Public pool snapshot returned by `GET /v1/pool/summary`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PoolSummary {
-    /// `"demo"` until the indexer feeds real epoch state.
+    /// `"live"`, `"stale"` (last-good indexed snapshot outside the freshness
+    /// window) or `"demo"` (no indexed snapshot at all / DB unavailable).
     pub mode: String,
     pub epoch: u64,
     pub tick: u64,
+    pub stale: bool,
+    /// RFC3339 timestamp of the indexed snapshot, when there is one.
+    pub last_success_at: Option<String>,
+    /// Age of that snapshot in seconds.
+    pub age_secs: Option<i64>,
+    /// Provenance of the worker/lease/candidate counters.
+    pub counters_source: String,
     pub workers_online: u64,
     pub leases_active: u64,
     pub candidates_verified: u64,
@@ -93,11 +101,23 @@ pub struct PoolSummary {
     pub fees: Fees,
 }
 
+impl PoolSummary {
+    /// Activity counters are never mixed across modes.
+    pub fn counters_are_demo(&self) -> bool {
+        self.counters_source == "in_memory_demo"
+    }
+}
+
 /// Seat allocation inside a pool snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seats {
     pub target: u64,
-    pub active: u64,
+    /// Indexed qualified seats. `None` means unknown (not indexed yet or the
+    /// epoch's assignment list has not been indexed).
+    pub active: Option<u64>,
+    /// True only when the provider flagged `qualifiedIndexed` and the
+    /// context/assignment epochs agree.
+    pub known: bool,
 }
 
 /// Fee configuration inside a pool snapshot.
@@ -225,15 +245,20 @@ mod tests {
     #[test]
     fn pool_summary_round_trips() {
         let summary = PoolSummary {
-            mode: "demo".into(),
-            epoch: 228,
-            tick: 0,
-            workers_online: 2,
-            leases_active: 1,
-            candidates_verified: 3,
+            mode: "live".into(),
+            epoch: 242,
+            tick: 92_900_000,
+            stale: false,
+            last_success_at: Some("2026-12-05T00:00:00Z".into()),
+            age_secs: Some(4),
+            counters_source: "not_indexed".into(),
+            workers_online: 0,
+            leases_active: 0,
+            candidates_verified: 0,
             seats: Seats {
                 target: 225,
-                active: 0,
+                active: Some(0),
+                known: true,
             },
             fees: Fees {
                 pool_percent: 1.2,
@@ -244,16 +269,21 @@ mod tests {
         assert_eq!(
             encoded,
             json!({
-                "mode": "demo",
-                "epoch": 228,
-                "tick": 0,
-                "workers_online": 2,
-                "leases_active": 1,
-                "candidates_verified": 3,
-                "seats": {"target": 225, "active": 0},
+                "mode": "live",
+                "epoch": 242,
+                "tick": 92900000_u64,
+                "stale": false,
+                "last_success_at": "2026-12-05T00:00:00Z",
+                "age_secs": 4,
+                "counters_source": "not_indexed",
+                "workers_online": 0,
+                "leases_active": 0,
+                "candidates_verified": 0,
+                "seats": {"target": 225, "active": 0, "known": true},
                 "fees": {"pool_percent": 1.2, "provider_percent": 6.0}
             })
         );
+        assert!(!summary.counters_are_demo());
         let decoded: PoolSummary = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded, summary);
     }

@@ -6,7 +6,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    env,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    time::Duration,
 };
 
 use axum::{
@@ -16,12 +18,14 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use chrono::Utc;
 use glyph_pool_common::{Counter, Metrics};
 use glyph_pool_protocol::{
     CandidateStatus, CandidateSubmitRequest, CandidateSubmitResponse, ErrorResponse, Fees, Lease,
     LeasePullRequest, LeasePullResponse, PoolSummary, Seats, WorkerRegisterRequest,
     WorkerRegisterResponse,
 };
+use sqlx::{PgPool, Row};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
@@ -33,6 +37,8 @@ pub const SEATS_TARGET: u64 = 225;
 pub const POOL_FEE_PERCENT: f64 = 1.2;
 /// Provider fee percentage.
 pub const PROVIDER_FEE_PERCENT: f64 = 6.0;
+/// How long an indexed snapshot stays eligible for `mode: "live"`.
+pub const DEFAULT_STALENESS_SECS: u64 = 180;
 
 const LEASE_NONCE_COUNT: u64 = 1_000;
 const LEASE_TTL_TICKS: u64 = 120;
@@ -43,6 +49,7 @@ const MAX_NAME_CHARS: usize = 128;
 #[derive(Clone)]
 pub struct GatewayState {
     inner: Arc<RwLock<Inner>>,
+    database: Option<DatabaseView>,
     workers_registered: Counter,
     leases_pulled: Counter,
     candidates_accepted: Counter,
@@ -66,10 +73,26 @@ struct LeaseRecord {
     lease: Lease,
 }
 
+#[derive(Clone)]
+struct DatabaseView {
+    pool: PgPool,
+    staleness: Duration,
+}
+
+struct LiveSnapshot {
+    epoch: u64,
+    tick: u64,
+    qualified: Option<u64>,
+    last_success_at: chrono::DateTime<Utc>,
+    age_secs: i64,
+    stale: bool,
+}
+
 impl GatewayState {
     /// Create empty state and register its counters on `metrics`.
     pub fn new(metrics: Metrics) -> Self {
         Self {
+            database: None,
             inner: Arc::new(RwLock::new(Inner {
                 epoch: DEFAULT_EPOCH,
                 tick: 0,
@@ -86,6 +109,66 @@ impl GatewayState {
             candidates_accepted: metrics.counter("candidates_accepted"),
             candidates_rejected: metrics.counter("candidates_rejected"),
         }
+    }
+
+    /// Attach the live index. Without a database (or when a query fails) the
+    /// summary falls back to demo mode.
+    pub fn with_database(mut self, pool: PgPool, staleness: Duration) -> Self {
+        self.database = Some(DatabaseView { pool, staleness });
+        self
+    }
+
+    /// Read the latest fresh indexed epoch, or `None` when the index is
+    /// unavailable, empty or stale.
+    async fn live_snapshot(&self) -> Option<LiveSnapshot> {
+        let database = self.database.as_ref()?;
+        let row = sqlx::query(
+            "SELECT c.epoch, c.tick, s.last_success_at,
+                    COALESCE(p.qualified_indexed, false) AS qualified_indexed,
+                    (p.epoch = c.epoch) AS assignments_match,
+                    (SELECT count(*) FROM pool_assignments a
+                      WHERE a.epoch = c.epoch AND a.qualified) AS qualified
+               FROM epoch_contexts c
+               CROSS JOIN indexer_state s
+               LEFT JOIN pool_snapshots p ON p.epoch = c.epoch
+              WHERE s.epoch = c.epoch
+                AND s.last_success_at IS NOT NULL
+                AND c.tick > 0
+                AND COALESCE(c.initial_tick, 0) > 0
+                AND c.threshold > 0
+                AND c.advance_threshold > 0
+                AND c.population_threshold > 0
+              ORDER BY c.epoch DESC
+              LIMIT 1",
+        )
+        .fetch_optional(&database.pool)
+        .await;
+        let row = match row {
+            Ok(row) => row?,
+            Err(error) => {
+                tracing::warn!(%error, "live index unavailable; serving demo summary");
+                return None;
+            }
+        };
+        let epoch: i64 = row.try_get("epoch").ok()?;
+        let tick: i64 = row.try_get("tick").ok()?;
+        let last_success_at: chrono::DateTime<Utc> = row.try_get("last_success_at").ok()?;
+        let qualified_indexed: bool = row.try_get("qualified_indexed").unwrap_or(false);
+        let assignments_match: Option<bool> = row.try_get("assignments_match").ok().flatten();
+        let qualified: i64 = row.try_get("qualified").unwrap_or(0);
+        let age = Utc::now() - last_success_at;
+        let age_secs = age.num_seconds().max(0);
+        // Seats are only known when the provider indexed this epoch's seat
+        // list and the assignment snapshot belongs to the same epoch.
+        let seats_known = qualified_indexed && assignments_match.unwrap_or(false);
+        Some(LiveSnapshot {
+            epoch: epoch.max(0) as u64,
+            tick: tick.max(0) as u64,
+            qualified: seats_known.then_some(qualified.max(0) as u64),
+            last_success_at,
+            age_secs,
+            stale: age_secs > database.staleness.as_secs() as i64,
+        })
     }
 
     pub(crate) fn read(&self) -> RwLockReadGuard<'_, Inner> {
@@ -247,28 +330,85 @@ async fn submit_candidate(
 }
 
 async fn pool_summary(State(state): State<GatewayState>) -> Json<PoolSummary> {
-    let inner = state.read();
-    let leases_active = inner
-        .leases
-        .values()
-        .filter(|record| record.lease.expires_at_tick > inner.tick)
-        .count() as u64;
-    Json(PoolSummary {
-        mode: "demo".to_owned(),
-        epoch: inner.epoch,
-        tick: inner.tick,
-        workers_online: inner.workers.len() as u64,
-        leases_active,
-        candidates_verified: inner.candidates_verified,
-        seats: Seats {
-            target: SEATS_TARGET,
-            active: 0,
+    let (demo_epoch, demo_tick, workers_online, leases_active, candidates_verified) = {
+        let inner = state.read();
+        let leases_active = inner
+            .leases
+            .values()
+            .filter(|record| record.lease.expires_at_tick > inner.tick)
+            .count() as u64;
+        (
+            inner.epoch,
+            inner.tick,
+            inner.workers.len() as u64,
+            leases_active,
+            inner.candidates_verified,
+        )
+    };
+
+    let live = state.live_snapshot().await;
+    let summary = match live {
+        Some(snapshot) => {
+            // The in-memory worker/lease demo is not a live accounting source.
+            // Until the scheduler is DB-backed, live/stale summaries report
+            // zero instead of mixing demo counters into live numbers.
+            PoolSummary {
+                mode: if snapshot.stale { "stale" } else { "live" }.to_owned(),
+                epoch: snapshot.epoch,
+                tick: snapshot.tick,
+                stale: snapshot.stale,
+                last_success_at: Some(snapshot.last_success_at.to_rfc3339()),
+                age_secs: Some(snapshot.age_secs),
+                counters_source: "not_indexed".to_owned(),
+                workers_online: 0,
+                leases_active: 0,
+                candidates_verified: 0,
+                seats: Seats {
+                    target: SEATS_TARGET,
+                    active: snapshot.qualified,
+                    known: snapshot.qualified.is_some(),
+                },
+                fees: Fees {
+                    pool_percent: POOL_FEE_PERCENT,
+                    provider_percent: PROVIDER_FEE_PERCENT,
+                },
+            }
+        }
+        None => PoolSummary {
+            mode: "demo".to_owned(),
+            epoch: demo_epoch,
+            tick: demo_tick,
+            stale: false,
+            last_success_at: None,
+            age_secs: None,
+            counters_source: "in_memory_demo".to_owned(),
+            workers_online,
+            leases_active,
+            candidates_verified,
+            seats: Seats {
+                target: SEATS_TARGET,
+                active: None,
+                known: false,
+            },
+            fees: Fees {
+                pool_percent: POOL_FEE_PERCENT,
+                provider_percent: PROVIDER_FEE_PERCENT,
+            },
         },
-        fees: Fees {
-            pool_percent: POOL_FEE_PERCENT,
-            provider_percent: PROVIDER_FEE_PERCENT,
-        },
-    })
+    };
+    Json(summary)
+}
+
+/// Staleness window for the gateway summary, from `GATEWAY_STALENESS_SECS`.
+pub fn staleness_from_env() -> Duration {
+    match env::var("GATEWAY_STALENESS_SECS") {
+        Ok(value) if !value.trim().is_empty() => value
+            .trim()
+            .parse()
+            .map(Duration::from_secs)
+            .unwrap_or_else(|_| Duration::from_secs(DEFAULT_STALENESS_SECS)),
+        _ => Duration::from_secs(DEFAULT_STALENESS_SECS),
+    }
 }
 
 async fn governance_proposals() -> Json<glyph_pool_protocol::GovernanceProposals> {
