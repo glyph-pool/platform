@@ -73,6 +73,7 @@ pub struct SchedulerConfig {
     pub safe_line: Option<i64>,
     pub safe_line_margin: i64,
     pub focus_size: usize,
+    pub identity_allowlist: Vec<String>,
     pub root_attempts: i64,
     pub parent_attempts: i64,
     pub parent_score_band: i64,
@@ -178,6 +179,17 @@ impl SchedulerConfig {
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(8760)
             .clamp(0, 8760);
+        let identity_allowlist = env::var("SCHEDULER_IDENTITY_ALLOWLIST")
+            .ok()
+            .map(|value| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|identity| !identity.is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let root_attempts = env::var("SCHEDULER_ROOT_ATTEMPTS")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -256,6 +268,7 @@ impl SchedulerConfig {
             safe_line,
             safe_line_margin,
             focus_size,
+            identity_allowlist,
             root_attempts,
             parent_attempts,
             parent_score_band,
@@ -307,6 +320,7 @@ pub struct SchedulerState {
     safe_line: Option<i64>,
     safe_line_margin: i64,
     focus_size: usize,
+    identity_allowlist: Vec<String>,
     root_attempts: i64,
     parent_attempts: i64,
     parent_score_band: i64,
@@ -347,6 +361,7 @@ impl SchedulerState {
             safe_line: None,
             safe_line_margin: 196,
             focus_size: 0,
+            identity_allowlist: Vec::new(),
             root_attempts: 8,
             parent_attempts: 0,
             parent_score_band: 8760,
@@ -374,6 +389,11 @@ impl SchedulerState {
     /// offset in `[0, nonce_count)` from the base nonce.
     pub fn with_parent_nonce_count(mut self, parent_nonce_count: u64) -> Self {
         self.parent_nonce_count = parent_nonce_count.clamp(1, 8192);
+        self
+    }
+
+    pub fn with_identity_allowlist(mut self, allowlist: Vec<String>) -> Self {
+        self.identity_allowlist = allowlist;
         self
     }
 
@@ -1293,6 +1313,7 @@ async fn load_identity(
           WHERE a.epoch = $1
             AND a.live
             AND a.should_mine_for
+            AND (cardinality($5::text[]) = 0 OR a.identity = ANY($5))
             AND a.public_key IS NOT NULL
             AND r.ann_hex IS NOT NULL
             AND NOT EXISTS (

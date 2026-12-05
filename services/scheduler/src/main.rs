@@ -17,6 +17,7 @@ async fn main() -> anyhow::Result<()> {
         .connect(&config.database_url)
         .await?;
     let state = SchedulerState::new(pool, config.token, config.staleness, &metrics)
+        .with_identity_allowlist(config.identity_allowlist.clone())
         .with_nonce_count(config.nonce_count)
         .with_parent_nonce_count(config.parent_nonce_count)
         .with_nonce_profile(config.nonce_l, config.nonce_k, config.randomize_nonce)
