@@ -648,10 +648,6 @@ struct VerifierVerdict {
     reason: Option<String>,
 }
 
-fn default_admissible() -> bool {
-    true
-}
-
 impl VerifierVerdict {
     fn submit_safe(&self) -> bool {
         self.accepted && self.admissible
