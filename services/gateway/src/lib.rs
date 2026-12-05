@@ -726,8 +726,65 @@ async fn submit_db_candidate(
         }
     };
     if !inserted {
-        state.candidates_rejected.inc();
-        return rejected_candidate(candidate_id, "duplicate_candidate");
+        // A worker may retry after its client timeout while the verifier is
+        // still replaying. Recover the existing row instead of reporting a
+        // dead duplicate; a pending row is reverified and updated in place.
+        let existing = match load_existing_candidate(&database.pool, record.id, payload.nonce).await
+        {
+            Ok(Some(existing)) => existing,
+            Ok(None) => {
+                state.candidates_rejected.inc();
+                return rejected_candidate(candidate_id, "duplicate_candidate");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "failed to load the duplicate candidate");
+                return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+            }
+        };
+        if existing.status != "pending" {
+            state.candidates_rejected.inc();
+            return if existing.status == "accepted" {
+                (
+                    StatusCode::OK,
+                    Json(CandidateSubmitResponse {
+                        candidate_id: existing.candidate_id,
+                        status: CandidateStatus::Accepted,
+                        reason: None,
+                    }),
+                )
+                    .into_response()
+            } else {
+                rejected_candidate(existing.candidate_id, "duplicate_candidate")
+            };
+        }
+
+        let verdict = match call_verifier(
+            &state.http,
+            verifier,
+            &record.lease.lease_id,
+            &nonce_hex,
+            &payload,
+        )
+        .await
+        {
+            Ok(verdict) => verdict,
+            Err(code) => return api_error(StatusCode::SERVICE_UNAVAILABLE, code),
+        };
+        if let Err(error) = update_candidate(&database.pool, &existing.candidate_id, &verdict).await
+        {
+            tracing::warn!(%error, "failed to record the recovered verifier verdict");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
+        if verdict.submit_safe() {
+            state.candidates_accepted.inc();
+        } else {
+            state.candidates_rejected.inc();
+        }
+        return (
+            StatusCode::OK,
+            Json(verdict.into_response(existing.candidate_id)),
+        )
+            .into_response();
     }
 
     let verdict = match call_verifier(
@@ -1165,6 +1222,34 @@ async fn epoch_tick(pool: &PgPool, epoch: u64) -> Result<Option<u64>, sqlx::Erro
     Ok(row
         .and_then(|row| row.try_get::<i64, _>("tick").ok())
         .map(|tick| tick.max(0) as u64))
+}
+
+struct ExistingCandidate {
+    candidate_id: String,
+    status: String,
+}
+
+async fn load_existing_candidate(
+    pool: &PgPool,
+    lease_id: Uuid,
+    nonce: u64,
+) -> Result<Option<ExistingCandidate>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT candidate_id, status
+           FROM candidates
+          WHERE lease_id = $1 AND nonce = $2",
+    )
+    .bind(lease_id)
+    .bind(saturating_i64(nonce))
+    .fetch_optional(pool)
+    .await?;
+    row.map(|row| {
+        Ok(ExistingCandidate {
+            candidate_id: row.try_get("candidate_id")?,
+            status: row.try_get("status")?,
+        })
+    })
+    .transpose()
 }
 
 async fn insert_candidate(

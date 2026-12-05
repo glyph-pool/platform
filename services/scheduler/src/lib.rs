@@ -582,6 +582,12 @@ async fn reserve_and_select(
         Err(error) => return Err(db_error(error)),
     }
     tx.commit().await.map_err(db_error)?;
+    tracing::debug!(
+        %worker_id,
+        lease_id = %selected.lease.lease_id,
+        identity = %selected.lease.identity,
+        "lease reserved before gateway persistence"
+    );
     Ok(selected)
 }
 
