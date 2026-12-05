@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower::ServiceExt;
 
-use crate::{router, targets_from_bits, SchedulerState, WINDOW_WIDTH};
+use crate::{policy::SeatMode, router, targets_from_bits, SchedulerState, WINDOW_WIDTH};
 
 const TOKEN: &str = "sched-secret";
 
@@ -57,6 +57,7 @@ async fn test_pool() -> Option<PgPool> {
         include_str!("../../../migrations/0001_init.sql"),
         include_str!("../../../migrations/0002_live_index.sql"),
         include_str!("../../../migrations/0003_dry_run.sql"),
+        include_str!("../../../migrations/0004_control_plane.sql"),
     ] {
         sqlx::raw_sql(migration).execute(&pool).await.ok()?;
     }
@@ -167,12 +168,24 @@ async fn seed_index(pool: &PgPool, epoch: i64, last_success_sql: &str) {
 }
 
 fn app(pool: PgPool) -> Router {
-    router(SchedulerState::new(
-        pool,
-        TOKEN,
-        Duration::from_secs(180),
-        &Metrics::new("scheduler"),
-    ))
+    app_with_policy(pool, SeatMode::default(), 0, 4)
+}
+
+fn app_with_policy(
+    pool: PgPool,
+    seat_mode: SeatMode,
+    explore_percent: u8,
+    frontier_top_n: usize,
+) -> Router {
+    router(
+        SchedulerState::new(
+            pool,
+            TOKEN,
+            Duration::from_secs(180),
+            &Metrics::new("scheduler"),
+        )
+        .with_seat_policy(seat_mode, explore_percent, frontier_top_n),
+    )
 }
 
 async fn grant(app: &Router, token: Option<&str>, worker_id: &str) -> (StatusCode, Value) {
@@ -190,6 +203,122 @@ async fn grant(app: &Router, token: Option<&str>, worker_id: &str) -> (StatusCod
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn get(app: &Router, uri: &str) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn seed_identity(pool: &PgPool, epoch: i64, identity: &str, qualified: bool) {
+    sqlx::query(
+        "INSERT INTO pool_assignments (
+            epoch, identity, public_key, live, should_mine_for, qualified,
+            priority, effective_bc_score, raw
+         ) VALUES ($1, $2, $3, true, true, $4, 1, 0, '{}'::jsonb)",
+    )
+    .bind(epoch)
+    .bind(identity)
+    .bind(public_key_base64())
+    .bind(qualified)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_root(pool: &PgPool, epoch: i64, identity: &str) {
+    sqlx::query(
+        "INSERT INTO provider_roots (
+            epoch, identity, status, ann_bytes, ann_sha256, ann_hex,
+            raw_sha256, raw_bytes, raw
+         ) VALUES ($1, $2, 'ok', 1, $3, 'aa', $3, '{}'::bytea, '{}'::jsonb)",
+    )
+    .bind(epoch)
+    .bind(identity)
+    .bind(hex32("bb"))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_prediction(
+    pool: &PgPool,
+    epoch: i64,
+    identity: &str,
+    qualified: bool,
+    position: Option<i64>,
+    observed_tick: Option<i64>,
+    raw: Value,
+) {
+    sqlx::query(
+        "INSERT INTO prediction_identities (
+            epoch, identity, qualified, next_epoch_position, observed_tick,
+            raw, raw_bytes, raw_sha256
+         ) VALUES ($1, $2, $3, $4, $5, $6, '{}'::bytea, $7)",
+    )
+    .bind(epoch)
+    .bind(identity)
+    .bind(qualified)
+    .bind(position)
+    .bind(observed_tick)
+    .bind(raw)
+    .bind(hex32("ab"))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_parent(
+    pool: &PgPool,
+    identity: &str,
+    tick: i64,
+    index: i64,
+    shift: i64,
+    score: i64,
+    child_count: i64,
+    ann: &str,
+) {
+    let sha = super::sha256_hex(&hex_decode(ann));
+    sqlx::query(
+        "INSERT INTO parent_anns (
+            epoch, tick, index, status, ann_bytes, ann_sha256, ann_hex,
+            raw_sha256, raw_bytes, raw
+         ) VALUES (242, $1, $2, 'ok', $3, $4, $5, $4, '{}'::bytea, '{}'::jsonb)",
+    )
+    .bind(tick)
+    .bind(index)
+    .bind(hex_decode(ann).len() as i64)
+    .bind(&sha)
+    .bind(ann)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tree_nodes (
+            epoch, identity, self_tick, self_index, parent_tick, parent_index,
+            anchor_tick, depth, score, shift, child_count, nonce,
+            raw, raw_bytes, raw_sha256
+         ) VALUES (242, $1, $2, $3, 400, 2, 92900000, 1, $4, $5, $6, 'aa',
+                   '{}'::jsonb, '{}'::bytea, $7)",
+    )
+    .bind(identity)
+    .bind(tick)
+    .bind(index)
+    .bind(score)
+    .bind(shift)
+    .bind(child_count)
+    .bind(hex32("ee"))
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 #[test]
@@ -420,6 +549,238 @@ async fn grant_with_a_stale_index_is_a_typed_503() {
     let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"], "no_fresh_epoch");
+}
+
+#[tokio::test]
+async fn incumbent_ignores_a_stale_prediction() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    let b = "B".repeat(60);
+    sqlx::query(
+        "UPDATE pool_assignments
+            SET qualified = false, effective_bc_score = 1000, priority = 10
+          WHERE epoch = 242 AND identity = $1",
+    )
+    .bind(&a)
+    .execute(&pool)
+    .await
+    .unwrap();
+    seed_identity(&pool, 242, &b, true).await;
+    seed_root(&pool, 242, &b).await;
+    // A stale prediction would make A look qualified at position 1. It must be
+    // ignored in favour of the fresh assignment facts, so B keeps the seat.
+    seed_prediction(&pool, 242, &a, true, Some(1), Some(100), json!({})).await;
+
+    let app = app_with_policy(pool, SeatMode::Incumbent, 0, 4);
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["identity"], b);
+    assert_eq!(body["lease"]["parent_reason"], "bootstrap_root");
+}
+
+#[tokio::test]
+async fn incumbent_uses_a_fresh_prediction_identity() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    let b = "B".repeat(60);
+    sqlx::query(
+        "UPDATE pool_assignments
+            SET qualified = false, effective_bc_score = 1000, priority = 10
+          WHERE epoch = 242 AND identity = $1",
+    )
+    .bind(&a)
+    .execute(&pool)
+    .await
+    .unwrap();
+    seed_identity(&pool, 242, &b, true).await;
+    seed_root(&pool, 242, &b).await;
+    seed_prediction(&pool, 242, &a, true, Some(1), Some(92_900_000), json!({})).await;
+
+    let app = app_with_policy(pool, SeatMode::Incumbent, 0, 4);
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["identity"], a);
+}
+
+#[tokio::test]
+async fn prediction_desk_marks_stale_rows_and_unavailable_history() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    let b = "B".repeat(60);
+    seed_prediction(
+        &pool,
+        242,
+        &a,
+        true,
+        Some(5),
+        Some(92_900_000),
+        json!({
+            "bestShift": 3,
+            "bestError": 7,
+            "bestTick": 1000,
+            "solutionTick": 1000,
+            "solutionIndexInTick": 2,
+            "updatedAt": "2026-01-01T00:00:00Z"
+        }),
+    )
+    .await;
+    seed_prediction(&pool, 242, &b, false, None, Some(1), json!({})).await;
+
+    let app = app(pool);
+    let (status, body) = get(&app, "/v1/scheduler/predictions").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["epoch"], 242);
+    assert_eq!(body["feed"]["present"], true);
+    assert_eq!(body["feed"]["count"], 2);
+    assert!(body["feed"]["stale"].as_u64().unwrap() >= 1);
+    assert!(body["feed"]["prediction_required"].as_u64().unwrap() >= 1);
+    assert_eq!(body["limitations"][0], "answers_history_is_not_indexed");
+
+    let rows = body["identities"].as_array().unwrap();
+    let a_row = rows
+        .iter()
+        .find(|row| row["identity"].as_str() == Some(a.as_str()))
+        .unwrap();
+    assert_eq!(a_row["qualified"], true);
+    assert_eq!(a_row["next_epoch_position"], 5);
+    assert_eq!(a_row["prediction"]["fresh"], true);
+    assert_eq!(a_row["prediction_required"], false);
+    assert_eq!(a_row["deadline_tick"], 92_915_000);
+    assert_eq!(a_row["best_shift"], 3);
+    assert_eq!(a_row["best_error"], 7);
+    assert_eq!(a_row["last_accepted_anchor"]["tick"], 1000);
+    assert_eq!(a_row["last_accepted_anchor"]["index"], 2);
+    assert_eq!(a_row["answers_history_available"], false);
+    assert_eq!(a_row["answers_history"], Value::Null);
+
+    let b_row = rows
+        .iter()
+        .find(|row| row["identity"].as_str() == Some(b.as_str()))
+        .unwrap();
+    assert_eq!(b_row["prediction"]["fresh"], false);
+    assert_eq!(b_row["prediction_required"], true);
+    assert_eq!(b_row["best_shift"], Value::Null);
+    assert_eq!(b_row["last_accepted_anchor"], Value::Null);
+    assert_eq!(b_row["answers_history"], Value::Null);
+}
+
+#[tokio::test]
+async fn status_exposes_the_seat_policy_and_last_selection() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let app = app_with_policy(pool, SeatMode::Balanced, 100, 3);
+    let (status, _) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = get(&app, "/v1/scheduler/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["seat_mode"], "balanced");
+    assert_eq!(body["explore_percent"], 100);
+    assert_eq!(body["frontier_top_n"], 3);
+    assert_eq!(body["last_selection"]["identity"], "A".repeat(60));
+    assert_eq!(body["last_selection"]["parent_reason"], "bootstrap_root");
+    assert_eq!(body["last_selection"]["seat_reason"], "balanced_bootstrap");
+}
+
+#[tokio::test]
+async fn explore_selects_an_alternate_top_parent() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    seed_parent(&pool, &a, 500, 1, 5, 5_000, 0, "aa").await;
+    seed_parent(&pool, &a, 501, 2, 4, 4_000, 0, "bb").await;
+    seed_parent(&pool, &a, 502, 3, 3, 3_000, 0, "cc").await;
+
+    let app = app_with_policy(pool, SeatMode::Balanced, 100, 3);
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 501);
+    assert_eq!(body["lease"]["parent_index"], 2);
+    assert_eq!(body["lease"]["parent_reason"], "explore_top_n");
+    assert_eq!(body["lease"]["task"]["parent_ann"], "bb");
+}
+
+#[tokio::test]
+async fn child_cap_falls_back_to_a_virtual_root_lease() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    sqlx::query(
+        "UPDATE epoch_contexts
+            SET raw = '{\"maxChildrenPerParent\": 1}'::jsonb
+          WHERE epoch = 242",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let a = "A".repeat(60);
+    seed_parent(&pool, &a, 500, 1, 5, 5_000, 1, "aa").await;
+
+    let app = app(pool);
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 0);
+    assert_eq!(body["lease"]["parent_reason"], "bootstrap_root");
+}
+
+#[tokio::test]
+async fn an_invalid_best_parent_is_rescued_by_the_next_one() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    sqlx::query(
+        "INSERT INTO parent_anns (
+            epoch, tick, index, status, ann_bytes, ann_sha256, ann_hex,
+            raw_sha256, raw_bytes, raw
+         ) VALUES (242, 510, 1, 'ok', NULL, NULL, 'zz', $1, '{}'::bytea, '{}'::jsonb)",
+    )
+    .bind(hex32("ee"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tree_nodes (
+            epoch, identity, self_tick, self_index, parent_tick, parent_index,
+            anchor_tick, depth, score, shift, child_count, nonce,
+            raw, raw_bytes, raw_sha256
+         ) VALUES (242, $1, 510, 1, 400, 2, 92900000, 1, 100, 6, 0, 'aa',
+                   '{}'::jsonb, '{}'::bytea, $2)",
+    )
+    .bind(&a)
+    .bind(hex32("ff"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    seed_parent(&pool, &a, 509, 1, 5, 5_000, 0, "aa").await;
+
+    let app = app(pool);
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 509);
+    assert_eq!(body["lease"]["parent_reason"], "rescue");
 }
 
 fn hex_decode(value: &str) -> Vec<u8> {

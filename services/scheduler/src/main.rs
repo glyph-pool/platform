@@ -18,6 +18,11 @@ async fn main() -> anyhow::Result<()> {
         .await?;
     let state = SchedulerState::new(pool, config.token, config.staleness, &metrics)
         .with_nonce_count(config.nonce_count)
-        .with_lease_ttl_ticks(config.lease_ttl_ticks);
+        .with_lease_ttl_ticks(config.lease_ttl_ticks)
+        .with_seat_policy(
+            config.seat_mode,
+            config.explore_percent,
+            config.frontier_top_n,
+        );
     glyph_pool_common::serve_with_metrics(service, router(state), metrics).await
 }

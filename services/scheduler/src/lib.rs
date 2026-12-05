@@ -7,13 +7,22 @@
 //! its index is a typed 503.
 
 use std::{
+    collections::HashSet,
     env,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
+
+pub mod policy;
+
+pub use policy::{
+    clamp_explore_percent, clamp_frontier_top_n, ParentReason, SeatMode, DEFAULT_EXPLORE_PERCENT,
+    DEFAULT_FRONTIER_TOP_N,
+};
+use policy::{CandidateFacts, LaneFacts, SeatCandidate};
 
 use axum::{
     extract::State,
@@ -40,6 +49,13 @@ pub const WINDOW_WIDTH: usize = 8760;
 pub const LEASE_TTL_TICKS: i64 = 7_200;
 /// Default freshness window for the indexed snapshot.
 pub const DEFAULT_STALENESS_SECS: u64 = 180;
+/// Bound on the assignment rows ranked for one lease. This keeps seat
+/// selection bounded instead of scanning every indexed identity per request.
+pub const SEAT_LANE_LIMIT: i64 = 64;
+/// Bound on the valid parents retained for one selection.
+const PARENT_ROW_LIMIT: i64 = 32;
+/// Prediction desk row cap.
+const PREDICTION_DESK_LIMIT: i64 = 500;
 
 /// Scheduler configuration read from the environment.
 #[derive(Debug, Clone)]
@@ -49,10 +65,14 @@ pub struct SchedulerConfig {
     pub staleness: Duration,
     pub nonce_count: u64,
     pub lease_ttl_ticks: i64,
+    pub seat_mode: SeatMode,
+    pub explore_percent: u8,
+    pub frontier_top_n: usize,
 }
 
 impl SchedulerConfig {
-    /// Read `DATABASE_URL`, `SCHEDULER_TOKEN` and `SCHEDULER_STALENESS_SECS`.
+    /// Read `DATABASE_URL`, `SCHEDULER_TOKEN`, `SCHEDULER_STALENESS_SECS` and
+    /// the optional seat/parent policy variables.
     pub fn from_env() -> anyhow::Result<Self> {
         let database_url = env::var("DATABASE_URL")
             .ok()
@@ -85,12 +105,30 @@ impl SchedulerConfig {
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(LEASE_TTL_TICKS)
             .clamp(120, 20_000);
+        let seat_mode = SeatMode::from_env();
+        let explore_percent = env::var("SCHEDULER_EXPLORE_PERCENT")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(clamp_explore_percent)
+            .unwrap_or(DEFAULT_EXPLORE_PERCENT);
+        let frontier_top_n = env::var("SCHEDULER_FRONTIER_TOP_N")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<usize>().ok())
+            .map(clamp_frontier_top_n)
+            .unwrap_or(DEFAULT_FRONTIER_TOP_N);
         Ok(Self {
             database_url,
             token,
             staleness,
             nonce_count,
             lease_ttl_ticks,
+            seat_mode,
+            explore_percent,
+            frontier_top_n,
         })
     }
 }
@@ -104,6 +142,10 @@ pub struct SchedulerState {
     nonce_count: u64,
     lease_ttl_ticks: i64,
     draining: bool,
+    seat_mode: SeatMode,
+    explore_percent: u8,
+    frontier_top_n: usize,
+    last_selection: Arc<Mutex<Option<Value>>>,
     counter: Arc<AtomicU64>,
     granted: Counter,
     rejected: Counter,
@@ -126,6 +168,10 @@ impl SchedulerState {
             draining: std::env::var("SCHEDULER_DRAIN")
                 .ok()
                 .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes")),
+            seat_mode: SeatMode::default(),
+            explore_percent: DEFAULT_EXPLORE_PERCENT,
+            frontier_top_n: DEFAULT_FRONTIER_TOP_N,
+            last_selection: Arc::new(Mutex::new(None)),
             counter: Arc::new(AtomicU64::new(0)),
             granted: metrics.counter("scheduler_leases_granted"),
             rejected: metrics.counter("scheduler_leases_rejected"),
@@ -143,6 +189,23 @@ impl SchedulerState {
         self.lease_ttl_ticks = lease_ttl_ticks.clamp(120, 20_000);
         self
     }
+
+    /// Set the deterministic seat/parent exploration policy.
+    pub fn with_seat_policy(
+        mut self,
+        seat_mode: SeatMode,
+        explore_percent: u8,
+        frontier_top_n: usize,
+    ) -> Self {
+        self.seat_mode = seat_mode;
+        self.explore_percent = explore_percent.min(100);
+        self.frontier_top_n = clamp_frontier_top_n(frontier_top_n);
+        self
+    }
+
+    fn explore_this_lease(&self, ordinal: u64) -> bool {
+        self.explore_percent > 0 && ordinal % 100 < u64::from(self.explore_percent)
+    }
 }
 
 /// Build the scheduler router. Standard health routes are added by
@@ -150,18 +213,180 @@ impl SchedulerState {
 pub fn router(state: SchedulerState) -> Router {
     Router::new()
         .route("/v1/scheduler/status", get(status))
+        .route("/v1/scheduler/predictions", get(predictions))
         .route("/v1/leases:grant", post(grant))
         .with_state(state)
 }
 
 async fn status(State(state): State<SchedulerState>) -> Json<Value> {
+    let last_selection = state
+        .last_selection
+        .lock()
+        .ok()
+        .and_then(|selection| selection.clone());
     Json(json!({
         "status": "ok",
         "service": "scheduler",
         "draining": state.draining,
         "nonce_count": state.nonce_count,
         "lease_ttl_ticks": state.lease_ttl_ticks,
+        "seat_mode": state.seat_mode.as_str(),
+        "explore_percent": state.explore_percent,
+        "frontier_top_n": state.frontier_top_n,
+        "last_selection": last_selection,
     }))
+}
+
+async fn predictions(State(state): State<SchedulerState>) -> Response {
+    match load_predictions(&state).await {
+        Ok(body) => (StatusCode::OK, Json(body)).into_response(),
+        Err(error) => api_error(error.status, error.code),
+    }
+}
+
+async fn load_predictions(state: &SchedulerState) -> Result<Value, GrantError> {
+    let context = load_context(state).await?;
+    let rows = sqlx::query(
+        "SELECT p.identity, p.qualified, p.next_epoch_position, p.observed_tick,
+                p.fetched_at, p.raw,
+                a.live AS assignment_live,
+                a.should_mine_for AS assignment_should_mine_for,
+                a.qualified AS assignment_qualified,
+                a.next_epoch_position AS assignment_position,
+                b.balance_qu::text AS balance_text
+           FROM prediction_identities p
+           LEFT JOIN pool_assignments a
+             ON a.epoch = p.epoch AND a.identity = p.identity
+           LEFT JOIN identity_balances b
+             ON b.epoch = p.epoch AND b.identity = p.identity
+          WHERE p.epoch = $1
+          ORDER BY p.identity
+          LIMIT $2",
+    )
+    .bind(context.epoch)
+    .bind(PREDICTION_DESK_LIMIT)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_error)?;
+
+    let freshness_window = context.freshness_window.max(0);
+    let min_observed = context.tick.saturating_sub(freshness_window);
+    let mut identities = Vec::with_capacity(rows.len());
+    let mut stale_count = 0_u64;
+    let mut required_count = 0_u64;
+    for row in rows {
+        let identity: String = row.try_get("identity").map_err(db_error)?;
+        let prediction_qualified: bool = row.try_get("qualified").map_err(db_error)?;
+        let prediction_position: Option<i64> =
+            row.try_get("next_epoch_position").map_err(db_error)?;
+        let observed_tick: Option<i64> = row.try_get("observed_tick").map_err(db_error)?;
+        let fetched_at: DateTime<Utc> = row.try_get("fetched_at").map_err(db_error)?;
+        let raw: Value = row.try_get("raw").map_err(db_error)?;
+        let assignment_live: Option<bool> = row.try_get("assignment_live").map_err(db_error)?;
+        let assignment_should_mine_for: Option<bool> = row
+            .try_get("assignment_should_mine_for")
+            .map_err(db_error)?;
+        let assignment_qualified: Option<bool> =
+            row.try_get("assignment_qualified").map_err(db_error)?;
+        let assignment_position: Option<i64> =
+            row.try_get("assignment_position").map_err(db_error)?;
+        let balance = row
+            .try_get::<Option<String>, _>("balance_text")
+            .map_err(db_error)?
+            .and_then(|value| value.parse::<i64>().ok());
+
+        // The scheduler ignores a stale prediction and falls back to the
+        // assignment snapshot. The desk exposes the same effective facts.
+        let fresh = observed_tick.is_some_and(|tick| tick >= min_observed && tick <= context.tick);
+        if !fresh {
+            stale_count += 1;
+        }
+        let effective_qualified = if fresh {
+            prediction_qualified
+        } else {
+            assignment_qualified.unwrap_or(false)
+        };
+        let effective_position = if fresh {
+            prediction_position
+        } else {
+            assignment_position
+        };
+        let prediction_required = !fresh || !effective_qualified || effective_position.is_none();
+        if prediction_required {
+            required_count += 1;
+        }
+        let deadline_tick = observed_tick.map(|tick| tick.saturating_add(freshness_window));
+        let best_shift = raw_i64(&raw, "bestShift");
+        let best_error = raw_i64(&raw, "bestError");
+        let best_tick = raw_i64(&raw, "bestTick");
+        let solution_tick = raw_i64(&raw, "solutionTick");
+        let solution_index = raw_i64(&raw, "solutionIndexInTick");
+        let last_accepted_anchor = solution_tick.map_or(Value::Null, |tick| {
+            json!({
+                "tick": tick,
+                "index": solution_index,
+                "source": "prediction_identities.raw.solutionTick",
+            })
+        });
+
+        identities.push(json!({
+            "identity": identity,
+            "qualified": effective_qualified,
+            "next_epoch_position": effective_position,
+            "prediction": {
+                "qualified": prediction_qualified,
+                "next_epoch_position": prediction_position,
+                "observed_tick": observed_tick,
+                "fresh": fresh,
+            },
+            "assignment": {
+                "live": assignment_live,
+                "should_mine_for": assignment_should_mine_for,
+                "qualified": assignment_qualified,
+                "next_epoch_position": assignment_position,
+                "balance_qu": balance,
+            },
+            "prediction_required": prediction_required,
+            "deadline_tick": deadline_tick,
+            "deadline_source": if deadline_tick.is_some() {
+                "observed_tick_plus_freshness_window"
+            } else {
+                "unavailable"
+            },
+            "best_shift": best_shift,
+            "best_error": best_error,
+            "best_tick": best_tick,
+            "last_accepted_anchor": last_accepted_anchor,
+            "updated_at": raw.get("updatedAt").cloned().unwrap_or(Value::Null),
+            "fetched_at": fetched_at,
+            "answers_history": Value::Null,
+            "answers_history_available": false,
+        }));
+    }
+
+    Ok(json!({
+        "status": "ok",
+        "service": "scheduler",
+        "epoch": context.epoch,
+        "tick": context.tick,
+        "freshness_window": freshness_window,
+        "seat_mode": state.seat_mode.as_str(),
+        "feed": {
+            "present": !identities.is_empty(),
+            "count": identities.len(),
+            "stale": stale_count,
+            "prediction_required": required_count,
+        },
+        "identities": identities,
+        "limitations": [
+            "answers_history_is_not_indexed",
+            "deadline_is_indexed_prediction_freshness_not_a_provider_due_time",
+        ],
+    }))
+}
+
+fn raw_i64(raw: &Value, key: &str) -> Option<i64> {
+    raw.get(key).and_then(Value::as_i64)
 }
 
 async fn grant(
@@ -181,15 +406,49 @@ async fn grant(
     }
 
     match select_lease(&state, worker_id).await {
-        Ok(lease) => {
+        Ok(SelectedLease {
+            lease,
+            parent_reason,
+            seat_reason,
+        }) => {
             state.granted.inc();
+            let record = json!({
+                "identity": lease.identity,
+                "parent_tick": lease.parent_tick,
+                "parent_index": if parent_reason == ParentReason::BootstrapRoot {
+                    Value::Null
+                } else {
+                    json!(lease.parent_index)
+                },
+                "parent_reason": parent_reason.as_str(),
+                "seat_reason": seat_reason,
+                "seat_mode": state.seat_mode.as_str(),
+            });
+            if let Ok(mut selection) = state.last_selection.lock() {
+                *selection = Some(record);
+            }
             tracing::info!(
                 %worker_id,
                 lease_id = %lease.lease_id,
                 epoch = lease.epoch,
+                parent_reason = parent_reason.as_str(),
+                seat_reason,
                 "lease granted"
             );
-            (StatusCode::OK, Json(LeasePullResponse { lease })).into_response()
+            let mut body = match serde_json::to_value(LeasePullResponse { lease }) {
+                Ok(body) => body,
+                Err(error) => {
+                    tracing::error!(%error, "lease response could not be serialized");
+                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "lease_serialize_failed");
+                }
+            };
+            // Extra internal fields are ignored by the gateway's typed
+            // deserializer but make the scheduler response self-explanatory.
+            if let Some(lease) = body.get_mut("lease").and_then(Value::as_object_mut) {
+                lease.insert("parent_reason".to_owned(), json!(parent_reason.as_str()));
+                lease.insert("seat_reason".to_owned(), json!(seat_reason));
+            }
+            (StatusCode::OK, Json(body)).into_response()
         }
         Err(error) => {
             state.rejected.inc();
@@ -249,9 +508,23 @@ struct ParentNode {
     shift: u32,
 }
 
-async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, GrantError> {
+struct SelectedLease {
+    lease: Lease,
+    parent_reason: ParentReason,
+    seat_reason: &'static str,
+}
+
+struct SeatSelection {
+    identity: String,
+    public_key: [u8; 32],
+    reason: &'static str,
+}
+
+async fn select_lease(
+    state: &SchedulerState,
+    worker_id: &str,
+) -> Result<SelectedLease, GrantError> {
     let context = load_context(state).await?;
-    let (identity, public_key) = load_identity(state, context.epoch, context.tick).await?;
     let task = load_task(state, context.epoch).await?;
     let anchor_tick = task.anchor_tick;
     let shift_limit = task.shift_limit;
@@ -265,18 +538,34 @@ async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, 
         miss(StatusCode::SERVICE_UNAVAILABLE, "nonce_rules_unavailable")
     })?;
 
-    // A preferred parent must be a verified tree node whose stored parent ANN
-    // is indexed, alive within the anchor freshness window, and readable by
-    // this task's shift limit. If none qualifies, the lease stays a virtual
-    // root child exactly as before.
-    let parent = load_parent_node(
+    // One monotonic counter drives both the exploration share and the nonce
+    // offset, so a restart restarts the deterministic sequence.
+    let ordinal = state.counter.fetch_add(1, Ordering::Relaxed);
+    let seat = load_identity(
         state,
         context.epoch,
-        &identity,
         context.tick,
         context.freshness_window,
         shift_limit,
         context.max_children_per_parent,
+    )
+    .await?;
+
+    // A preferred parent must be a verified tree node whose stored parent ANN
+    // is indexed, alive within the anchor freshness window, readable by this
+    // task's shift limit, below the child cap, and without an active child
+    // lease. If none qualifies, the lease stays a virtual-root child.
+    let (parent, parent_reason) = load_parent_node(
+        state,
+        context.epoch,
+        &seat.identity,
+        context.tick,
+        context.freshness_window,
+        shift_limit,
+        context.max_children_per_parent,
+        state.explore_this_lease(ordinal),
+        ordinal,
+        state.frontier_top_n,
     )
     .await?;
     let k = if parent.is_some() { k_min } else { 0 };
@@ -303,12 +592,11 @@ async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, 
         ));
     }
 
-    let counter = state.counter.fetch_add(1, Ordering::Relaxed);
     let lease_id = format!("l_{}_{}", context.epoch, Uuid::new_v4().simple());
     let nonce = canonical_nonce(
         worker_id,
         &lease_id,
-        counter,
+        ordinal,
         context.epoch,
         l_min as u8,
         k as u8,
@@ -319,7 +607,7 @@ async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, 
     let task = LeaseTask {
         mining_seed: canonical_hex32(&context.spectrum_digest)
             .ok_or_else(|| miss(StatusCode::NOT_FOUND, "invalid_mining_seed"))?,
-        public_key: hex(&public_key),
+        public_key: hex(&seat.public_key),
         nonce: hex(&nonce),
         anchor: task.anchor,
         targets,
@@ -331,23 +619,190 @@ async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, 
         parent_shift: parent.as_ref().map(|node| node.shift),
     };
 
-    Ok(Lease {
-        lease_id,
-        identity,
-        epoch: context.epoch.max(0) as u64,
-        anchor_tick: anchor_tick.max(0) as u64,
-        nonce_start: 0,
-        nonce_count: state.nonce_count,
-        task_hash,
-        expires_at_tick: (context.tick + state.lease_ttl_ticks).max(0) as u64,
-        parent_tick: parent.as_ref().map_or(0, |node| node.tick.max(0) as u64),
-        parent_index: parent
-            .as_ref()
-            .map_or(u32::MAX as u64, |node| node.index.max(0) as u64),
-        task: Some(Box::new(task)),
+    Ok(SelectedLease {
+        lease: Lease {
+            lease_id,
+            identity: seat.identity,
+            epoch: context.epoch.max(0) as u64,
+            anchor_tick: anchor_tick.max(0) as u64,
+            nonce_start: 0,
+            nonce_count: state.nonce_count,
+            task_hash,
+            expires_at_tick: (context.tick + state.lease_ttl_ticks).max(0) as u64,
+            parent_tick: parent.as_ref().map_or(0, |node| node.tick.max(0) as u64),
+            parent_index: parent
+                .as_ref()
+                .map_or(u32::MAX as u64, |node| node.index.max(0) as u64),
+            task: Some(Box::new(task)),
+        },
+        parent_reason,
+        seat_reason: seat.reason,
     })
 }
 
+async fn load_identity(
+    state: &SchedulerState,
+    epoch: i64,
+    tick: i64,
+    freshness_window: i64,
+    shift_limit: i64,
+    max_children: i64,
+) -> Result<SeatSelection, GrantError> {
+    let min_anchor = tick.saturating_sub(freshness_window.max(0));
+    let rows = sqlx::query(
+        "SELECT a.identity, a.public_key,
+                a.qualified AS assignment_qualified,
+                a.next_epoch_position AS assignment_position,
+                a.effective_bc_score, a.priority,
+                b.balance_qu::text AS balance_text,
+                p.qualified AS prediction_qualified,
+                p.next_epoch_position AS prediction_position,
+                (
+                    p.identity IS NOT NULL
+                    AND p.observed_tick IS NOT NULL
+                    AND p.observed_tick >= $2 - $3
+                    AND p.observed_tick <= $2
+                ) AS prediction_fresh
+           FROM pool_assignments a
+           JOIN provider_roots r
+             ON r.epoch = a.epoch AND r.identity = a.identity
+           LEFT JOIN prediction_identities p
+             ON p.epoch = a.epoch AND p.identity = a.identity
+           LEFT JOIN identity_balances b
+             ON b.epoch = a.epoch AND b.identity = a.identity
+          WHERE a.epoch = $1
+            AND a.live
+            AND a.should_mine_for
+            AND a.public_key IS NOT NULL
+            AND r.ann_hex IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM leases l
+                 WHERE l.epoch = a.epoch
+                   AND l.identity = a.identity
+                   AND l.status IN ('issued', 'active', 'submitted', 'settled')
+                   AND l.expires_at_tick > $2
+            )
+          ORDER BY a.identity
+          LIMIT $4",
+    )
+    .bind(epoch)
+    .bind(tick)
+    .bind(freshness_window.max(0))
+    .bind(SEAT_LANE_LIMIT)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_error)?;
+
+    let mut lanes = Vec::with_capacity(rows.len());
+    let mut public_keys = Vec::with_capacity(rows.len());
+    for row in rows {
+        let identity: String = row.try_get("identity").map_err(db_error)?;
+        let public_key: String = row.try_get("public_key").map_err(db_error)?;
+        let Some(decoded) = decode_base64_32(&public_key) else {
+            tracing::warn!(%identity, "assignment public_key is not 32-byte base64");
+            continue;
+        };
+        let prediction_fresh: bool = row.try_get("prediction_fresh").map_err(db_error)?;
+        let (qualified, next_epoch_position) = if prediction_fresh {
+            (
+                row.try_get("prediction_qualified").map_err(db_error)?,
+                row.try_get("prediction_position").map_err(db_error)?,
+            )
+        } else {
+            (
+                row.try_get("assignment_qualified").map_err(db_error)?,
+                row.try_get("assignment_position").map_err(db_error)?,
+            )
+        };
+        let balance = row
+            .try_get::<Option<String>, _>("balance_text")
+            .map_err(db_error)?
+            .and_then(|value| value.parse::<i64>().ok());
+        lanes.push(SeatCandidate {
+            lane: LaneFacts {
+                identity,
+                qualified,
+                next_epoch_position,
+                effective_bc_score: row.try_get("effective_bc_score").map_err(db_error)?,
+                priority: row.try_get("priority").map_err(db_error)?,
+                live: true,
+                balance,
+            },
+            candidate: CandidateFacts {
+                root_available: true,
+                parent_available: false,
+            },
+        });
+        public_keys.push(decoded);
+    }
+    if lanes.is_empty() {
+        return Err(miss(StatusCode::NOT_FOUND, "no_eligible_identity"));
+    }
+
+    let identities: Vec<String> = lanes
+        .iter()
+        .map(|lane| lane.lane.identity.clone())
+        .collect();
+    let parent_rows = sqlx::query(
+        "SELECT DISTINCT n.identity
+           FROM tree_nodes n
+           JOIN parent_anns p
+             ON p.epoch = n.epoch
+            AND p.tick = n.self_tick
+            AND p.index = n.self_index
+          WHERE n.epoch = $1
+            AND n.identity = ANY($2)
+            AND NOT (n.self_tick = 0 AND n.self_index = 4294967295)
+            AND n.self_tick <= $3
+            AND n.anchor_tick IS NOT NULL
+            AND n.anchor_tick >= $4
+            AND n.anchor_tick <= $3
+            AND n.shift IS NOT NULL
+            AND n.shift >= 0
+            AND n.shift <= $5
+            AND n.score IS NOT NULL
+            AND ($6 = 0 OR COALESCE(n.child_count, 0) < $6)
+            AND p.status = 'ok'
+            AND p.ann_hex IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM leases l
+                 WHERE l.epoch = n.epoch
+                   AND l.parent_tick = n.self_tick
+                   AND l.parent_index = n.self_index
+                   AND l.status IN ('issued', 'active', 'submitted', 'settled')
+                   AND l.expires_at_tick > $3
+            )",
+    )
+    .bind(epoch)
+    .bind(&identities)
+    .bind(tick)
+    .bind(min_anchor)
+    .bind(shift_limit)
+    .bind(max_children)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(db_error)?;
+    let with_parent: HashSet<String> = parent_rows
+        .into_iter()
+        .map(|row| row.try_get("identity").map_err(db_error))
+        .collect::<Result<_, _>>()?;
+    for lane in &mut lanes {
+        lane.candidate.parent_available = with_parent.contains(&lane.lane.identity);
+    }
+
+    let ranked = policy::rank_lanes(state.seat_mode, &lanes);
+    let Some(first) = ranked.first() else {
+        return Err(miss(StatusCode::NOT_FOUND, "no_eligible_identity"));
+    };
+    let index = first.lane;
+    Ok(SeatSelection {
+        identity: lanes[index].lane.identity.clone(),
+        public_key: public_keys[index],
+        reason: first.reason,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn load_parent_node(
     state: &SchedulerState,
     epoch: i64,
@@ -356,7 +811,10 @@ async fn load_parent_node(
     freshness_window: i64,
     shift_limit: i64,
     max_children: i64,
-) -> Result<Option<ParentNode>, GrantError> {
+    explore: bool,
+    ordinal: u64,
+    top_n: usize,
+) -> Result<(Option<ParentNode>, ParentReason), GrantError> {
     let min_anchor = tick.saturating_sub(freshness_window.max(0));
     let rows = sqlx::query(
         "SELECT n.self_tick, n.self_index, n.shift, p.ann_hex, p.ann_bytes, p.ann_sha256
@@ -379,8 +837,16 @@ async fn load_parent_node(
             AND ($6 = 0 OR COALESCE(n.child_count, 0) < $6)
             AND p.status = 'ok'
             AND p.ann_hex IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM leases l
+                 WHERE l.epoch = n.epoch
+                   AND l.parent_tick = n.self_tick
+                   AND l.parent_index = n.self_index
+                   AND l.status IN ('issued', 'active', 'submitted', 'settled')
+                   AND l.expires_at_tick > $4
+            )
           ORDER BY n.shift DESC, n.score ASC, n.self_tick DESC, n.self_index DESC
-          LIMIT 8",
+          LIMIT $7",
     )
     .bind(epoch)
     .bind(identity)
@@ -388,42 +854,60 @@ async fn load_parent_node(
     .bind(tick)
     .bind(shift_limit)
     .bind(max_children)
+    .bind(PARENT_ROW_LIMIT)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
 
+    let top_n = clamp_frontier_top_n(top_n);
+    let mut nodes = Vec::with_capacity(top_n);
+    let mut skipped_before_choice = false;
     for row in rows {
         let ann: String = row.try_get("ann_hex").map_err(db_error)?;
         let Some(bytes) = decode_hex(&ann) else {
             tracing::warn!(%identity, epoch, "indexed parent ANN is not hex");
+            skipped_before_choice |= nodes.is_empty();
             continue;
         };
         let ann_bytes: Option<i64> = row.try_get("ann_bytes").map_err(db_error)?;
         if ann_bytes.is_some_and(|value| value != bytes.len() as i64) {
             tracing::warn!(%identity, epoch, "indexed parent ANN length metadata differs");
+            skipped_before_choice |= nodes.is_empty();
             continue;
         }
         let ann_sha256: Option<String> = row.try_get("ann_sha256").map_err(db_error)?;
         if let Some(expected) = ann_sha256 {
             if !sha256_hex(&bytes).eq_ignore_ascii_case(&expected) {
                 tracing::warn!(%identity, epoch, "indexed parent ANN SHA-256 differs");
+                skipped_before_choice |= nodes.is_empty();
                 continue;
             }
         }
         let shift: i64 = row.try_get("shift").map_err(db_error)?;
         let Ok(shift) = u32::try_from(shift) else {
+            skipped_before_choice |= nodes.is_empty();
             continue;
         };
         let self_tick: i64 = row.try_get("self_tick").map_err(db_error)?;
         let self_index: i64 = row.try_get("self_index").map_err(db_error)?;
-        return Ok(Some(ParentNode {
+        nodes.push(ParentNode {
             tick: self_tick,
             index: self_index,
             ann,
             shift,
-        }));
+        });
+        if nodes.len() >= top_n {
+            break;
+        }
     }
-    Ok(None)
+    if nodes.is_empty() {
+        return Ok((None, ParentReason::BootstrapRoot));
+    }
+    let (index, mut reason) = policy::choose_parent(explore, ordinal, nodes.len());
+    if reason == ParentReason::Best && skipped_before_choice {
+        reason = ParentReason::Rescue;
+    }
+    Ok((Some(nodes.swap_remove(index)), reason))
 }
 
 async fn load_context(state: &SchedulerState) -> Result<ContextRow, GrantError> {
@@ -463,55 +947,6 @@ async fn load_context(state: &SchedulerState) -> Result<ContextRow, GrantError> 
         return Err(miss(StatusCode::SERVICE_UNAVAILABLE, "no_fresh_epoch"));
     }
     Ok(context)
-}
-
-async fn load_identity(
-    state: &SchedulerState,
-    epoch: i64,
-    tick: i64,
-) -> Result<(String, [u8; 32]), GrantError> {
-    let rows = sqlx::query(
-        "SELECT a.identity, a.public_key
-           FROM pool_assignments a
-           JOIN provider_roots r
-             ON r.epoch = a.epoch AND r.identity = a.identity
-          WHERE a.epoch = $1
-            AND a.live
-            AND a.should_mine_for
-            AND a.public_key IS NOT NULL
-            AND r.ann_hex IS NOT NULL
-            AND NOT EXISTS (
-                SELECT 1 FROM leases l
-                 WHERE l.epoch = a.epoch
-                   AND l.identity = a.identity
-                   AND l.status IN ('issued', 'active', 'submitted', 'settled')
-                   AND l.expires_at_tick > $2
-            )
-          ORDER BY
-            EXISTS (
-                SELECT 1
-                  FROM tree_nodes n
-                  JOIN parent_anns p
-                    ON p.epoch = n.epoch AND p.tick = n.self_tick AND p.index = n.self_index
-                 WHERE n.epoch = a.epoch AND n.identity = a.identity AND p.ann_hex IS NOT NULL
-            ) DESC,
-            a.qualified DESC, a.priority DESC, a.identity
-          LIMIT 16",
-    )
-    .bind(epoch)
-    .bind(tick)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(db_error)?;
-    for row in rows {
-        let identity: String = row.try_get("identity").map_err(db_error)?;
-        let public_key: String = row.try_get("public_key").map_err(db_error)?;
-        if let Some(decoded) = decode_base64_32(&public_key) {
-            return Ok((identity, decoded));
-        }
-        tracing::warn!(%identity, "assignment public_key is not 32-byte base64");
-    }
-    Err(miss(StatusCode::NOT_FOUND, "no_eligible_identity"))
 }
 
 struct TaskRow {
