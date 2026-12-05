@@ -1,0 +1,404 @@
+openapi: 3.0.3
+info:
+  title: AbyssPool Gateway API
+  version: 0.1.0
+  description: |
+    Scaffold gateway contract. All state is in-memory and resets on restart;
+    worker tokens are stored in plaintext for the demo only.
+servers:
+  - url: http://localhost:8080
+    description: Local gateway
+tags:
+  - name: workers
+  - name: leases
+  - name: candidates
+  - name: pool
+  - name: governance
+  - name: ops
+paths:
+  /healthz:
+    get:
+      tags: [ops]
+      operationId: getHealth
+      summary: Liveness probe
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /readyz:
+    get:
+      tags: [ops]
+      operationId: getReadiness
+      summary: Readiness probe
+      responses:
+        '200':
+          description: Service is ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+        '503':
+          description: Service is starting
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /metrics:
+    get:
+      tags: [ops]
+      operationId: getMetrics
+      summary: Prometheus metrics
+      responses:
+        '200':
+          description: Prometheus text exposition format
+          content:
+            text/plain:
+              schema:
+                type: string
+  /v1/workers/register:
+    post:
+      tags: [workers]
+      operationId: registerWorker
+      summary: Register a mining worker and receive a demo bearer token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkerRegisterRequest'
+      responses:
+        '200':
+          description: Worker registered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkerRegisterResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /v1/leases:pull:
+    post:
+      tags: [leases]
+      operationId: pullLease
+      summary: Pull a lease of nonce work
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LeasePullRequest'
+      responses:
+        '200':
+          description: A lease was issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeasePullResponse'
+        '204':
+          description: No work available
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /v1/candidates:
+    post:
+      tags: [candidates]
+      operationId: submitCandidate
+      summary: Submit a candidate solution for a lease
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CandidateSubmitRequest'
+      responses:
+        '200':
+          description: Candidate processed; check `status` and `reason`
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CandidateSubmitResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /v1/pool/summary:
+    get:
+      tags: [pool]
+      operationId: getPoolSummary
+      summary: Public pool snapshot
+      responses:
+        '200':
+          description: Current pool summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolSummary'
+  /v1/governance/proposals:
+    get:
+      tags: [governance]
+      operationId: listProposals
+      summary: Public governance proposals
+      responses:
+        '200':
+          description: Proposal listing
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GovernanceProposals'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Worker token returned by `POST /v1/workers/register`.
+  responses:
+    BadRequest:
+      description: Invalid request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing or invalid bearer token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: Token does not own the referenced worker
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Health:
+      type: object
+      required: [status, service, version]
+      properties:
+        status:
+          type: string
+          example: ok
+        service:
+          type: string
+          example: gateway
+        version:
+          type: string
+          example: 0.1.0
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          example: invalid_token
+    WorkerRegisterRequest:
+      type: object
+      required: [name, version]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 128
+          example: rig-1
+        version:
+          type: string
+          maxLength: 128
+          example: 0.1.0
+    WorkerRegisterResponse:
+      type: object
+      required: [worker_id, token]
+      properties:
+        worker_id:
+          type: string
+          example: w_000001
+        token:
+          type: string
+          description: Demo-only bearer token; stored in plaintext in memory.
+          example: wk_2f1c9e4b
+    LeasePullRequest:
+      type: object
+      required: [worker_id]
+      properties:
+        worker_id:
+          type: string
+          example: w_000001
+        max_leases:
+          type: integer
+          minimum: 1
+          default: 1
+          description: Only one lease is issued per request in the scaffold.
+    Lease:
+      type: object
+      required:
+        - lease_id
+        - identity
+        - epoch
+        - anchor_tick
+        - nonce_start
+        - nonce_count
+        - task_hash
+        - expires_at_tick
+      properties:
+        lease_id:
+          type: string
+          example: l_000001
+        identity:
+          type: string
+          example: ID-0001
+        epoch:
+          type: integer
+          format: int64
+          example: 228
+        anchor_tick:
+          type: integer
+          format: int64
+          example: 0
+        nonce_start:
+          type: integer
+          format: int64
+          example: 1000000
+        nonce_count:
+          type: integer
+          format: int64
+          example: 1000
+        task_hash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        expires_at_tick:
+          type: integer
+          format: int64
+          example: 120
+    LeasePullResponse:
+      type: object
+      required: [lease]
+      properties:
+        lease:
+          $ref: '#/components/schemas/Lease'
+    CandidateSubmitRequest:
+      type: object
+      required: [lease_id, worker_id, nonce, score, payload_hash]
+      properties:
+        lease_id:
+          type: string
+          example: l_000001
+        worker_id:
+          type: string
+          example: w_000001
+        nonce:
+          type: integer
+          format: int64
+          example: 1000007
+        score:
+          type: integer
+          format: int64
+          minimum: 1
+          example: 456
+        payload_hash:
+          type: string
+          example: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+    CandidateSubmitResponse:
+      type: object
+      required: [candidate_id, status, reason]
+      properties:
+        candidate_id:
+          type: string
+          example: c_000001
+        status:
+          type: string
+          enum: [accepted, rejected]
+        reason:
+          type: string
+          nullable: true
+          enum:
+            - lease_not_found
+            - lease_worker_mismatch
+            - lease_expired
+            - nonce_out_of_range
+            - score_not_positive
+            - invalid_payload_hash
+    PoolSummary:
+      type: object
+      required:
+        - epoch
+        - tick
+        - workers_online
+        - leases_active
+        - candidates_verified
+        - seats
+        - fees
+      properties:
+        epoch:
+          type: integer
+          format: int64
+          example: 228
+        tick:
+          type: integer
+          format: int64
+          example: 0
+        workers_online:
+          type: integer
+          format: int64
+        leases_active:
+          type: integer
+          format: int64
+        candidates_verified:
+          type: integer
+          format: int64
+        seats:
+          $ref: '#/components/schemas/Seats'
+        fees:
+          $ref: '#/components/schemas/Fees'
+    Seats:
+      type: object
+      required: [target, active]
+      properties:
+        target:
+          type: integer
+          format: int64
+          example: 225
+        active:
+          type: integer
+          format: int64
+          example: 0
+    Fees:
+      type: object
+      required: [pool_percent, provider_percent]
+      properties:
+        pool_percent:
+          type: number
+          format: double
+          example: 1.2
+        provider_percent:
+          type: number
+          format: double
+          example: 6.0
+    GovernanceProposals:
+      type: object
+      required: [proposals]
+      properties:
+        proposals:
+          type: array
+          items:
+            $ref: '#/components/schemas/Proposal'
+    Proposal:
+      type: object
+      required: [proposal_id, title, status, epoch]
+      properties:
+        proposal_id:
+          type: string
+        title:
+          type: string
+        status:
+          type: string
+        epoch:
+          type: integer
+          format: int64
