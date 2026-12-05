@@ -137,8 +137,8 @@ jobs:
           build-args: |
             SERVICE=${{ matrix.service }}
           tags: |
-            ghcr.io/glyph-pool/${{ matrix.service }}:latest
-            ghcr.io/glyph-pool/${{ matrix.service }}:${{ github.sha }}
+            ghcr.io/glyph-pool/platform:${{ matrix.service }}-latest
+            ghcr.io/glyph-pool/platform:${{ matrix.service }}-${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.service }}
           cache-to: type=gha,mode=max,scope=${{ matrix.service }}
 
@@ -163,8 +163,8 @@ jobs:
           file: migrate.Dockerfile
           push: true
           tags: |
-            ghcr.io/glyph-pool/migrate:latest
-            ghcr.io/glyph-pool/migrate:${{ github.sha }}
+            ghcr.io/glyph-pool/platform:migrate-latest
+            ghcr.io/glyph-pool/platform:migrate-${{ github.sha }}
           cache-from: type=gha,scope=migrate
           cache-to: type=gha,mode=max,scope=migrate
 
