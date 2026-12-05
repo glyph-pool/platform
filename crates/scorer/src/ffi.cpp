@@ -55,6 +55,16 @@ struct gp_result {
 
 uint32_t gp_scorer_ann_size(void) { return static_cast<uint32_t>(gp::ANN_BYTES); }
 
+uint32_t gp_pool_bytes(void) { return static_cast<uint32_t>(gp::POOL_BYTES); }
+
+uint32_t gp_pool_build(const uint8_t* seed, uint8_t* pool, std::size_t pool_len) {
+    if (seed == nullptr || pool == nullptr || pool_len != gp::POOL_BYTES) {
+        return GP_STATUS_ARGUMENT;
+    }
+    gp::build_pool(seed, pool);
+    return GP_STATUS_OK;
+}
+
 uint32_t gp_k12(const uint8_t* data, std::size_t len, uint8_t* out32) {
     if (out32 == nullptr || (data == nullptr && len != 0)) {
         return GP_STATUS_ARGUMENT;
@@ -74,10 +84,18 @@ uint32_t gp_ann_digest(const uint8_t* ann, std::size_t len, uint8_t* out32) {
 int32_t gp_avx2_available(void) { return gp::avx2_available() ? 1 : 0; }
 
 gp_scorer* gp_scorer_new(const uint8_t* seed, const uint8_t* task, std::size_t task_len,
-                         const gp_config* config, int32_t engine_kind, char* error,
-                         std::size_t error_len) {
+                         const gp_config* config, int32_t engine_kind, const uint8_t* pool,
+                         std::size_t pool_len, char* error, std::size_t error_len) {
     if (seed == nullptr || (task == nullptr && task_len != 0)) {
         write_error(error, error_len, "seed and task bytes are required");
+        return nullptr;
+    }
+    if (pool != nullptr && pool_len != gp::POOL_BYTES) {
+        write_error(error, error_len, "shared pool length does not match this build");
+        return nullptr;
+    }
+    if (pool == nullptr && pool_len != 0) {
+        write_error(error, error_len, "shared pool bytes are required with a length");
         return nullptr;
     }
     gp::Config effective{};
@@ -106,7 +124,7 @@ gp_scorer* gp_scorer_new(const uint8_t* seed, const uint8_t* task, std::size_t t
     }
     try {
         auto handle = std::make_unique<gp_scorer>();
-        handle->engine = std::make_unique<gp::Engine>(seed, kind, effective);
+        handle->engine = std::make_unique<gp::Engine>(seed, kind, effective, pool);
         if (task != nullptr) {
             std::string task_error;
             if (!handle->engine->load_task_bytes(task, task_len, &task_error)) {
@@ -191,7 +209,7 @@ uint32_t gp_scorer_root_digest_population(gp_scorer* handle, const uint8_t* pubk
     const std::size_t start_len = population;
     const std::size_t wire_len = static_cast<std::size_t>(population) * gp::NEIGHBORS * 8;
     std::vector<uint8_t> material(lut_len + start_len + wire_len);
-    gp::random2(root_hash, handle->engine->pool.data(), material.data(), material.size());
+    gp::random2(root_hash, handle->engine->pool_data(), material.data(), material.size());
     for (std::size_t i = 0; i < lut_len; ++i) {
         material[i] = static_cast<uint8_t>(material[i] % 3);
     }

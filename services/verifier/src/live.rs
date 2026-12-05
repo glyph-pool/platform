@@ -8,16 +8,233 @@
 //! candidate nonce and claimed values. Missing or inconsistent trusted state
 //! is `not_configured`; no fixture fallback is possible on this path.
 
-use glyph_pool_scorer::{decode_hex32, is_canonical_nonce, k12, Engine, GpConfig, Scorer};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use glyph_pool_scorer::{
+    ann_bytes, build_pool, decode_hex32, is_canonical_nonce, k12, Engine, GpConfig, Scorer,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use tokio::sync::{watch, Semaphore};
 
 use crate::verify::{admissible_with, Claimed, Failure, Reason, Recomputed, Service, Verdict};
 
 const WINDOW_WIDTH: usize = 8760;
 const MAX_SHIFT_LIMIT: u32 = 168;
+/// Kernel population: the serialized ANN opens with `u16[POPULATION * 3]`.
+const POPULATION: usize = 1024;
+/// Completed replays kept for duplicate candidates.
+const MAX_CACHED_REPLAYS: usize = 1024;
+
+/// Exact replay result for one candidate, independent of the claim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedOutcome {
+    pub valid: bool,
+    pub error: u32,
+    pub shift: u32,
+    pub ann_digest: [u8; 32],
+    pub ann: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    lease: String,
+    nonce: [u8; 32],
+}
+
+struct CacheEntry {
+    fingerprint: [u8; 32],
+    seq: u64,
+    outcome: CachedOutcome,
+}
+
+/// One in-flight replay a concurrent duplicate can wait on.
+type InFlight = Arc<watch::Sender<Option<Arc<CachedOutcome>>>>;
+
+#[derive(Default)]
+struct ReplayCache {
+    entries: HashMap<CacheKey, CacheEntry>,
+    order: VecDeque<(CacheKey, u64)>,
+    in_flight: HashMap<(CacheKey, [u8; 32]), InFlight>,
+    seq: u64,
+}
+
+enum CacheLookup {
+    /// Replay already verified for these exact trust inputs.
+    Ready(CachedOutcome),
+    /// Another request with identical trust inputs is replaying: wait for it.
+    Wait(watch::Receiver<Option<Arc<CachedOutcome>>>),
+    /// This request owns the replay; it must publish the result.
+    Lead,
+}
+
+impl ReplayCache {
+    fn lookup(&mut self, key: &CacheKey, fingerprint: &[u8; 32]) -> CacheLookup {
+        if let Some(entry) = self.entries.get(key) {
+            if entry.fingerprint == *fingerprint {
+                return CacheLookup::Ready(entry.outcome.clone());
+            }
+            // Trusted inputs changed under the same lease+nonce: the cached
+            // replay is no longer evidence for this request.
+            self.entries.remove(key);
+        }
+        if let Some(sender) = self.in_flight.get(&(key.clone(), *fingerprint)) {
+            return CacheLookup::Wait(sender.subscribe());
+        }
+        let (sender, _receiver) = watch::channel(None);
+        self.in_flight
+            .insert((key.clone(), *fingerprint), Arc::new(sender));
+        CacheLookup::Lead
+    }
+
+    fn publish(&mut self, key: &CacheKey, fingerprint: &[u8; 32], outcome: Option<CachedOutcome>) {
+        if let Some(sender) = self.in_flight.remove(&(key.clone(), *fingerprint)) {
+            let _ = sender.send(outcome.clone().map(Arc::new));
+        }
+        let Some(outcome) = outcome else {
+            return;
+        };
+        self.seq += 1;
+        let seq = self.seq;
+        self.entries.insert(
+            key.clone(),
+            CacheEntry {
+                fingerprint: *fingerprint,
+                seq,
+                outcome,
+            },
+        );
+        self.order.push_back((key.clone(), seq));
+        while self.order.len() > MAX_CACHED_REPLAYS {
+            let Some((old_key, old_seq)) = self.order.pop_front() else {
+                break;
+            };
+            let stale = self
+                .entries
+                .get(&old_key)
+                .is_some_and(|entry| entry.seq == old_seq);
+            if stale {
+                self.entries.remove(&old_key);
+            }
+        }
+    }
+}
+
+type PoolSlot = Option<([u8; 32], Arc<Vec<u8>>)>;
+type RootSlot = Option<([u8; 32], [u8; 32], Arc<Vec<u8>>)>;
+
+/// Process-wide live state: the verified-replay cache, the epoch RNG pool
+/// cache (536 MB built once per seed, not once per request) and the replay
+/// concurrency limit. None of it can bypass trust checks: the cache key is
+/// the trusted-input fingerprint computed after every index check.
+pub struct LiveState {
+    cache: Mutex<ReplayCache>,
+    pool: Mutex<PoolSlot>,
+    root: Mutex<RootSlot>,
+    slots: Semaphore,
+}
+
+impl Default for LiveState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LiveState {
+    pub fn new() -> Self {
+        let permits = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1)
+            .max(1);
+        Self {
+            cache: Mutex::new(ReplayCache::default()),
+            pool: Mutex::new(None),
+            root: Mutex::new(None),
+            slots: Semaphore::new(permits),
+        }
+    }
+
+    /// Epoch RNG pool for `seed`, built once and shared read-only.
+    pub fn epoch_pool(&self, seed: &[u8; 32]) -> Arc<Vec<u8>> {
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some((cached, bytes)) = pool.as_ref() {
+            if cached == seed {
+                return Arc::clone(bytes);
+            }
+        }
+        let bytes = Arc::new(build_pool(seed));
+        *pool = Some((*seed, Arc::clone(&bytes)));
+        bytes
+    }
+
+    /// Root ANN for (seed, pubkey). Depends only on the epoch pool.
+    pub fn root_ann(&self, seed: &[u8; 32], pubkey: &[u8; 32]) -> Option<Arc<Vec<u8>>> {
+        {
+            let cache = self
+                .root
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some((cached_seed, cached_key, ann)) = cache.as_ref() {
+                if cached_seed == seed && cached_key == pubkey {
+                    return Some(Arc::clone(ann));
+                }
+            }
+        }
+        let scorer = Scorer::new_targets_with_pool(
+            seed,
+            &[],
+            GpConfig::production(),
+            Engine::Scalar,
+            self.epoch_pool(seed),
+        )
+        .ok()?;
+        let (ann, _) = scorer.derive_root(pubkey, true);
+        let ann = Arc::new(ann);
+        let mut cache = self
+            .root
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *cache = Some((*seed, *pubkey, Arc::clone(&ann)));
+        Some(ann)
+    }
+
+    fn guard<'a>(&'a self, key: &CacheKey, fingerprint: &[u8; 32]) -> PublishGuard<'a> {
+        PublishGuard {
+            live: self,
+            key: key.clone(),
+            fingerprint: *fingerprint,
+            finished: false,
+        }
+    }
+
+    fn lookup(&self, key: &CacheKey, fingerprint: &[u8; 32]) -> CacheLookup {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .lookup(key, fingerprint)
+    }
+
+    fn publish(&self, key: &CacheKey, fingerprint: &[u8; 32], outcome: Option<CachedOutcome>) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .publish(key, fingerprint, outcome);
+    }
+
+    async fn acquire(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.slots
+            .acquire()
+            .await
+            .expect("replay semaphore is never closed")
+    }
+}
 
 /// Live candidate replay request. Claimed values are optional in the wire
 /// type so a rejection can echo what was sent, but a live `accepted` requires
@@ -257,8 +474,8 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
     let parent_index = lease.parent_index.unwrap_or(u32::MAX as i64);
     let is_root = parent_tick == 0 && parent_index == u32::MAX as i64;
 
-    // Load every awaited trust input before constructing the scorer: the
-    // scorer is not Send, so it must not stay alive across an await.
+    // Load every awaited trust input before the replay: the scorer is not
+    // Send, so it is created and dropped on the blocking pool.
     let root_row = if is_root {
         Some(load_root(pool, lease.epoch, &lease.identity).await?)
     } else {
@@ -289,13 +506,12 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
         solution_threshold: threshold,
         shift_limit,
     };
-    let mut scorer = Scorer::new_targets(&seed, &targets[..required], config, Engine::Scalar)
-        .map_err(|_| Failure::NotConfigured)?;
 
     // A virtual root replays exactly as before. Any other parent must have
     // trusted indexed ANN and node records, and the lease must carry the same
-    // evidence the scheduler selected.
-    let (parent_ann, parent_shift, parent_rating) = if is_root {
+    // evidence the scheduler selected. Nothing here needs a scorer: the ANN
+    // size and the root derivation are independent of the target column.
+    let (parent_ann, parent_shift, parent_rating, ann_identity) = if is_root {
         let Some(root) = root_row else {
             return Err(Failure::NotConfigured);
         };
@@ -308,7 +524,7 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
                 Some(threshold),
             ));
         };
-        if ann.len() != scorer.ann_size() {
+        if ann.len() != ann_bytes() {
             return Ok(Verdict::rejected_with_claim(
                 Reason::Ann,
                 "stored root ANN has the wrong length",
@@ -317,8 +533,8 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
                 Some(threshold),
             ));
         }
-        if let Some(ann_bytes) = root.ann_bytes {
-            if ann_bytes != ann.len() as i64 {
+        if let Some(ann_len_meta) = root.ann_bytes {
+            if ann_len_meta != ann.len() as i64 {
                 return Ok(Verdict::rejected_with_claim(
                     Reason::Ann,
                     "stored root ANN length metadata differs",
@@ -340,8 +556,10 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
                 Some(threshold),
             ));
         }
-        let (derived, _) = scorer.derive_root(&pubkey, true);
-        if derived != ann {
+        let Some(derived) = service.live.root_ann(&seed, &pubkey) else {
+            return Err(Failure::NotConfigured);
+        };
+        if derived.as_slice() != ann.as_slice() {
             return Ok(Verdict::rejected_with_claim(
                 Reason::Ann,
                 "stored root ANN does not match the assignment public key",
@@ -350,7 +568,7 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
                 Some(threshold),
             ));
         }
-        (ann, 0u32, None)
+        (ann, 0u32, None, ann_sha256.to_owned())
     } else {
         let (parent, node) = parent_rows.unwrap_or((None, None));
         let Some(parent) = parent else {
@@ -389,7 +607,7 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
                 Some(threshold),
             ));
         };
-        if parent_ann.len() != scorer.ann_size() {
+        if parent_ann.len() != ann_bytes() {
             return Ok(Verdict::rejected_with_claim(
                 Reason::ParentUnknown,
                 "indexed parent ANN has the wrong length",
@@ -518,18 +736,121 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
                 Some(threshold),
             ));
         }
-        (parent_ann, node_shift, Some((node_shift, node_score)))
+        (
+            parent_ann,
+            node_shift,
+            Some((node_shift, node_score)),
+            parent_sha256.to_owned(),
+        )
     };
 
-    let Ok(outcome) = scorer.compute_from_parent(
-        &parent_ann,
-        parent_shift,
-        shift_limit,
-        &pubkey,
+    // Admission gate: reject claims that no replay can produce. These are
+    // exact: the walk starts at the parent shift, only advances, stops below
+    // the limit only on a frame above the advance threshold, and counts at
+    // most one failure per window position.
+    // A parent ANN with out-of-range wiring makes the kernel refuse the walk
+    // before scoring, so the claim rules below would not apply; let it replay
+    // and report its own refusal.
+    let claim_rules_apply = is_root || ann_wiring_is_sane(&parent_ann);
+    if claim_rules_apply {
+        if let Some(detail) = impossible_claim(&claimed, advance, shift_limit, parent_shift) {
+            service.metrics.record_pre_reject();
+            return Ok(Verdict::rejected_with_claim(
+                Reason::Claim,
+                detail,
+                None,
+                claimed,
+                Some(threshold),
+            ));
+        }
+    }
+
+    // The fingerprint covers every input the replay consumes, so a cached
+    // result is only reused for identically verified trust state.
+    let fingerprint = replay_fingerprint(
         &nonce,
+        &seed,
+        &pubkey,
         &anchor,
-        false,
-    ) else {
+        &lease.task_hash,
+        shift_limit,
+        advance,
+        population,
+        threshold,
+        is_root,
+        parent_shift,
+        parent_rating,
+        &ann_identity,
+    );
+    let key = CacheKey {
+        lease: request.lease_id.clone(),
+        nonce,
+    };
+
+    let outcome = match service.live.lookup(&key, &fingerprint) {
+        CacheLookup::Ready(outcome) => {
+            service.metrics.record_cache_hit();
+            Some(outcome)
+        }
+        CacheLookup::Wait(mut receiver) => {
+            // The leader publishes exactly once; a value can already be
+            // present when this receiver subscribes.
+            let mut waited = receiver.borrow().clone().map(|value| (*value).clone());
+            if waited.is_none() && receiver.changed().await.is_ok() {
+                waited = receiver.borrow().clone().map(|value| (*value).clone());
+            }
+            match waited {
+                Some(outcome) => {
+                    service.metrics.record_cache_hit();
+                    Some(outcome)
+                }
+                None => {
+                    service.metrics.record_cache_miss();
+                    let mut guard = service.live.guard(&key, &fingerprint);
+                    replay(
+                        service,
+                        &mut guard,
+                        ReplayInput {
+                            seed,
+                            targets,
+                            required,
+                            config,
+                            parent_ann,
+                            parent_shift,
+                            shift_limit,
+                            pubkey,
+                            nonce,
+                            anchor,
+                        },
+                    )
+                    .await?
+                }
+            }
+        }
+        CacheLookup::Lead => {
+            service.metrics.record_cache_miss();
+            let mut guard = service.live.guard(&key, &fingerprint);
+            replay(
+                service,
+                &mut guard,
+                ReplayInput {
+                    seed,
+                    targets,
+                    required,
+                    config,
+                    parent_ann,
+                    parent_shift,
+                    shift_limit,
+                    pubkey,
+                    nonce,
+                    anchor,
+                },
+            )
+            .await?
+        }
+    };
+
+    let Some(outcome) = outcome else {
         return Ok(Verdict::rejected_with_claim(
             Reason::NoScore,
             "live child replay was refused",
@@ -538,23 +859,243 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
             Some(threshold),
         ));
     };
+    Ok(judge_replay(outcome, claimed, threshold, parent_rating))
+}
 
-    let ann_hash = format!("{:08x}", outcome.child_ann_hash());
+/// Claim shapes no replay can satisfy. Rejecting them before the walk keeps
+/// malformed and impossible candidates off the CPU without ever accepting a
+/// score: each rule follows from the walk's own invariants.
+fn impossible_claim(
+    claimed: &Claimed,
+    advance: u32,
+    shift_limit: u32,
+    parent_shift: u32,
+) -> Option<&'static str> {
+    let Some(score) = claimed.score else {
+        return Some("live acceptance requires a claimed score and ANN hash");
+    };
+    if !claimed.ann_hash.as_deref().is_some_and(is_folded_hash) {
+        return Some("claimed ANN hash is not the folded 8-hex form");
+    }
+    if score > WINDOW_WIDTH as u32 {
+        return Some("claimed score exceeds the window width");
+    }
+    if let Some(shift) = claimed.shift {
+        if shift > shift_limit {
+            return Some("claimed shift is above the task shift limit");
+        }
+        if shift < parent_shift {
+            return Some("claimed shift is below the parent shift");
+        }
+        if shift < shift_limit && score <= advance {
+            return Some("a frame at this shift would have advanced past it");
+        }
+    }
+    None
+}
+
+/// The parent walk is only scorable when every serialized neighbour index is
+/// below the population; a corrupt indexed ANN makes the kernel refuse first.
+fn ann_wiring_is_sane(parent_ann: &[u8]) -> bool {
+    let wiring_bytes = POPULATION * 3 * 2;
+    parent_ann.len() >= wiring_bytes
+        && parent_ann[..wiring_bytes]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .all(|pair| usize::from(u16::from_le_bytes(*pair)) < POPULATION)
+}
+
+fn is_folded_hash(value: &str) -> bool {
+    value.len() == 8 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Every input the replay consumes, length-framed so no two field layouts can
+/// collide. Digest equality means "same walk".
+#[allow(clippy::too_many_arguments)]
+fn replay_fingerprint(
+    nonce: &[u8; 32],
+    seed: &[u8; 32],
+    pubkey: &[u8; 32],
+    anchor: &[u8; 32],
+    task_hash: &str,
+    shift_limit: u32,
+    advance: u32,
+    population: u32,
+    threshold: u32,
+    is_root: bool,
+    parent_shift: u32,
+    parent_rating: Option<(u32, u32)>,
+    ann_identity: &str,
+) -> [u8; 32] {
+    fn put(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let mut hasher = Sha256::new();
+    put(&mut hasher, nonce);
+    put(&mut hasher, seed);
+    put(&mut hasher, pubkey);
+    put(&mut hasher, anchor);
+    put(&mut hasher, task_hash.as_bytes());
+    put(&mut hasher, &shift_limit.to_le_bytes());
+    put(&mut hasher, &advance.to_le_bytes());
+    put(&mut hasher, &population.to_le_bytes());
+    put(&mut hasher, &threshold.to_le_bytes());
+    put(&mut hasher, &[u8::from(is_root)]);
+    put(&mut hasher, &parent_shift.to_le_bytes());
+    match parent_rating {
+        Some((shift, score)) => {
+            put(&mut hasher, &[1]);
+            put(&mut hasher, &shift.to_le_bytes());
+            put(&mut hasher, &score.to_le_bytes());
+        }
+        None => put(&mut hasher, &[0]),
+    }
+    put(&mut hasher, ann_identity.as_bytes());
+    hasher.finalize().into()
+}
+
+struct ReplayInput {
+    seed: [u8; 32],
+    targets: Vec<u8>,
+    required: usize,
+    config: GpConfig,
+    parent_ann: Vec<u8>,
+    parent_shift: u32,
+    shift_limit: u32,
+    pubkey: [u8; 32],
+    nonce: [u8; 32],
+    anchor: [u8; 32],
+}
+
+enum ReplayFailure {
+    Build(String),
+    Refused(glyph_pool_scorer::ScorerError),
+}
+
+/// Publishes a failure if the replay future is dropped (request cancelled)
+/// or panics, so waiters never block on an orphaned in-flight marker.
+struct PublishGuard<'a> {
+    live: &'a LiveState,
+    key: CacheKey,
+    fingerprint: [u8; 32],
+    finished: bool,
+}
+
+impl PublishGuard<'_> {
+    fn finish(&mut self, outcome: Option<CachedOutcome>) {
+        self.finished = true;
+        self.live.publish(&self.key, &self.fingerprint, outcome);
+    }
+}
+
+impl Drop for PublishGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.live.publish(&self.key, &self.fingerprint, None);
+        }
+    }
+}
+
+/// Run one exact replay on the blocking pool. The scorer is neither `Send`
+/// nor `Sync`, so it is created and dropped inside the closure; only the
+/// replay inputs and the tiny result cross threads.
+async fn replay(
+    service: &Service,
+    guard: &mut PublishGuard<'_>,
+    input: ReplayInput,
+) -> Result<Option<CachedOutcome>, Failure> {
+    let _permit = service.live.acquire().await;
+    let started = Instant::now();
+    let seed = input.seed;
+    let live = Arc::clone(&service.live);
+    let joined = tokio::task::spawn_blocking(move || {
+        let pool = live.epoch_pool(&seed);
+        let mut scorer = Scorer::new_targets_with_pool(
+            &seed,
+            &input.targets[..input.required],
+            input.config,
+            Engine::Scalar,
+            pool,
+        )
+        .map_err(ReplayFailure::Build)?;
+        scorer
+            .compute_from_parent(
+                &input.parent_ann,
+                input.parent_shift,
+                input.shift_limit,
+                &input.pubkey,
+                &input.nonce,
+                &input.anchor,
+                false,
+            )
+            .map_err(ReplayFailure::Refused)
+    })
+    .await;
+    service.metrics.record_replay(started.elapsed());
+    match joined {
+        Ok(Ok(outcome)) => {
+            let cached = CachedOutcome {
+                valid: outcome.valid,
+                error: outcome.error,
+                shift: outcome.shift,
+                ann_digest: outcome.ann_digest,
+                ann: outcome.ann,
+            };
+            guard.finish(Some(cached.clone()));
+            Ok(Some(cached))
+        }
+        Ok(Err(ReplayFailure::Build(error))) => {
+            tracing::warn!(%error, "live replay could not start");
+            guard.finish(None);
+            Err(Failure::NotConfigured)
+        }
+        Ok(Err(ReplayFailure::Refused(error))) => {
+            tracing::debug!(%error, "live replay refused");
+            guard.finish(None);
+            Ok(None)
+        }
+        Err(error) => {
+            tracing::warn!(%error, "live replay task failed");
+            guard.finish(None);
+            Err(Failure::Internal("replay task failed".to_owned()))
+        }
+    }
+}
+
+/// Apply the claim and parent comparisons to an exact replay result.
+fn judge_replay(
+    outcome: CachedOutcome,
+    claimed: Claimed,
+    threshold: u32,
+    parent_rating: Option<(u32, u32)>,
+) -> Verdict {
+    let ann_hash = format!(
+        "{:08x}",
+        u32::from_le_bytes([
+            outcome.ann_digest[0],
+            outcome.ann_digest[1],
+            outcome.ann_digest[2],
+            outcome.ann_digest[3],
+        ])
+    );
     let recomputed = Recomputed {
         shift: outcome.shift,
         error: outcome.error,
         ann_digest: hex(&outcome.ann_digest),
         child_ann_hash: ann_hash.clone(),
+        child_ann_hex: outcome.ann.as_deref().map(hex),
     };
 
     if !outcome.valid {
-        return Ok(Verdict::rejected_with_claim(
+        return Verdict::rejected_with_claim(
             Reason::NoScore,
             "live child walk produced no valid rating",
             Some(recomputed),
             claimed,
             Some(threshold),
-        ));
+        );
     }
 
     let score_ok = claimed.score == Some(outcome.error);
@@ -564,37 +1105,37 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
         .as_deref()
         .is_some_and(|value| value.eq_ignore_ascii_case(&ann_hash));
     if !(score_ok && shift_ok && hash_ok) {
-        return Ok(Verdict::rejected_with_claim(
+        return Verdict::rejected_with_claim(
             Reason::Claim,
             "claimed score, shift or ANN hash differs from the recompute",
             Some(recomputed),
             claimed,
             Some(threshold),
-        ));
+        );
     }
 
     if let Some((parent_shift, parent_score)) = parent_rating {
         if !strictly_better(outcome.shift, outcome.error, parent_shift, parent_score) {
-            return Ok(Verdict::rejected_with_claim(
+            return Verdict::rejected_with_claim(
                 Reason::ParentNotBetter,
                 "recomputed child does not strictly beat its recorded parent",
                 Some(recomputed),
                 claimed,
                 Some(threshold),
-            ));
+            );
         }
         if !admissible_with(&recomputed, threshold) {
-            return Ok(Verdict::rejected_with_claim(
+            return Verdict::rejected_with_claim(
                 Reason::BelowFloor,
                 "child is below the frame-0 floor",
                 Some(recomputed),
                 claimed,
                 Some(threshold),
-            ));
+            );
         }
     }
 
-    Ok(Verdict::accepted_live(recomputed, claimed, threshold))
+    Verdict::accepted_live(recomputed, claimed, threshold)
 }
 
 struct LeaseRow {
@@ -1007,6 +1548,332 @@ mod tests {
         assert!(parent_is_stale(120, 15_000, 100, 101, Some(-20_000)));
         assert!(parent_is_stale(120, 15_000, 100, 101, None));
         assert!(!parent_is_stale(120, 15_000, 100, 101, Some(100)));
+    }
+
+    fn claim(score: u32, shift: Option<u32>, hash: &str) -> Claimed {
+        Claimed {
+            score: Some(score),
+            shift,
+            ann_hash: Some(hash.to_owned()),
+        }
+    }
+
+    fn outcome(shift: u32, error: u32) -> CachedOutcome {
+        CachedOutcome {
+            valid: true,
+            error,
+            shift,
+            ann_digest: [0xAB; 32],
+            ann: None,
+        }
+    }
+
+    #[test]
+    fn impossible_claim_only_rejects_unreachable_shapes() {
+        let good = claim(4137, Some(0), "d80ff8da");
+        assert_eq!(impossible_claim(&good, 3504, 68, 0), None);
+        // Claimed hash must be the folded 8-hex form.
+        assert!(impossible_claim(&claim(4137, Some(0), "D80FF8DA"), 3504, 68, 0).is_none());
+        assert!(impossible_claim(&claim(4137, Some(0), "0x123456"), 3504, 68, 0).is_some());
+        // A missing score or hash can never match.
+        assert!(impossible_claim(
+            &Claimed {
+                score: None,
+                shift: Some(0),
+                ann_hash: Some("d80ff8da".into())
+            },
+            3504,
+            68,
+            0
+        )
+        .is_some());
+        // Error cannot exceed the window, nor the shift its limit or parent.
+        assert!(impossible_claim(&claim(8761, Some(0), "d80ff8da"), 3504, 68, 0).is_some());
+        assert!(impossible_claim(&claim(4137, Some(69), "d80ff8da"), 3504, 68, 0).is_some());
+        assert!(impossible_claim(&claim(4137, Some(0), "d80ff8da"), 3504, 68, 5).is_some());
+        // A frame at shift < limit clearing the advance threshold would have
+        // advanced, so that (shift, error) pair is unreachable.
+        assert!(impossible_claim(&claim(3504, Some(0), "d80ff8da"), 3504, 68, 0).is_some());
+        assert!(impossible_claim(&claim(3505, Some(0), "d80ff8da"), 3504, 68, 0).is_none());
+        // At the shift limit the frame is reported even when it clears it.
+        assert!(impossible_claim(&claim(1, Some(68), "d80ff8da"), 3504, 68, 0).is_none());
+        // An absent shift leaves the walk free to place the rating.
+        assert!(impossible_claim(&claim(1, None, "d80ff8da"), 3504, 68, 0).is_none());
+    }
+
+    #[test]
+    fn wiring_guard_rejects_out_of_range_neighbours() {
+        let mut ann = vec![0u8; ann_bytes()];
+        assert!(ann_wiring_is_sane(&ann));
+        ann[0..2].copy_from_slice(&1024u16.to_le_bytes());
+        assert!(!ann_wiring_is_sane(&ann));
+        assert!(!ann_wiring_is_sane(&[0u8; 4]));
+    }
+
+    #[test]
+    fn fingerprint_covers_every_replay_input() {
+        let nonce = [1u8; 32];
+        let seed = [2u8; 32];
+        let pubkey = [3u8; 32];
+        let anchor = [4u8; 32];
+        let base = replay_fingerprint(
+            &nonce,
+            &seed,
+            &pubkey,
+            &anchor,
+            "hash",
+            68,
+            3504,
+            1024,
+            6000,
+            false,
+            5,
+            Some((5, 5000)),
+            "ann",
+        );
+        let variants = [
+            replay_fingerprint(
+                &[9u8; 32],
+                &seed,
+                &pubkey,
+                &anchor,
+                "hash",
+                68,
+                3504,
+                1024,
+                6000,
+                false,
+                5,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &[9u8; 32],
+                &pubkey,
+                &anchor,
+                "hash",
+                68,
+                3504,
+                1024,
+                6000,
+                false,
+                5,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &[9u8; 32],
+                &anchor,
+                "hash",
+                68,
+                3504,
+                1024,
+                6000,
+                false,
+                5,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &[9u8; 32],
+                "hash",
+                68,
+                3504,
+                1024,
+                6000,
+                false,
+                5,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &anchor,
+                "other",
+                68,
+                3504,
+                1024,
+                6000,
+                false,
+                5,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &anchor,
+                "hash",
+                67,
+                3504,
+                1024,
+                6000,
+                false,
+                5,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &anchor,
+                "hash",
+                68,
+                3505,
+                1024,
+                6000,
+                false,
+                5,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &anchor,
+                "hash",
+                68,
+                3504,
+                1025,
+                6000,
+                false,
+                5,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &anchor,
+                "hash",
+                68,
+                3504,
+                1024,
+                6001,
+                false,
+                5,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &anchor,
+                "hash",
+                68,
+                3504,
+                1024,
+                6000,
+                true,
+                5,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &anchor,
+                "hash",
+                68,
+                3504,
+                1024,
+                6000,
+                false,
+                6,
+                Some((5, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &anchor,
+                "hash",
+                68,
+                3504,
+                1024,
+                6000,
+                false,
+                5,
+                Some((5, 5001)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &anchor,
+                "hash",
+                68,
+                3504,
+                1024,
+                6000,
+                false,
+                5,
+                Some((6, 5000)),
+                "ann",
+            ),
+            replay_fingerprint(
+                &nonce,
+                &seed,
+                &pubkey,
+                &anchor,
+                "hash",
+                68,
+                3504,
+                1024,
+                6000,
+                false,
+                5,
+                Some((5, 5000)),
+                "other",
+            ),
+        ];
+        for variant in variants {
+            assert_ne!(base, variant, "fingerprint ignored a replay input");
+        }
+    }
+
+    #[test]
+    fn judge_replay_applies_claim_parent_and_floor_rules() {
+        let hash = format!("{:08x}", u32::from_le_bytes([0xAB; 4]));
+        let accepted = judge_replay(outcome(0, 4137), claim(4137, Some(0), &hash), 4350, None);
+        assert_eq!(accepted.status, "accepted", "{accepted:?}");
+
+        let wrong = judge_replay(outcome(0, 4137), claim(4138, Some(0), &hash), 4350, None);
+        assert_eq!(wrong.reason, "S_CLAIM");
+
+        // Equal shift and equal error does not strictly beat the parent.
+        let not_better = judge_replay(
+            outcome(5, 4000),
+            claim(4000, Some(5), &hash),
+            4350,
+            Some((5, 4000)),
+        );
+        assert_eq!(not_better.reason, "S_PARENT_NOT_BETTER");
+
+        // Shift 0 above the frame-0 floor is not node-admissible.
+        let below = judge_replay(
+            outcome(0, 5000),
+            claim(5000, Some(0), &hash),
+            4350,
+            Some((0, 6000)),
+        );
+        assert_eq!(below.reason, "S_BELOW_FLOOR");
     }
 
     #[test]

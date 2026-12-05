@@ -108,7 +108,8 @@ bool config_is_valid(const Config& config, std::string* error) {
     return true;
 }
 
-Engine::Engine(const uint8_t seed[32], EngineKind kind, const Config& config)
+Engine::Engine(const uint8_t seed[32], EngineKind kind, const Config& config,
+               const uint8_t* shared_pool)
     : kind_(kind), config_(config) {
     if (kind_ == EngineKind::Auto) {
         // The gather kernel is measured slower than the scalar oracle on Zen 3
@@ -119,8 +120,13 @@ Engine::Engine(const uint8_t seed[32], EngineKind kind, const Config& config)
     if (kind_ == EngineKind::Avx2 && !avx2_available()) {
         kind_ = EngineKind::Scalar;
     }
-    pool.resize(POOL_BYTES);
-    build_pool(seed, pool.data());
+    if (shared_pool != nullptr) {
+        pool_data_ = shared_pool;
+    } else {
+        owned_pool_.resize(POOL_BYTES);
+        build_pool(seed, owned_pool_.data());
+        pool_data_ = owned_pool_.data();
+    }
     derive_control_output(seed);
     targets_.assign(SEQUENCE_LENGTH, 0);
 }
@@ -135,7 +141,7 @@ void Engine::derive_control_output(const uint8_t digest[32]) {
     uint8_t seed_hash[32];
     k12_digest(digest, 32, seed_hash, 32);
     uint64_t material[8] = {0};
-    random2(seed_hash, pool.data(), reinterpret_cast<uint8_t*>(material), sizeof(material));
+    random2(seed_hash, pool_data_, reinterpret_cast<uint8_t*>(material), sizeof(material));
     control_ = static_cast<uint32_t>(material[0] % POPULATION);
     uint32_t output = static_cast<uint32_t>(material[1] % POPULATION);
     if (output == control_) {
@@ -286,7 +292,7 @@ bool Engine::load_targets(const uint8_t* targets, std::size_t count, std::string
 void Engine::derive_root_material(const uint8_t seed[32], RootMaterial& root) {
     uint8_t root_hash[32];
     k12_digest(seed, 32, root_hash, 32);
-    random2(root_hash, pool.data(), reinterpret_cast<uint8_t*>(&root), sizeof(root));
+    random2(root_hash, pool_data_, reinterpret_cast<uint8_t*>(&root), sizeof(root));
 }
 
 void Engine::apply_root_material(const RootMaterial& root) {
@@ -321,7 +327,7 @@ void Engine::mutation_seeds_into(const uint8_t pubkey[32], const uint8_t nonce[3
     }
     uint8_t search_hash[32];
     k12_digest(combined, combined_size, search_hash, 32);
-    random2(search_hash, pool.data(), reinterpret_cast<uint8_t*>(mutation_seed),
+    random2(search_hash, pool_data_, reinterpret_cast<uint8_t*>(mutation_seed),
             sizeof(mutation_seed));
 }
 
@@ -403,39 +409,72 @@ void Engine::apply_best(Ann* out) {
     }
 }
 
-unsigned score_frame_scalar(Engine& engine) {
-    for (std::size_t n = 0; n < NEURON_COUNT; ++n) {
-        engine.neuron_out[n] = engine.cur.initial[n];
-    }
+namespace {
+
+struct FrameScore {
+    unsigned failures;
+    bool aborted;
+};
+
+// Reference synchronous tick loop. The previous trit state is kept in one of
+// two buffers and swapped, so no per-tick copy is needed. When `Bounded`, the
+// frame stops as soon as the failure count passes `fail_limit`: failures only
+// grow, so the final count can no longer affect the caller's decision.
+template <bool Bounded>
+FrameScore run_scalar_frame(Engine& engine, unsigned fail_limit) {
+    uint8_t* prev = engine.neuron_prev;
+    uint8_t* out = engine.neuron_out;
+    std::memcpy(out, engine.cur.initial, NEURON_COUNT);
+    const uint8_t* lut = engine.cur.lut;
+    const uint32_t* wiring = engine.cur.wiring;
+    const uint8_t* targets = engine.targets();
+    const uint32_t control = engine.control_;
+    const uint32_t output = engine.output_;
+    const uint64_t start = engine.shift;
+    const uint64_t limit = start + WINDOW_WIDTH;
     unsigned failures = 0;
     uint64_t counter = 0;
     uint64_t ticks = 0;
-    const uint64_t limit = engine.shift + WINDOW_WIDTH;
-    const uint32_t control = engine.control_;
-    const uint32_t output = engine.output_;
-    const uint8_t* targets = engine.targets();
 
     while (counter < limit) {
         if (++ticks >= MAX_TICKS) {
             engine.ticks_ += ticks;
-            return INVALID_ERROR;
+            return FrameScore{INVALID_ERROR, false};
         }
-        std::memcpy(engine.neuron_prev, engine.neuron_out, NEURON_COUNT);
+        uint8_t* swap = prev;
+        prev = out;
+        out = swap;
         for (std::size_t n = 0; n < NEURON_COUNT; ++n) {
-            const uint64_t t0 = engine.neuron_prev[engine.cur.wiring[n * 3 + 0]];
-            const uint64_t t1 = engine.neuron_prev[engine.cur.wiring[n * 3 + 1]];
-            const uint64_t t2 = engine.neuron_prev[engine.cur.wiring[n * 3 + 2]];
-            engine.neuron_out[n] = engine.cur.lut[n * LUT_SIZE + (t0 + 3 * t1 + 9 * t2)];
+            const uint64_t t0 = prev[wiring[n * 3 + 0]];
+            const uint64_t t1 = prev[wiring[n * 3 + 1]];
+            const uint64_t t2 = prev[wiring[n * 3 + 2]];
+            out[n] = lut[n * LUT_SIZE + (t0 + 3 * t1 + 9 * t2)];
         }
-        if (engine.neuron_out[control] != TRIT_UNKNOWN) {
-            if (counter >= engine.shift && engine.neuron_out[output] != targets[counter]) {
+        if (out[control] != TRIT_UNKNOWN) {
+            if (counter >= start && out[output] != targets[counter]) {
                 ++failures;
+                if (Bounded && failures > fail_limit) {
+                    engine.ticks_ += ticks;
+                    return FrameScore{failures, true};
+                }
             }
             ++counter;
         }
     }
     engine.ticks_ += ticks;
-    return failures;
+    return FrameScore{failures, false};
+}
+
+unsigned score_frame_scalar_bounded(Engine& engine, unsigned fail_limit, bool* aborted) {
+    const FrameScore score = run_scalar_frame<true>(engine, fail_limit);
+    *aborted = score.aborted;
+    return score.failures;
+}
+
+}  // namespace
+
+unsigned score_frame_scalar(Engine& engine) {
+    return run_scalar_frame<false>(engine, 0).failures;
 }
 
 Rating Engine::advance_shift() {
@@ -447,6 +486,36 @@ Rating Engine::advance_shift() {
         }
         if (shift >= shift_limit) {
             return Rating{frame_error, static_cast<uint32_t>(shift)};
+        }
+        ++shift;
+    }
+}
+
+Rating Engine::advance_shift_against(const Rating& rival) {
+    for (;;) {
+        const uint32_t frame_shift = static_cast<uint32_t>(shift);
+        unsigned frame_error;
+        if (frame_shift != rival.shift || kind_ != EngineKind::Scalar) {
+            // A frame at a higher shift can win regardless of its error, and
+            // the vector kernel keeps its own accounting: run it whole.
+            frame_error = kind_ == EngineKind::Avx2 ? score_frame_avx2(*this) : score_frame_scalar(*this);
+        } else {
+            // Equal shift: the candidate must land at or below the rival's
+            // error. Past that bound the frame fails and is strictly worse.
+            const unsigned bound = config_.advance_threshold > rival.error
+                                       ? config_.advance_threshold
+                                       : rival.error;
+            bool aborted = false;
+            frame_error = score_frame_scalar_bounded(*this, bound, &aborted);
+            if (aborted) {
+                return Rating::worst();
+            }
+        }
+        if (frame_error > config_.advance_threshold) {
+            return Rating{frame_error, frame_shift};
+        }
+        if (shift >= shift_limit) {
+            return Rating{frame_error, frame_shift};
         }
         ++shift;
     }
@@ -469,8 +538,11 @@ Rating Engine::compute_from_current(unsigned l, uint64_t k, uint8_t mode) {
             mutate(mode, mutation_seed[idx]);
         }
 
-        const Rating r = advance_shift();
-
+        // The hill-climbing prefix must keep exact errors for its error-only
+        // comparison. Every later mutation only has to beat `cur`; a frame
+        // that is provably worse is abandoned and rolled back exactly as a
+        // rejected mutation would be.
+        const Rating r = s < k ? advance_shift() : advance_shift_against(cur);
         if (s < k) {
             if (r.valid() && r.error_worse_or_equal(cur)) {
                 cur = r;

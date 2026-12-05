@@ -9,6 +9,7 @@ use std::ffi::c_void;
 use std::fmt;
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 mod ffi {
     use super::GpConfig;
@@ -31,15 +32,20 @@ mod ffi {
     }
 
     extern "C" {
+        #[allow(clippy::too_many_arguments)]
         pub fn gp_scorer_new(
             seed: *const u8,
             task: *const u8,
             task_len: usize,
             config: *const GpConfig,
             engine_kind: i32,
+            pool: *const u8,
+            pool_len: usize,
             error: *mut std::ffi::c_char,
             error_len: usize,
         ) -> *mut GpScorer;
+        pub fn gp_pool_bytes() -> u32;
+        pub fn gp_pool_build(seed: *const u8, pool: *mut u8, pool_len: usize) -> u32;
         pub fn gp_scorer_free(handle: *mut GpScorer);
         pub fn gp_scorer_load_targets(
             handle: *mut GpScorer,
@@ -215,6 +221,9 @@ pub struct Scorer {
     handle: NonNull<ffi::GpScorer>,
     ann_size: usize,
     config: GpConfig,
+    /// Keeps a caller-supplied epoch pool alive for as long as the engine
+    /// points into it. `None` means the engine owns its own copy.
+    _pool: Option<Arc<Vec<u8>>>,
     _not_sync: PhantomData<*mut c_void>,
 }
 
@@ -229,25 +238,7 @@ impl Scorer {
         config: GpConfig,
         engine: Engine,
     ) -> Result<Self, String> {
-        let mut error = [0i8; 256];
-        let handle = unsafe {
-            ffi::gp_scorer_new(
-                seed.as_ptr(),
-                task.as_ptr(),
-                task.len(),
-                &config,
-                engine.ffi(),
-                error.as_mut_ptr(),
-                error.len(),
-            )
-        };
-        let handle = NonNull::new(handle).ok_or_else(|| c_error(&error))?;
-        Ok(Self {
-            handle,
-            ann_size: unsafe { ffi::gp_scorer_ann_size() } as usize,
-            config,
-            _not_sync: PhantomData,
-        })
+        Self::create(seed, Some(task), config, engine, None)
     }
 
     /// Create a scorer from a 32-byte seed and target bytes only.
@@ -263,32 +254,91 @@ impl Scorer {
         config: GpConfig,
         engine: Engine,
     ) -> Result<Self, String> {
+        Self::create(seed, None, config, engine, None).and_then(|mut scorer| {
+            scorer.load_targets(targets)?;
+            Ok(scorer)
+        })
+    }
+
+    /// Like [`Scorer::new_targets`], but binds a process-wide epoch pool built
+    /// by [`pool_bytes`] from the same seed. The engine reads it read-only, so
+    /// many scorers can share one 536 MB pool instead of building their own.
+    pub fn new_targets_with_pool(
+        seed: &[u8; 32],
+        targets: &[u8],
+        config: GpConfig,
+        engine: Engine,
+        pool: Arc<Vec<u8>>,
+    ) -> Result<Self, String> {
+        Self::create(seed, None, config, engine, Some(pool)).and_then(|mut scorer| {
+            scorer.load_targets(targets)?;
+            Ok(scorer)
+        })
+    }
+
+    /// Like [`Scorer::new`], but binds a shared epoch pool.
+    pub fn new_with_pool(
+        seed: &[u8; 32],
+        task: &[u8],
+        config: GpConfig,
+        engine: Engine,
+        pool: Arc<Vec<u8>>,
+    ) -> Result<Self, String> {
+        Self::create(seed, Some(task), config, engine, Some(pool))
+    }
+
+    fn create(
+        seed: &[u8; 32],
+        task: Option<&[u8]>,
+        config: GpConfig,
+        engine: Engine,
+        pool: Option<Arc<Vec<u8>>>,
+    ) -> Result<Self, String> {
+        if let Some(pool) = pool.as_deref() {
+            if pool.len() != pool_bytes() {
+                return Err("epoch pool has the wrong length".to_owned());
+            }
+        }
         let mut error = [0i8; 256];
+        let (task_ptr, task_len) = match task {
+            Some(bytes) => (bytes.as_ptr(), bytes.len()),
+            None => (std::ptr::null(), 0),
+        };
+        let (pool_ptr, pool_len) = match pool.as_deref() {
+            Some(bytes) => (bytes.as_ptr(), bytes.len()),
+            None => (std::ptr::null(), 0),
+        };
         let handle = unsafe {
             ffi::gp_scorer_new(
                 seed.as_ptr(),
-                std::ptr::null(),
-                0,
+                task_ptr,
+                task_len,
                 &config,
                 engine.ffi(),
+                pool_ptr,
+                pool_len,
                 error.as_mut_ptr(),
                 error.len(),
             )
         };
         let handle = NonNull::new(handle).ok_or_else(|| c_error(&error))?;
-        let status = unsafe {
-            ffi::gp_scorer_load_targets(handle.as_ptr(), targets.as_ptr(), targets.len())
-        };
-        if status != STATUS_OK {
-            unsafe { ffi::gp_scorer_free(handle.as_ptr()) };
-            return Err("native scorer rejected the target bytes".to_owned());
-        }
         Ok(Self {
             handle,
             ann_size: unsafe { ffi::gp_scorer_ann_size() } as usize,
             config,
+            _pool: pool,
             _not_sync: PhantomData,
         })
+    }
+
+    fn load_targets(&mut self, targets: &[u8]) -> Result<(), String> {
+        let status = unsafe {
+            ffi::gp_scorer_load_targets(self.handle.as_ptr(), targets.as_ptr(), targets.len())
+        };
+        if status != STATUS_OK {
+            return Err("native scorer rejected the target bytes".to_owned());
+        }
+        Ok(())
     }
 
     pub fn ann_size(&self) -> usize {
@@ -465,6 +515,26 @@ impl fmt::Debug for Scorer {
             .field("config", &self.config)
             .finish_non_exhaustive()
     }
+}
+
+/// Serialized ANN size for this build (independent of any scorer instance).
+pub fn ann_bytes() -> usize {
+    unsafe { ffi::gp_scorer_ann_size() as usize }
+}
+
+/// Size in bytes of the per-seed epoch RNG pool.
+pub fn pool_bytes() -> usize {
+    unsafe { ffi::gp_pool_bytes() as usize }
+}
+
+/// Build the per-seed epoch RNG pool once. Scorers created with
+/// [`Scorer::new_targets_with_pool`] read it without copying.
+pub fn build_pool(seed: &[u8; 32]) -> Vec<u8> {
+    let len = pool_bytes();
+    let mut pool = vec![0u8; len];
+    let status = unsafe { ffi::gp_pool_build(seed.as_ptr(), pool.as_mut_ptr(), len) };
+    debug_assert_eq!(status, STATUS_OK);
+    pool
 }
 
 /// Node admission test for a nonce. `ant` selects the ant (K <= mutations)

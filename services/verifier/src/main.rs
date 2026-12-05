@@ -27,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         });
-    let state = Arc::new(Service::new(fixtures, database));
+    let state = Arc::new(Service::with_metrics(fixtures, database, metrics.clone()));
     let app = app(state);
 
     glyph_pool_common::serve_with_metrics(service, app, metrics).await

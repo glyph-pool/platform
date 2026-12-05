@@ -120,7 +120,11 @@ struct WalkState {
 class Engine {
 public:
     // `kind` selects the tick kernel; Auto picks AVX2 when the CPU supports it.
-    Engine(const uint8_t seed[32], EngineKind kind, const Config& config);
+    // When `shared_pool` is non-null it must point at POOL_BYTES built by
+    // `build_pool` for this seed, and it must outlive the Engine; the caller
+    // then avoids the per-instance 536 MB pool build. Null keeps ownership.
+    Engine(const uint8_t seed[32], EngineKind kind, const Config& config,
+           const uint8_t* shared_pool = nullptr);
     ~Engine();
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
@@ -154,7 +158,7 @@ public:
     uint64_t ticks() const { return ticks_; }
 
     // Scoring scratch and state, public for the tick kernels.
-    std::vector<uint8_t> pool;
+    const uint8_t* pool_data() const { return pool_data_; }
     // Four bytes of pad let the AVX2 gather read a 32-bit window past the end.
     uint8_t neuron_out[NEURON_COUNT + 8];
     uint8_t neuron_prev[NEURON_COUNT + 8];
@@ -181,6 +185,9 @@ private:
     EngineKind kind_;
     Config config_;
     std::vector<uint8_t> targets_;
+    // Owned epoch pool when no shared pool was bound.
+    std::vector<uint8_t> owned_pool_;
+    const uint8_t* pool_data_ = nullptr;
     void derive_control_output(const uint8_t digest[32]);
     void apply_root_material(const RootMaterial& root);
     void derive_root_material(const uint8_t seed[32], RootMaterial& root);
@@ -189,6 +196,11 @@ private:
     void mutation_seeds_into(const uint8_t pubkey[32], const uint8_t nonce[32],
                              const uint8_t* anchor_tick_digest);
     Rating advance_shift();
+    // Advance until a frame exceeds the advance threshold, stopping a frame
+    // as soon as it is guaranteed worse than `rival`. Returns Rating::worst()
+    // when the walk was abandoned; the caller rolls the network back exactly
+    // as it would for any rejected mutation.
+    Rating advance_shift_against(const Rating& rival);
     Rating compute_from_current(unsigned L, uint64_t K, uint8_t mode);
     void mutate(uint8_t mode, uint64_t seed_value);
     void snapshot_prev();

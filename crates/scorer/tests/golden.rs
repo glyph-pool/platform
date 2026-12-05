@@ -7,8 +7,9 @@
 //! --all` replays the full files.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use glyph_pool_scorer::{decode_hex32, Engine, GpConfig, Scorer};
+use glyph_pool_scorer::{build_pool, decode_hex32, pool_bytes, Engine, GpConfig, Scorer};
 
 fn data_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data")
@@ -65,6 +66,43 @@ fn gt_production_rows_match_scalar_and_avx2() {
             assert_eq!(outcome.error, row.error, "error ({engine:?})");
         }
     }
+}
+
+/// A pool built once and shared across scorers must replay a golden row
+/// byte-identically to a scorer that owns its pool.
+#[test]
+fn shared_epoch_pool_replays_a_golden_row_identically() {
+    let task = task();
+    let row = production_rows()
+        .into_iter()
+        .next()
+        .expect("production row");
+    let pool = Arc::new(build_pool(&row.seed));
+    assert_eq!(pool.len(), pool_bytes());
+
+    let mut owned = Scorer::new(&row.seed, &task, GpConfig::production(), Engine::Scalar).unwrap();
+    let mut shared = Scorer::new_with_pool(
+        &row.seed,
+        &task,
+        GpConfig::production(),
+        Engine::Scalar,
+        Arc::clone(&pool),
+    )
+    .unwrap();
+
+    let owned_outcome = owned
+        .compute_standalone(&row.pubkey, &row.nonce, true)
+        .unwrap();
+    let shared_outcome = shared
+        .compute_standalone(&row.pubkey, &row.nonce, true)
+        .unwrap();
+
+    assert_eq!(owned_outcome.shift, row.shift);
+    assert_eq!(owned_outcome.error, row.error);
+    assert_eq!(shared_outcome.shift, row.shift);
+    assert_eq!(shared_outcome.error, row.error);
+    assert_eq!(owned_outcome.ann_digest, shared_outcome.ann_digest);
+    assert_eq!(owned_outcome.ann, shared_outcome.ann);
 }
 
 /// One ant chain: every node's `shift,error` and `childAnnHash` must match.

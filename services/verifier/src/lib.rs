@@ -5,13 +5,14 @@ pub mod live;
 pub mod verify;
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::{body::Bytes, extract::State, http::StatusCode, routing::post, Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use live::LiveRequest;
-use verify::{Failure, Service, Verdict, VerifyRequest};
+use verify::{Failure, Reason, Service, Status, Verdict, VerifyRequest};
 
 #[derive(Debug, Deserialize)]
 struct VerifyBody {
@@ -34,16 +35,31 @@ async fn verify_handler(
     State(service): State<Arc<Service>>,
     body: Bytes,
 ) -> (StatusCode, Json<Value>) {
+    let started = Instant::now();
     let body: VerifyBody = match serde_json::from_slice(&body) {
         Ok(body) => body,
-        Err(_) => return api_error(StatusCode::UNPROCESSABLE_ENTITY, "malformed_request"),
+        Err(_) => {
+            service
+                .metrics
+                .record(Status::Rejected(Reason::Schema), started.elapsed());
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                error_body("malformed_request"),
+            );
+        }
     };
+    let (status, payload, outcome) = dispatch(&service, body).await;
+    service.metrics.record(outcome, started.elapsed());
+    (status, payload)
+}
 
+async fn dispatch(service: &Arc<Service>, body: VerifyBody) -> (StatusCode, Json<Value>, Status) {
     if body.fixture.is_some() {
         if body.lease_id.is_some() || body.nonce_hex.is_some() {
-            return api_error(
+            return (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                "fixture and live fields are mutually exclusive",
+                error_body("fixture and live fields are mutually exclusive"),
+                Status::Rejected(Reason::Schema),
             );
         }
         let request = VerifyRequest {
@@ -52,34 +68,22 @@ async fn verify_handler(
             claimed_shift: body.claimed_shift,
             claimed_ann_hash: body.claimed_ann_hash,
         };
-        let service = Arc::clone(&service);
+        let service = Arc::clone(service);
         return match tokio::task::spawn_blocking(move || verify::verify(&service, &request)).await {
-            Ok(Ok(verdict)) => json_ok(verdict),
-            Ok(Err(Failure::NotConfigured)) => not_configured(),
-            Ok(Err(Failure::Rejected { reason, detail })) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "status": "rejected",
-                    "reason": reason.code(),
-                    "detail": detail,
-                })),
-            ),
-            Ok(Err(Failure::Internal(detail))) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
-                    "status": "rejected",
-                    "reason": "S_INTERNAL",
-                    "detail": detail,
-                })),
-            ),
-            Err(_) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "S_INTERNAL"),
+            Ok(Ok(verdict)) => {
+                let reason = verdict_reason(&verdict);
+                (StatusCode::OK, Json(to_json(verdict)), reason)
+            }
+            Ok(Err(failure)) => failure_response(failure),
+            Err(_) => internal_response("S_INTERNAL".to_owned()),
         };
     }
 
     let (Some(lease_id), Some(nonce_hex)) = (body.lease_id, body.nonce_hex) else {
-        return api_error(
+        return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            "body must contain fixture or lease_id + nonce_hex",
+            error_body("body must contain fixture or lease_id + nonce_hex"),
+            Status::Rejected(Reason::Schema),
         );
     };
     let request = LiveRequest {
@@ -89,48 +93,60 @@ async fn verify_handler(
         claimed_shift: body.claimed_shift,
         claimed_ann_hash: body.claimed_ann_hash,
     };
-    match live::verify(&service, &request).await {
-        Ok(verdict) => json_ok(verdict),
-        Err(Failure::NotConfigured) => not_configured(),
-        Err(Failure::Rejected { reason, detail }) => (
+    match live::verify(service, &request).await {
+        Ok(verdict) => {
+            let reason = verdict_reason(&verdict);
+            (StatusCode::OK, Json(to_json(verdict)), reason)
+        }
+        Err(failure) => failure_response(failure),
+    }
+}
+
+fn verdict_reason(verdict: &Verdict) -> Status {
+    if verdict.status == "accepted" {
+        return Status::Ok;
+    }
+    Status::Rejected(Reason::from_code(&verdict.reason).unwrap_or(Reason::Internal))
+}
+
+fn failure_response(failure: Failure) -> (StatusCode, Json<Value>, Status) {
+    match failure {
+        Failure::NotConfigured => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(to_json(Verdict::not_configured())),
+            Status::Rejected(Reason::NotConfigured),
+        ),
+        Failure::Rejected { reason, detail } => (
             StatusCode::BAD_REQUEST,
             Json(json!({
                 "status": "rejected",
                 "reason": reason.code(),
                 "detail": detail,
             })),
+            Status::Rejected(reason),
         ),
-        Err(Failure::Internal(detail)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({
-                "status": "rejected",
-                "reason": "S_INTERNAL",
-                "detail": detail,
-            })),
-        ),
+        Failure::Internal(detail) => internal_response(detail),
     }
 }
 
-fn json_ok(verdict: Verdict) -> (StatusCode, Json<Value>) {
-    (StatusCode::OK, Json(to_json(verdict)))
-}
-
-fn not_configured() -> (StatusCode, Json<Value>) {
+fn internal_response(detail: String) -> (StatusCode, Json<Value>, Status) {
     (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(to_json(Verdict::not_configured())),
-    )
-}
-
-fn api_error(status: StatusCode, detail: &'static str) -> (StatusCode, Json<Value>) {
-    (
-        status,
+        StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({
             "status": "rejected",
-            "reason": "S_SCHEMA",
+            "reason": "S_INTERNAL",
             "detail": detail,
         })),
+        Status::Rejected(Reason::Internal),
     )
+}
+
+fn error_body(detail: &'static str) -> Json<Value> {
+    Json(json!({
+        "status": "rejected",
+        "reason": "S_SCHEMA",
+        "detail": detail,
+    }))
 }
 
 fn to_json(verdict: Verdict) -> Value {

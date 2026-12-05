@@ -864,6 +864,166 @@ async fn parent_child_is_accepted_and_bad_parent_evidence_is_rejected() {
     assert_eq!(verdict.reason, "S_PARENT_NOT_BETTER");
 }
 
+/// A repeated candidate with identical trusted state is answered from the
+/// verified-replay cache: same verdict, one scorer replay.
+#[tokio::test]
+async fn duplicate_candidate_reuses_the_verified_replay() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    let seeded = seed(&pool).await;
+    let service = Service::new(fixtures(), Some(pool));
+    let exact = request(&seeded, Some(seeded.score), Some(seeded.ann_hash.clone()));
+
+    let first = live::verify(&service, &exact).await.expect("live verdict");
+    assert_eq!(first.status, "accepted", "{first:?}");
+    let second = live::verify(&service, &exact).await.expect("live verdict");
+    assert_eq!(second.status, "accepted", "{second:?}");
+    assert_eq!(
+        first.recomputed.as_ref().map(|value| value.error),
+        second.recomputed.as_ref().map(|value| value.error)
+    );
+    assert_eq!(
+        first
+            .recomputed
+            .as_ref()
+            .map(|value| value.child_ann_hash.clone()),
+        second
+            .recomputed
+            .as_ref()
+            .map(|value| value.child_ann_hash.clone())
+    );
+
+    let metrics = service.metrics.registry().render();
+    assert!(
+        metrics.contains("glyph_pool_verifier_replays_total 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("glyph_pool_verifier_cache_hits_total 1"),
+        "{metrics}"
+    );
+
+    // A different claim on the same candidate reuses the exact replay and is
+    // judged against it instead of walking again.
+    let wrong = live::verify(
+        &service,
+        &request(
+            &seeded,
+            Some(seeded.score.wrapping_add(1)),
+            Some(seeded.ann_hash.clone()),
+        ),
+    )
+    .await
+    .expect("live verdict");
+    assert_eq!(wrong.status, "rejected");
+    assert_eq!(wrong.reason, "S_CLAIM");
+    let metrics = service.metrics.registry().render();
+    assert!(
+        metrics.contains("glyph_pool_verifier_replays_total 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("glyph_pool_verifier_cache_hits_total 2"),
+        "{metrics}"
+    );
+}
+
+/// Claims no walk can produce are rejected before the scorer runs.
+#[tokio::test]
+async fn impossible_claim_is_rejected_before_replay() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    let seeded = seed(&pool).await;
+    let service = Service::new(fixtures(), Some(pool));
+
+    let impossible = LiveRequest {
+        lease_id: seeded.lease_id.clone(),
+        nonce_hex: seeded.nonce_hex.clone(),
+        // At shift 0 below the shift limit, an error at or under the advance
+        // threshold would have advanced the walk.
+        claimed_score: Some(0),
+        claimed_shift: Some(0),
+        claimed_ann_hash: Some(seeded.ann_hash.clone()),
+    };
+    let verdict = live::verify(&service, &impossible)
+        .await
+        .expect("live verdict");
+    assert_eq!(verdict.status, "rejected");
+    assert_eq!(verdict.reason, "S_CLAIM");
+    assert!(verdict.recomputed.is_none());
+
+    let metrics = service.metrics.registry().render();
+    assert!(
+        metrics.contains("glyph_pool_verifier_replays_total 0"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("glyph_pool_verifier_pre_replay_rejects_total 1"),
+        "{metrics}"
+    );
+
+    // A stale lease never reaches a replay either.
+    sqlx::query("UPDATE leases SET expires_at_tick = 0 WHERE lease_id = $1")
+        .bind(&seeded.lease_id)
+        .execute(service.database.as_ref().unwrap())
+        .await
+        .unwrap();
+    let stale = live::verify(
+        &service,
+        &request(&seeded, Some(seeded.score), Some(seeded.ann_hash.clone())),
+    )
+    .await;
+    assert!(matches!(
+        stale,
+        Err(glyph_pool_verifier::verify::Failure::NotConfigured)
+    ));
+    let metrics = service.metrics.registry().render();
+    assert!(
+        metrics.contains("glyph_pool_verifier_replays_total 0"),
+        "{metrics}"
+    );
+}
+
+/// The HTTP surface records per-reason request latency and counts.
+#[tokio::test]
+async fn http_records_reason_and_latency_metrics() {
+    let service = Service::new(fixtures(), None);
+    let malformed = post_raw(&service, "{").await;
+    assert_eq!(malformed.0, 422);
+    let fixture = post_json(
+        &service,
+        &json!({
+            "fixture": "production:0",
+            "claimed_score": 5258,
+            "claimed_shift": 0,
+        }),
+    )
+    .await;
+    assert_eq!(fixture.0, 200, "{fixture:?}");
+
+    let metrics = service.metrics.registry().render();
+    assert!(
+        metrics.contains("glyph_pool_verifier_reason_schema_total 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("glyph_pool_verifier_reason_ok_total 1"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("glyph_pool_verifier_reason_ok_micros_total"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("glyph_pool_verifier_requests_total 2"),
+        "{metrics}"
+    );
+}
+
 async fn post_json(service: &Service, body: &Value) -> (u16, Value) {
     post_raw(service, &body.to_string()).await
 }

@@ -6,9 +6,41 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
+use glyph_pool_common::{Counter, Metrics};
 use glyph_pool_scorer::{decode_hex32, is_canonical_nonce, Engine, GpConfig, Scorer};
 use serde::{Deserialize, Serialize};
+
+/// Number of stable rejection reasons; indexes the per-reason metric arrays.
+pub const REASON_COUNT: usize = 14;
+/// Metric slots: slot 0 is `ok`, the rest are [`Reason`] in index order.
+pub const STATUS_COUNT: usize = REASON_COUNT + 1;
+
+/// Verdict status used for per-outcome request metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Ok,
+    Rejected(Reason),
+}
+
+impl Status {
+    fn index(self) -> usize {
+        match self {
+            Self::Ok => 0,
+            Self::Rejected(reason) => reason.index() + 1,
+        }
+    }
+
+    fn labels() -> [&'static str; STATUS_COUNT] {
+        let mut labels = [""; STATUS_COUNT];
+        labels[0] = "ok";
+        for reason in Reason::ALL {
+            labels[reason.index() + 1] = reason.slug();
+        }
+        labels
+    }
+}
 
 /// Stable rejection reasons from the verifier decision table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -47,6 +79,69 @@ pub enum Reason {
 }
 
 impl Reason {
+    /// Every reason, in metric-index order.
+    pub const ALL: [Reason; REASON_COUNT] = [
+        Reason::Schema,
+        Reason::FixtureUnknown,
+        Reason::TaskData,
+        Reason::Nonce,
+        Reason::Ann,
+        Reason::NoScore,
+        Reason::Claim,
+        Reason::ParentUnknown,
+        Reason::ParentNotBetter,
+        Reason::ParentAtCap,
+        Reason::ParentStale,
+        Reason::BelowFloor,
+        Reason::NotConfigured,
+        Reason::Internal,
+    ];
+
+    /// Position in [`Reason::ALL`].
+    pub fn index(self) -> usize {
+        match self {
+            Self::Schema => 0,
+            Self::FixtureUnknown => 1,
+            Self::TaskData => 2,
+            Self::Nonce => 3,
+            Self::Ann => 4,
+            Self::NoScore => 5,
+            Self::Claim => 6,
+            Self::ParentUnknown => 7,
+            Self::ParentNotBetter => 8,
+            Self::ParentAtCap => 9,
+            Self::ParentStale => 10,
+            Self::BelowFloor => 11,
+            Self::NotConfigured => 12,
+            Self::Internal => 13,
+        }
+    }
+
+    /// Lowercase metric label (`s_claim` → `claim`).
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Schema => "schema",
+            Self::FixtureUnknown => "fixture_unknown",
+            Self::TaskData => "task_data",
+            Self::Nonce => "nonce",
+            Self::Ann => "ann",
+            Self::NoScore => "no_score",
+            Self::Claim => "claim",
+            Self::ParentUnknown => "parent_unknown",
+            Self::ParentNotBetter => "parent_not_better",
+            Self::ParentAtCap => "parent_at_cap",
+            Self::ParentStale => "parent_stale",
+            Self::BelowFloor => "below_floor",
+            Self::NotConfigured => "not_configured",
+            Self::Internal => "internal",
+        }
+    }
+
+    /// Inverse of [`Reason::code`] for verdicts built as strings.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|reason| reason.code() == code)
+    }
+
     pub fn code(self) -> &'static str {
         match self {
             Self::Schema => "S_SCHEMA",
@@ -99,6 +194,10 @@ pub struct Recomputed {
     pub error: u32,
     pub ann_digest: String,
     pub child_ann_hash: String,
+    /// Exact 34,816-byte ANN when the replay retained it; lets the submitter
+    /// make the accepted child extendable before the next tree poll.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub child_ann_hex: Option<String>,
 }
 
 fn admissible(rating: &Recomputed) -> bool {
@@ -116,20 +215,112 @@ pub struct Claimed {
     pub ann_hash: Option<String>,
 }
 
+/// Per-process verifier metrics: request counts and wall time bucketed by the
+/// verdict reason, plus replay and cache counters.
+#[derive(Clone)]
+pub struct VerifierMetrics {
+    registry: Metrics,
+    reason_count: Arc<[Counter]>,
+    reason_micros: Arc<[Counter]>,
+    requests: Counter,
+    replays: Counter,
+    replay_micros: Counter,
+    cache_hits: Counter,
+    cache_misses: Counter,
+    pre_rejects: Counter,
+}
+
+impl VerifierMetrics {
+    pub fn new(registry: Metrics) -> Self {
+        let mut reason_count = Vec::with_capacity(STATUS_COUNT);
+        let mut reason_micros = Vec::with_capacity(STATUS_COUNT);
+        for label in Status::labels() {
+            reason_count.push(registry.counter(&format!("verifier_reason_{label}_total")));
+            reason_micros.push(registry.counter(&format!("verifier_reason_{label}_micros_total")));
+        }
+        Self {
+            requests: registry.counter("verifier_requests_total"),
+            replays: registry.counter("verifier_replays_total"),
+            replay_micros: registry.counter("verifier_replay_micros_total"),
+            cache_hits: registry.counter("verifier_cache_hits_total"),
+            cache_misses: registry.counter("verifier_cache_misses_total"),
+            pre_rejects: registry.counter("verifier_pre_replay_rejects_total"),
+            reason_count: reason_count.into(),
+            reason_micros: reason_micros.into(),
+            registry,
+        }
+    }
+
+    /// The shared registry backing `/metrics`.
+    pub fn registry(&self) -> &Metrics {
+        &self.registry
+    }
+
+    /// Record one request outcome and its wall time.
+    pub fn record(&self, status: Status, elapsed: Duration) {
+        self.requests.inc();
+        let index = status.index();
+        self.reason_count[index].inc();
+        self.reason_micros[index].add(micros(elapsed));
+    }
+
+    /// Record one full scorer replay.
+    pub fn record_replay(&self, elapsed: Duration) {
+        self.replays.inc();
+        self.replay_micros.add(micros(elapsed));
+    }
+
+    pub fn record_cache_hit(&self) {
+        self.cache_hits.inc();
+    }
+
+    pub fn record_cache_miss(&self) {
+        self.cache_misses.inc();
+    }
+
+    pub fn record_pre_reject(&self) {
+        self.pre_rejects.inc();
+    }
+}
+
+fn micros(elapsed: Duration) -> u64 {
+    elapsed.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
 #[derive(Clone)]
 pub struct Service {
     pub fixtures: Arc<PathBuf>,
     /// Indexed state for live root-child replay. `None` keeps the service
     /// fixture-only and every live request returns `not_configured`.
     pub database: Option<sqlx::PgPool>,
+    pub metrics: VerifierMetrics,
+    /// Verified-replay cache, epoch pool cache and replay concurrency limit.
+    pub live: Arc<crate::live::LiveState>,
 }
 
 impl Service {
     pub fn new(fixtures: PathBuf, database: Option<sqlx::PgPool>) -> Self {
+        Self::with_metrics(fixtures, database, Metrics::new("verifier"))
+    }
+
+    /// Construct a service whose counters land in the process registry served
+    /// by `/metrics`.
+    pub fn with_metrics(
+        fixtures: PathBuf,
+        database: Option<sqlx::PgPool>,
+        registry: Metrics,
+    ) -> Self {
         Self {
             fixtures: Arc::new(fixtures),
             database,
+            metrics: VerifierMetrics::new(registry),
+            live: Arc::new(crate::live::LiveState::new()),
         }
+    }
+
+    /// The process-wide epoch RNG pool for `seed`, built once per epoch.
+    pub fn epoch_pool(&self, seed: &[u8; 32]) -> Arc<Vec<u8>> {
+        self.live.epoch_pool(seed)
     }
 }
 
@@ -254,7 +445,7 @@ pub fn verify(service: &Service, request: &VerifyRequest) -> Result<Verdict, Fai
                 reason: Reason::Schema,
                 detail: "depth must be an integer",
             })?;
-            ant_node(data_dir, chain, depth, &task)?
+            ant_node(service, data_dir, chain, depth, &task)?
         }
         _ => {
             return Err(Failure::Rejected {
@@ -278,8 +469,14 @@ pub fn verify(service: &Service, request: &VerifyRequest) -> Result<Verdict, Fai
         ));
     }
 
-    let mut scorer = Scorer::new(&replay.seed, &task, GpConfig::production(), Engine::Scalar)
-        .map_err(Failure::Internal)?;
+    let mut scorer = Scorer::new_with_pool(
+        &replay.seed,
+        &task,
+        GpConfig::production(),
+        Engine::Scalar,
+        service.epoch_pool(&replay.seed),
+    )
+    .map_err(Failure::Internal)?;
 
     let outcome = match &replay.parent {
         None => scorer
@@ -310,6 +507,7 @@ pub fn verify(service: &Service, request: &VerifyRequest) -> Result<Verdict, Fai
         error: outcome.error,
         ann_digest: hex(&outcome.ann_digest),
         child_ann_hash: ann_hash.clone(),
+        child_ann_hex: outcome.ann.as_deref().map(hex),
     };
 
     if !outcome.valid {
@@ -409,7 +607,13 @@ fn production_row(dir: &Path, row: usize) -> Result<Replay, Failure> {
     })
 }
 
-fn ant_node(dir: &Path, chain: u32, depth: u32, task: &[u8]) -> Result<Replay, Failure> {
+fn ant_node(
+    service: &Service,
+    dir: &Path,
+    chain: u32,
+    depth: u32,
+    task: &[u8],
+) -> Result<Replay, Failure> {
     let text = std::fs::read_to_string(dir.join("gt_ant_production.csv")).map_err(|_| {
         Failure::Rejected {
             reason: Reason::TaskData,
@@ -450,8 +654,14 @@ fn ant_node(dir: &Path, chain: u32, depth: u32, task: &[u8]) -> Result<Replay, F
             detail: "chain depth does not exist",
         })?;
     let seed = target.4;
-    let mut scorer = Scorer::new(&seed, task, GpConfig::production(), Engine::Scalar)
-        .map_err(Failure::Internal)?;
+    let mut scorer = Scorer::new_with_pool(
+        &seed,
+        task,
+        GpConfig::production(),
+        Engine::Scalar,
+        service.epoch_pool(&seed),
+    )
+    .map_err(Failure::Internal)?;
     let (mut parent_ann, _) = scorer.derive_root(&target.1, true);
     let mut parent_shift = 0u32;
     for node in &nodes {

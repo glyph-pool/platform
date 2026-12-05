@@ -30,6 +30,15 @@ provider layout: `uint16[P*3]` wiring, `uint8[P]` start state,
 ant result returns the full 32-byte ANN digest (and the first 32 bits as
 `childAnnHash`).
 
+### Shared epoch pool
+
+`build_pool(&seed)` returns the 536 MB per-epoch RNG pool.
+`Scorer::new_targets_with_pool` / `Scorer::new_with_pool` bind it read-only instead
+of rebuilding and owning a private copy, so a verifier can serve many candidates
+per epoch without a per-request pool build or a per-request 536 MB allocation.
+Results are byte-identical to an owned pool (covered by
+`tests/golden.rs::shared_epoch_pool_replays_a_golden_row_identically`).
+
 ## Golden vectors (`scorer-vectors`)
 
 Vectors are the provider's own files, committed under `tests/data/`:
