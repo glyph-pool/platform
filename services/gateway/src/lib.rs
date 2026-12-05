@@ -1954,6 +1954,7 @@ mod verdict_tests {
                 shift_limit: 68,
                 parent_ann: None,
                 parent_shift: None,
+                parent_score: None,
                 search_plan: None,
             })),
         }
