@@ -69,6 +69,7 @@ pub struct SchedulerConfig {
     pub nonce_k: Option<u8>,
     pub randomize_nonce: bool,
     pub safe_line: Option<i64>,
+    pub safe_line_margin: i64,
     pub focus_size: usize,
     pub seed_best_nonce: bool,
     pub lease_ttl_ticks: i64,
@@ -138,6 +139,13 @@ impl SchedulerConfig {
             .filter(|value| !value.is_empty())
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|value| *value > 0);
+        let safe_line_margin = env::var("SCHEDULER_SAFE_LINE_MARGIN")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(196)
+            .clamp(0, 10_000);
         let focus_size = env::var("SCHEDULER_FOCUS_SIZE")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -177,6 +185,7 @@ impl SchedulerConfig {
             nonce_k,
             randomize_nonce,
             safe_line,
+            safe_line_margin,
             focus_size,
             seed_best_nonce,
             lease_ttl_ticks,
@@ -199,6 +208,7 @@ pub struct SchedulerState {
     nonce_k: Option<u8>,
     randomize_nonce: bool,
     safe_line: Option<i64>,
+    safe_line_margin: i64,
     focus_size: usize,
     seed_best_nonce: bool,
     lease_ttl_ticks: i64,
@@ -230,6 +240,7 @@ impl SchedulerState {
             nonce_k: None,
             randomize_nonce: false,
             safe_line: None,
+            safe_line_margin: 196,
             focus_size: 0,
             seed_best_nonce: false,
             lease_ttl_ticks: LEASE_TTL_TICKS,
@@ -269,10 +280,12 @@ impl SchedulerState {
     pub fn with_focus(
         mut self,
         safe_line: Option<i64>,
+        safe_line_margin: i64,
         focus_size: usize,
         seed_best_nonce: bool,
     ) -> Self {
         self.safe_line = safe_line;
+        self.safe_line_margin = safe_line_margin.clamp(0, 10_000);
         self.focus_size = focus_size.clamp(0, 225);
         self.seed_best_nonce = seed_best_nonce;
         self
@@ -692,10 +705,11 @@ fn is_unique_violation(error: &sqlx::Error) -> bool {
 /// Pick the closest-to-cutoff identities that are still above the safe line.
 /// When every selected identity is below it, the next grant moves the focus
 /// forward automatically; no operator CSV is required.
-async fn load_focus(state: &SchedulerState, epoch: i64) -> Result<Vec<String>, GrantError> {
-    let Some(safe_line) = state.safe_line else {
-        return Ok(Vec::new());
-    };
+async fn load_focus(
+    state: &SchedulerState,
+    epoch: i64,
+    safe_line: i64,
+) -> Result<Vec<String>, GrantError> {
     if state.focus_size == 0 {
         return Ok(Vec::new());
     }
@@ -746,7 +760,12 @@ async fn select_lease(
     // One monotonic counter drives both the exploration share and the nonce
     // offset, so a restart restarts the deterministic sequence.
     let ordinal = state.counter.fetch_add(1, Ordering::Relaxed);
-    let focus = load_focus(state, context.epoch).await?;
+    let safe_line = state.safe_line.unwrap_or_else(|| {
+        context
+            .advance_threshold
+            .saturating_add(state.safe_line_margin)
+    });
+    let focus = load_focus(state, context.epoch, safe_line).await?;
     let seat = load_identity(
         state,
         context.epoch,

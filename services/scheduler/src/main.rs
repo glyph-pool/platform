@@ -19,7 +19,12 @@ async fn main() -> anyhow::Result<()> {
     let state = SchedulerState::new(pool, config.token, config.staleness, &metrics)
         .with_nonce_count(config.nonce_count)
         .with_nonce_profile(config.nonce_l, config.nonce_k, config.randomize_nonce)
-        .with_focus(config.safe_line, config.focus_size, config.seed_best_nonce)
+        .with_focus(
+            config.safe_line,
+            config.safe_line_margin,
+            config.focus_size,
+            config.seed_best_nonce,
+        )
         .with_lease_ttl_ticks(config.lease_ttl_ticks)
         .with_seat_policy(
             config.seat_mode,
