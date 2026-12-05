@@ -8,7 +8,10 @@ use sqlx::postgres::PgPoolOptions;
 async fn main() -> anyhow::Result<()> {
     let service = service_name("gateway");
     let metrics = Metrics::new(&service);
-    let mut state = GatewayState::new(metrics.clone());
+    let demo_leases = std::env::var("ALLOW_DEMO_LEASES")
+        .map(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes"))
+        .unwrap_or(false);
+    let mut state = GatewayState::new(metrics.clone()).with_demo_leases(demo_leases);
 
     if let Ok(database_url) = std::env::var("DATABASE_URL") {
         if !database_url.trim().is_empty() {

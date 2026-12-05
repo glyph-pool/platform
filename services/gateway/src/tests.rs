@@ -617,3 +617,18 @@ mod database {
         assert_eq!(summary["seats"]["known"], false);
     }
 }
+
+#[tokio::test]
+async fn demo_leases_can_be_disabled() {
+    let app = router(GatewayState::new(Metrics::new("gateway")).with_demo_leases(false));
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/leases:pull",
+        None,
+        Some(json!({"worker_id": "w_000001", "max_leases": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body.unwrap()["error"], "leases_not_configured");
+}

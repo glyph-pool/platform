@@ -50,6 +50,7 @@ const MAX_NAME_CHARS: usize = 128;
 pub struct GatewayState {
     inner: Arc<RwLock<Inner>>,
     database: Option<DatabaseView>,
+    demo_leases: bool,
     workers_registered: Counter,
     leases_pulled: Counter,
     candidates_accepted: Counter,
@@ -93,6 +94,7 @@ impl GatewayState {
     pub fn new(metrics: Metrics) -> Self {
         Self {
             database: None,
+            demo_leases: true,
             inner: Arc::new(RwLock::new(Inner {
                 epoch: DEFAULT_EPOCH,
                 tick: 0,
@@ -109,6 +111,13 @@ impl GatewayState {
             candidates_accepted: metrics.counter("candidates_accepted"),
             candidates_rejected: metrics.counter("candidates_rejected"),
         }
+    }
+
+    /// Enable or disable the in-memory demo lease path. Production defaults to
+    /// disabled until the DB-backed scheduler exists; tests opt in explicitly.
+    pub fn with_demo_leases(mut self, enabled: bool) -> Self {
+        self.demo_leases = enabled;
+        self
     }
 
     /// Attach the live index. Without a database (or when a query fails) the
@@ -234,6 +243,9 @@ async fn pull_lease(
     headers: HeaderMap,
     Json(payload): Json<LeasePullRequest>,
 ) -> Response {
+    if !state.demo_leases {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "leases_not_configured");
+    }
     let worker_id = match authenticate(&state, &headers) {
         Ok(worker_id) => worker_id,
         Err(response) => return response,
