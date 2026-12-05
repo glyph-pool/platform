@@ -4,20 +4,22 @@ Rust workspace for the Glyph Pool control plane: a gateway plus the service
 skeletons that will grow into scheduling, verification, indexing, submission,
 accounting, payouts and governance.
 
-This is a scaffold. The gateway implements the public contract against
-**in-memory state**; the other services expose health endpoints and a single
-placeholder route. Nothing here performs verification, submission or payouts,
-and no database or upstream network call is made.
+The gateway still implements the worker/lease demo against **in-memory state**,
+but the indexer is real: it polls a read-only upstream provider, persists the
+epoch context, hosted assignments, tenant float and anchors/task data in
+Postgres, and the gateway reports `mode: "live"` from that snapshot when it is
+fresh. Verification, submission and payouts remain placeholders.
 
 ## Layout
 
 ```
 crates/common       HTTP runtime: tracing, graceful shutdown, /healthz, /readyz, /metrics
+crates/provider     typed read-only provider client (no submit/claim/release)
 crates/protocol     serde types for the gateway contract (unit tested)
 services/gateway    worker registration, leases, candidate intake, pool summary
 services/scheduler  GET  /v1/scheduler/status
 services/verifier   POST /v1/verify              -> 501 not_implemented
-services/indexer    GET  /v1/indexer/status
+services/indexer    live provider indexer: GET /v1/indexer/status
 services/submitter  GET  /v1/submitter/status
 services/accounting GET  /v1/accounting/summary
 services/payout     GET  /v1/payout/status
@@ -35,7 +37,7 @@ All services expose:
 | Endpoint   | Response |
 |------------|----------|
 | `GET /healthz` | `200 {"status":"ok","service":"...","version":"0.1.0"}` |
-| `GET /readyz`  | `200 {"status":"ready",...}` once listening, `503` while starting |
+| `GET /readyz`  | `200 {"status":"ready",...}` once listening, `503` while starting. The indexer starts unready and flips only after a complete provider snapshot |
 | `GET /metrics` | Prometheus text format |
 
 Environment:
@@ -43,6 +45,25 @@ Environment:
 - `PORT` — listen port, default `8080`
 - `RUST_LOG` — tracing filter, default `info`
 - `SERVICE_NAME` — overrides the service label (defaults per binary)
+- `DATABASE_URL` — Postgres URL. The indexer requires it; the gateway uses it
+  for the live pool summary and stays on the demo path when it is absent or
+  unreachable.
+- `PROVIDER_BASE_URL` — upstream provider base URL, required by the indexer.
+- `PROVIDER_TOKEN` — bearer token, required for authenticated provider reads.
+  It is held in a redacted wrapper: never logged, serialized or stored in
+  Postgres.
+- `PROVIDER_TIMEOUT_SECS` — per-request timeout, default `10`.
+- `PROVIDER_CONNECT_TIMEOUT_SECS` — connect timeout, default `5`.
+- `PROVIDER_MAX_RETRIES` — retries for idempotent GETs, default `2`.
+- `INDEXER_INTERVAL_SECS` — poll period, default `30`.
+- `INDEXER_STALENESS_SECS` — age after which the indexer's status is `stale`
+  and `/readyz` goes back to `503`, default `180` (or three poll intervals,
+  whichever is larger).
+- `INDEXER_ROOT_SAMPLE` — identities whose root ANN is fetched per poll,
+  default `10`; `0` means all. Full coverage is possible at the cost of one
+  read per identity.
+- `GATEWAY_STALENESS_SECS` — age after which the gateway summary falls back to
+  `demo`, default `180`.
 
 ## Run locally
 
@@ -83,6 +104,76 @@ ownership mismatches return `401`/`403`.
 The lease response is `{"lease":{...}}`; `204` is reserved for no work, which
 the scaffold never emits.
 
+## Provider indexer
+
+The indexer polls context, pool assignments and tenant every
+`INDEXER_INTERVAL_SECS`, then (when the context is complete) an anchor and its
+task data. It performs only the documented read endpoints; the client has no
+submit, claim or release method, and the only POST it can issue is the
+documented read-only batch solution lookup. Conditional context reads send the
+last ETag and accept `304`. Raw JSON is preserved in `jsonb` columns and task
+data also records a SHA-256 of the raw payload. Every feed keeps the exact
+response bytes (`raw_bytes`) and their SHA-256 next to the parsed `jsonb`; a
+`304` leaves the stored bytes untouched while still counting as a successful
+poll and refreshing `last_success_at`. Status carries the latest
+`anchor_tick` and `seats_known` (`qualifiedIndexed` makes the qualified count
+trustworthy) alongside the epoch context; `last_error` is a stable sanitized
+code, never provider prose.
+
+The indexer also fetches the prediction identity projection (so
+`pool_assignments.next_epoch_position` is populated when the provider reports
+it) and a bounded sample of root ANNs into `provider_roots` (decoded
+`ann_sha256`, exact `raw_bytes`, and `raw_sha256`).
+
+The schema also reserves trusted read-only tables for server-side verifier
+binding: `tree_nodes` (identity, self tick/index, parent ref, anchor, depth,
+score, shift, nonce), `parent_anns` and `solution_receipts`, all keyed by epoch
+and holding the raw provider payload plus its SHA-256. The client already
+exposes the tree and parent ANN read methods; a dedicated tree-storage loop is
+still to be added. **Verifier dependency:** the verifier must load epoch
+context, task snapshot, anchor, nonce rules, population threshold and its
+parent/tree record from these indexed tables by epoch/candidate/lease/parent
+reference and check hashes before replaying; it must never trust a candidate
+body for those values.
+
+`GET /v1/indexer/status` (indexer service) returns epoch, tick, initial tick,
+thresholds, freshness window, assignment/live/should-mine/qualified counts,
+tenant float, `last_success_at`, `stale`, `ready`, a sanitized `last_error` and
+`source`. Readiness is false until epoch, tick, initial tick, thresholds and
+digests are non-zero/complete and the assignment feed for that epoch has been
+persisted. `401` triggers a slow backoff instead of polling spam.
+
+`/metrics` exports `glyph_pool_indexer_*` counters (polls, fetches, 304s, 401s,
+DB errors) and gauges (epoch, tick, assignment counts, tenant float, stale,
+ready).
+
+The gateway does **not** proxy the indexer status endpoint; it lives on the
+indexer service at the same path.
+
+## Live pool summary
+
+`GET /v1/pool/summary` has three modes:
+
+- `live` — the latest indexed epoch was persisted within
+  `GATEWAY_STALENESS_SECS`.
+- `stale` — the index exists but is older than that window. The last-good
+  epoch, tick, seats and timestamps are served with `stale: true`,
+  `last_success_at` and `age_secs`; it never regresses to epoch 228.
+- `demo` — no indexed snapshot has ever been persisted, or the database is
+  unreachable. Only this mode serves the in-memory demo snapshot.
+
+`seats.active` is the indexed `qualified=true` count and is **null/unknown**
+unless `qualifiedIndexed=true` and the context and assignment epochs agree
+(`seats.known`). A real zero is reported as `0`; an unindexed seat list is not.
+`seats.target` stays `225` and fees stay `1.2`/`6.0`.
+
+`workers_online`, `leases_active` and `candidates_verified` are demo counters
+backed by the gateway's `RwLock`. To avoid labelling demo activity as live,
+live/stale summaries report `0` with `counters_source: "not_indexed"` until
+worker/lease/candidate accounting is persisted and counted from Postgres;
+demo summaries use `counters_source: "in_memory_demo"`. Counters are never
+mixed across modes.
+
 ## Demo-only behaviour
 
 - State lives in a `RwLock`; it resets on restart and is not shared between
@@ -91,7 +182,8 @@ the scaffold never emits.
   memory so the demo works without persistence. Production must store only a
   hash, as `migrations/0001_init.sql` assumes.
 - Epoch, tick, identity, task hash, lease expiry and fees are fixed scaffold
-  values; `seats.active` is always `0`.
+  values. `seats.active` is `0` in demo mode and comes from the index in live
+  mode.
 - CORS is fully permissive for the web app.
 - No candidate is verified and nothing is submitted upstream. `POST /v1/verify`
   returns `501`; bpp9000 replay verification is the next implementation step.
@@ -99,14 +191,20 @@ the scaffold never emits.
 ## Store schema
 
 `migrations/0001_init.sql` defines workers, leases, candidates, epochs, shares,
-ledger entries, payouts, proposals and votes. Apply with:
+ledger entries, payouts, proposals and votes. `migrations/0002_live_index.sql`
+adds the read-only index: `identities`, `epoch_contexts`, `pool_snapshots`,
+`pool_assignments`, `tenants`, `anchors`, `task_data`, `provider_roots`,
+`prediction_identities`, `tree_nodes`, `parent_anns`, `solution_receipts` and
+the single-row `indexer_state` cursor/status. All feeds store exact raw bytes
+and a SHA-256; `last_error` is a stable code. Apply with:
 
 ```sh
 DATABASE_URL=postgres://... ./migrate.sh
 ```
 
 `migrate.sh` records applied files in `schema_migrations` and applies each file
-in a transaction. The scaffold binaries do not connect to Postgres yet.
+in a transaction. The indexer and the gateway's live summary use these tables;
+the worker demo path still does not.
 
 ## Docker
 
@@ -129,6 +227,11 @@ make test     # cargo test --workspace
 make check
 ```
 
+CI starts Postgres, applies migrations, then runs formatting, clippy and the
+full test suite (DB-backed indexer writes and gateway live/demo selection
+included). Locally, set `DATABASE_URL` (or `TEST_DATABASE_URL`) to a disposable
+database to run the DB tests; they skip cleanly when neither is set.
+
 CI runs formatting, clippy and tests on every push and pull request. On `main`
 it also builds and pushes `ghcr.io/glyph-pool/platform:latest` and
 `:${sha}`, then deploys over SSH by running
@@ -137,8 +240,9 @@ to GHCR with the workflow token via stdin.
 
 ## Production gaps
 
-- Durable storage and repository layer; migrations are not wired to the
-  services.
+- Durable storage for workers, leases and candidates so live mode can report
+  them; the index tables are already persisted.
+- DB-backed worker/lease/candidate accounting in the live summary.
 - Hashed worker tokens, token rotation/revocation, rate limiting and audit.
 - Real epoch/tick/seat accounting and on-chain identity validation.
 - bpp9000 replay verification and candidate scoring.

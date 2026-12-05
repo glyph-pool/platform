@@ -3,8 +3,11 @@ info:
   title: Glyph Pool Gateway API
   version: 0.1.0
   description: |
-    Scaffold gateway contract. All state is in-memory and resets on restart;
-    worker tokens are stored in plaintext for the demo only.
+    Gateway contract. Worker/lease state is in-memory and resets on restart;
+    worker tokens are stored in plaintext for the demo only. The pool summary
+    switches to `mode: live` only when the provider indexer has a fresh
+    persisted snapshot; the indexer status endpoint lives on the indexer
+    service (same path, separate port).
 servers:
   - url: http://localhost:8080
     description: Local gateway
@@ -14,6 +17,7 @@ tags:
   - name: candidates
   - name: pool
   - name: governance
+  - name: indexer
   - name: ops
 paths:
   /healthz:
@@ -142,6 +146,22 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PoolSummary'
+  /v1/indexer/status:
+    get:
+      tags: [indexer]
+      operationId: getIndexerStatus
+      summary: Live provider indexer status (served by the indexer service)
+      description: |
+        Served by the indexer binary, not the gateway. Reports the last
+        persisted read-only provider snapshot. `ready` is false until a
+        complete context and assignment set has been indexed and fresh.
+      responses:
+        '200':
+          description: Indexer snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IndexerStatus'
   /v1/governance/proposals:
     get:
       tags: [governance]
@@ -339,8 +359,32 @@ components:
       properties:
         mode:
           type: string
-          enum: [demo]
-          description: "demo until the indexer feeds real epoch state."
+          enum: [demo, live, stale]
+          description: |
+            `live` while the latest indexed epoch is inside
+            `GATEWAY_STALENESS_SECS`; `stale` serves that last-good snapshot
+            once it is older; `demo` only when no indexed snapshot has ever
+            been persisted (or the database is unreachable). Never a 5xx.
+        stale:
+          type: boolean
+          description: True when mode is `stale`; the snapshot is last-good.
+        last_success_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: RFC3339 time of the indexed snapshot, when one exists.
+        age_secs:
+          type: integer
+          format: int64
+          nullable: true
+          description: Age of the indexed snapshot in seconds.
+        counters_source:
+          type: string
+          enum: [in_memory_demo, not_indexed]
+          description: |
+            Provenance of `workers_online`/`leases_active`/
+            `candidates_verified`. `in_memory_demo` only in demo mode;
+            live/stale summaries use `not_indexed` and report 0.
         epoch:
           type: integer
           format: int64
@@ -352,16 +396,112 @@ components:
         workers_online:
           type: integer
           format: int64
+          description: |
+            Demo mode: in-memory workers. Live mode: 0 until worker accounting
+            is DB-backed; demo counters are never mixed into a live summary.
         leases_active:
           type: integer
           format: int64
+          description: |
+            Demo mode: in-memory unexpired leases. Live mode: 0 until lease
+            accounting is DB-backed.
         candidates_verified:
           type: integer
           format: int64
+          description: |
+            Demo mode: in-memory accepted candidates. Live mode: 0 until
+            candidate accounting is DB-backed.
         seats:
           $ref: '#/components/schemas/Seats'
         fees:
           $ref: '#/components/schemas/Fees'
+    IndexerStatus:
+      type: object
+      required:
+        - epoch
+        - tick
+        - initial_tick
+        - threshold
+        - advance_threshold
+        - population_threshold
+        - freshness_window
+        - assignments
+        - live
+        - should_mine_for
+        - qualified
+        - qualified_indexed
+        - tenant_float
+        - last_success_at
+        - stale
+        - ready
+        - last_error
+        - source
+      properties:
+        epoch:
+          type: integer
+          format: int64
+        tick:
+          type: integer
+          format: int64
+        initial_tick:
+          type: integer
+          format: int64
+        anchor_tick:
+          type: integer
+          format: int64
+          nullable: true
+          description: Tick of the freshest indexed anchor, when one was stored.
+        threshold:
+          type: integer
+          format: int64
+        advance_threshold:
+          type: integer
+          format: int64
+        population_threshold:
+          type: integer
+          format: int64
+        freshness_window:
+          type: integer
+          format: int64
+        assignments:
+          type: integer
+          format: int64
+        live:
+          type: integer
+          format: int64
+        should_mine_for:
+          type: integer
+          format: int64
+        qualified:
+          type: integer
+          format: int64
+        qualified_indexed:
+          type: boolean
+        seats_known:
+          type: boolean
+          description: True when `qualifiedIndexed` makes the qualified count trustworthy.
+        tenant_float:
+          type: integer
+          format: int64
+          nullable: true
+        last_success_at:
+          type: string
+          format: date-time
+          nullable: true
+        stale:
+          type: boolean
+        ready:
+          type: boolean
+        last_error:
+          type: string
+          nullable: true
+          description: |
+            Stable sanitized code such as `provider_unauthorized`,
+            `provider_transport`, `provider_malformed_json` or
+            `database_error`. Never prose and never the provider token.
+        source:
+          type: string
+          example: provider
     Seats:
       type: object
       required: [target, active]
@@ -373,7 +513,17 @@ components:
         active:
           type: integer
           format: int64
-          example: 0
+          nullable: true
+          description: |
+            Indexed assignments with `qualified=true` for the live epoch.
+            `null` when unknown (no snapshot, or `qualifiedIndexed` is false,
+            or the context and assignment epochs disagree). Never fabricated
+            as 0.
+        known:
+          type: boolean
+          description: |
+            True only when `qualifiedIndexed=true` and the assignment epoch
+            matches the context epoch.
     Fees:
       type: object
       required: [pool_percent, provider_percent]
