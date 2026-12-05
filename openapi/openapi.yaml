@@ -1,6 +1,6 @@
 openapi: 3.0.3
 info:
-  title: AbyssPool Gateway API
+  title: Glyph Pool Gateway API
   version: 0.1.0
   description: |
     Scaffold gateway contract. All state is in-memory and resets on restart;
@@ -328,6 +328,7 @@ components:
     PoolSummary:
       type: object
       required:
+        - mode
         - epoch
         - tick
         - workers_online
@@ -336,6 +337,10 @@ components:
         - seats
         - fees
       properties:
+        mode:
+          type: string
+          enum: [demo]
+          description: "demo until the indexer feeds real epoch state."
         epoch:
           type: integer
           format: int64
