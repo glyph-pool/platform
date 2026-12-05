@@ -26,6 +26,7 @@ RUN apt-get update \
 
 COPY --from=builder /out/ /app/
 COPY migrations /app/migrations
+COPY crates/scorer/tests/data /app/crates/scorer/tests/data
 COPY migrate.sh /app/migrate.sh
 RUN chmod 0755 /app/migrate.sh
 
