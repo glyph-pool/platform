@@ -420,6 +420,10 @@ mod database {
             .execute(&pool)
             .await
             .ok()?;
+        sqlx::raw_sql(include_str!("../../../migrations/0010_lease_singleton.sql"))
+            .execute(&pool)
+            .await
+            .ok()?;
         admin.close().await;
         Some(pool)
     }
