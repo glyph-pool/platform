@@ -1,4 +1,4 @@
--- AbyssPool control-plane schema. Application identifiers only; no secrets here.
+-- Glyph Pool control-plane schema. Application identifiers only; no secrets here.
 
 CREATE TABLE IF NOT EXISTS workers (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),

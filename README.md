@@ -1,6 +1,6 @@
-# AbyssPool Platform
+# Glyph Pool Platform
 
-Rust workspace for the AbyssPool control plane: a gateway plus the service
+Rust workspace for the Glyph Pool control plane: a gateway plus the service
 skeletons that will grow into scheduling, verification, indexing, submission,
 accounting, payouts and governance.
 
@@ -111,12 +111,12 @@ in a transaction. The scaffold binaries do not connect to Postgres yet.
 ## Docker
 
 ```sh
-docker build -t abysspool/platform .
-docker run --rm -p 8080:8080 abysspool/platform
+docker build -t glyph-pool/platform .
+docker run --rm -p 8080:8080 glyph-pool/platform
 ```
 
 The image builds all binaries with `cargo build --release --locked`, runs as
-the non-root `abyss` user, and places all eight binaries in `/app/` (default
+the non-root `glyph` user, and places all eight binaries in `/app/` (default
 command `/app/gateway`). It includes `ca-certificates`, `postgresql-client`,
 `/app/migrations` and `/app/migrate.sh`.
 
@@ -130,9 +130,9 @@ make check
 ```
 
 CI runs formatting, clippy and tests on every push and pull request. On `main`
-it also builds and pushes `ghcr.io/abysspool/platform:latest` and
+it also builds and pushes `ghcr.io/glyph-pool/platform:latest` and
 `:${sha}`, then deploys over SSH by running
-`./scripts/deploy.sh platform ${sha}` in `/opt/abysspool/app` after logging in
+`./scripts/deploy.sh platform ${sha}` in `/opt/glyph-pool/app` after logging in
 to GHCR with the workflow token via stdin.
 
 ## Production gaps

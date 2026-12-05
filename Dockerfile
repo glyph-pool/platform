@@ -21,8 +21,8 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates postgresql-client \
     && rm -rf /var/lib/apt/lists/* \
-    && groupadd --system abyss \
-    && useradd --system --gid abyss --uid 10001 --home-dir /app abyss
+    && groupadd --system glyph \
+    && useradd --system --gid glyph --uid 10001 --home-dir /app glyph
 
 COPY --from=builder /out/ /app/
 COPY migrations /app/migrations
@@ -30,7 +30,7 @@ COPY migrate.sh /app/migrate.sh
 RUN chmod 0755 /app/migrate.sh
 
 WORKDIR /app
-USER abyss
+USER glyph
 
 ENV PORT=8080
 EXPOSE 8080
