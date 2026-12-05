@@ -2,6 +2,10 @@ FROM rust:1.100-slim-bookworm AS builder
 
 WORKDIR /src
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends g++ \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY services ./services
