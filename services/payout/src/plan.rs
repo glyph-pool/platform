@@ -89,6 +89,13 @@ pub async fn plan_epoch(
     if cycle_status.as_deref() != Some("closed") {
         return Err(PayoutError::Conflict("epoch_not_closed"));
     }
+    // A closed cycle is necessary but not sufficient: the receipt observations
+    // must be final and the received revenue must cover the operations cost
+    // and the ledger liability. Anything else fails closed before an intent is
+    // written.
+    crate::funding::load_tx(&mut tx, epoch)
+        .await?
+        .require_funded()?;
 
     let rows = sqlx::query(
         "SELECT p.account,

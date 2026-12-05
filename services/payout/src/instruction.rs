@@ -113,7 +113,7 @@ pub fn build_instruction(
     }
 }
 
-async fn current_tick(tx: &mut Transaction<'_, Postgres>) -> Result<i64, PayoutError> {
+pub(crate) async fn current_tick(tx: &mut Transaction<'_, Postgres>) -> Result<i64, PayoutError> {
     let tick: Option<i64> = sqlx::query_scalar(
         "SELECT COALESCE(
              (SELECT tick FROM indexer_state WHERE singleton),
@@ -148,6 +148,16 @@ pub async fn issue_instruction(pool: &PgPool, intent_id: Uuid) -> Result<Instruc
             Ok(instruction)
         }
         "approved" => {
+            match crate::funding::load_tx(&mut tx, intent.epoch)
+                .await
+                .and_then(|funding| funding.require_funded())
+            {
+                Ok(()) => {}
+                Err(error) => {
+                    tx.rollback().await?;
+                    return Err(error);
+                }
+            }
             let worker_id = if intent.worker_code.trim().is_empty() {
                 intent
                     .worker_id

@@ -231,6 +231,17 @@ pub async fn approve(
         }
     }
 
+    match crate::funding::load_tx(&mut tx, intent.epoch)
+        .await
+        .and_then(|funding| funding.require_funded())
+    {
+        Ok(()) => {}
+        Err(error) => {
+            tx.rollback().await?;
+            return Err(error);
+        }
+    }
+
     let inserted = sqlx::query(
         "INSERT INTO payout_approvals (
             intent_id, approver, approver_account_id, approver_label

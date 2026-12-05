@@ -9,23 +9,36 @@
 //! Flow:
 //! - `POST /v1/payout/plan` reads the closed epoch's `L:MINER:UNPAID:*`
 //!   liability postings and creates one `payout_intents` row per worker, using
-//!   only the trusted `payout_recipients` mapping.
+//!   only the trusted `payout_recipients` mapping. The epoch must be closed,
+//!   its revenue observations final/attested after the donation table, and the
+//!   received revenue must cover the provider + pool operations cost and the
+//!   ledger liability; any shortfall fails closed.
+//! - `POST /v1/payout/batch` groups approved/instruction-ready intents into
+//!   deterministic 25-recipient unsigned batch instructions and reports the
+//!   nonce saving. Changed bytes for an already-stored batch fail closed.
 //! - `POST /v1/payout/{id}/approve` records distinct approvers until two
 //!   approve the intent.
 //! - `GET  /v1/payout/{id}/instruction` freezes an unsigned instruction and
 //!   its SHA-256 for the signer.
 //! - `POST /v1/payout/reconcile` compares intents, ledger liabilities,
-//!   revenue observations and legacy payout rows and stores a hashed report.
+//!   revenue observations, batches and legacy payout rows and stores a hashed
+//!   report. A funding shortfall is a first-class status.
 //!
 //! There is no code path here that produces a signature or a transaction
 //! hash. Reconciliation never rewrites on-chain truth and never rebroadcasts.
 
 mod approval;
+mod batch;
+mod funding;
 mod instruction;
 mod plan;
 mod reconcile;
 
 pub use approval::{approve, cancel, next_approval_status, IntentView, REQUIRED_APPROVALS};
+pub use batch::{
+    build_batch_instruction, plan_batches, BatchInstruction, BatchPlanEntry, BatchPlanReport,
+    BatchRecipient, BATCH_SCHEMA, BATCH_VERSION, MAX_BATCH_RECIPIENTS,
+};
 pub use instruction::{
     build_instruction, issue_instruction, Instruction, INSTRUCTION_SCHEMA, INSTRUCTION_VERSION,
 };
@@ -86,6 +99,7 @@ pub fn app(state: Arc<Service>) -> Router {
         .route("/v1/payout/status", get(status_handler))
         .route("/v1/payout/summary", get(status_handler))
         .route("/v1/payout/plan", post(plan_handler))
+        .route("/v1/payout/batch", post(batch_handler))
         .route("/v1/payout/reconcile", post(reconcile_handler))
         .route("/v1/payout/{id}/approve", post(approve_handler))
         .route("/v1/payout/{id}/cancel", post(cancel_handler))
@@ -626,6 +640,55 @@ async fn plan_handler(
     match plan::plan_epoch(pool, body.epoch, body.dry_run).await {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(error) => log_and_error(error, "payout plan failed"),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchBody {
+    epoch: i64,
+    #[serde(default)]
+    dry_run: bool,
+    /// Fee per batch transfer in whole QU. Defaults to
+    /// `PAYOUT_BATCH_FEE_QU` or zero; the custodian sets the live contract fee.
+    #[serde(default)]
+    fee_qu: Option<i64>,
+}
+
+fn batch_fee_from_env() -> i128 {
+    env::var("PAYOUT_BATCH_FEE_QU")
+        .ok()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .filter(|value| *value >= 0)
+        .map(i128::from)
+        .unwrap_or(0)
+}
+
+async fn batch_handler(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let pool = match require_internal(&service, &headers) {
+        Ok(pool) => pool,
+        Err(response) => return response,
+    };
+    let body: BatchBody = match parse_json_body(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if body.epoch <= 0 {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_epoch");
+    }
+    let fee_qu = match body.fee_qu {
+        Some(value) if value < 0 => {
+            return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_batch_fee")
+        }
+        Some(value) => i128::from(value),
+        None => batch_fee_from_env(),
+    };
+    match batch::plan_batches(pool, body.epoch, body.dry_run, fee_qu).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(error) => log_and_error(error, "payout batch plan failed"),
     }
 }
 

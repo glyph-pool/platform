@@ -8,13 +8,24 @@
 //! is built or signed here; allocations are recorded as a liability to the
 //! worker.
 //!
-//! Weight policy (phase 1): `omega = 1 + min(depth, 64)/64`, capped by
-//! `OMEGA_MAX` (default 4.0). The `best`/`lineage`/`prediction` factors from
-//! `docs/04-accounting.md` are represented as explicit false flags in the
-//! frozen evidence so richer policy can be added without changing the
-//! snapshot format.
+//! Weight policy: `omega = min(OMEGA_MAX, (1 + alpha*d_hat) *
+//! (1 + beta*L_s) * (1 + gamma*B_s))`. `B_s` (the candidate is the identity's
+//! final best) and `L_s` (the candidate is on the final best lineage) are
+//! derived from the trusted indexed `tree_nodes`, never from a worker-supplied
+//! body. The prediction (`A_s`) and qualification (`Q_s`) factors from
+//! `docs/04-accounting.md` remain explicit false flags because the control
+//! plane does not yet archive per-hour answer vectors; they are reported in
+//! the frozen evidence so a later policy can consume the same snapshot format.
+//!
+//! Attempts that did not produce verified, accepted, on-chain work earn zero
+//! weight. The close still counts them so the report exposes reward per
+//! attempt and operations cost per accepted contribution.
 
-use std::{collections::BTreeMap, env, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env,
+    sync::Arc,
+};
 
 use axum::{
     body::Bytes,
@@ -41,8 +52,19 @@ const WEIGHT_SCALE: u64 = 1_000_000;
 const DEPTH_CAP: i64 = 64;
 /// Default per-solution cap (4.0).
 const DEFAULT_OMEGA_MAX_MICROS: u64 = 4 * WEIGHT_SCALE;
-/// Snapshot format version written into the hash prelude.
-const SNAPSHOT_VERSION: u32 = 1;
+/// Default depth coefficient (`alpha = 1`).
+const DEFAULT_ALPHA_MICROS: u64 = WEIGHT_SCALE;
+/// Default final-best-lineage coefficient (`beta = 2`).
+const DEFAULT_BETA_MICROS: u64 = 2 * WEIGHT_SCALE;
+/// Default final-best coefficient (`gamma = 2`).
+const DEFAULT_GAMMA_MICROS: u64 = 2 * WEIGHT_SCALE;
+/// Prediction hours are not archived in the control plane yet.
+const DEFAULT_DELTA_MICROS: u64 = 0;
+/// Qualification bonus is not archived in the control plane yet.
+const DEFAULT_ETA_MICROS: u64 = 0;
+/// Snapshot format version written into the hash prelude. Bump whenever the
+/// frozen evidence or the weight formula changes.
+const SNAPSHOT_VERSION: u32 = 2;
 
 /// Account codes used by the close's ledger postings.
 const A_SETTLEMENT_RECEIVABLE: &str = "A:SETTLEMENT:RECEIVABLE";
@@ -56,13 +78,40 @@ const L_MINER_UNPAID_PREFIX: &str = "L:MINER:UNPAID:";
 pub struct WeightPolicy {
     /// Per-solution cap in micro-units. Defaults to 4.0.
     pub omega_max_micros: u64,
+    /// Coefficient on the capped tree depth (`alpha`, default 1.0).
+    pub alpha_micros: u64,
+    /// Coefficient on final-best-lineage membership (`beta`, default 2.0).
+    pub beta_micros: u64,
+    /// Coefficient on being the identity's final best (`gamma`, default 2.0).
+    pub gamma_micros: u64,
+    /// Reserved prediction coefficient (`delta`); zero until answer vectors
+    /// are archived.
+    pub delta_micros: u64,
+    /// Reserved qualification coefficient (`eta`); zero until the evidence is
+    /// archived.
+    pub eta_micros: u64,
 }
 
 impl Default for WeightPolicy {
     fn default() -> Self {
         Self {
             omega_max_micros: DEFAULT_OMEGA_MAX_MICROS,
+            alpha_micros: DEFAULT_ALPHA_MICROS,
+            beta_micros: DEFAULT_BETA_MICROS,
+            gamma_micros: DEFAULT_GAMMA_MICROS,
+            delta_micros: DEFAULT_DELTA_MICROS,
+            eta_micros: DEFAULT_ETA_MICROS,
         }
+    }
+}
+
+impl WeightPolicy {
+    /// Parse a non-negative decimal knob (for example `2` or `0.5`) into
+    /// micro-units. Negative or malformed values fall back to `default`.
+    fn knob(env_key: &str, default: u64) -> u64 {
+        env_text(env_key)
+            .and_then(|text| parse_decimal_micros(&text))
+            .unwrap_or(default)
     }
 }
 
@@ -83,7 +132,14 @@ impl ClosePolicy {
             .unwrap_or(DEFAULT_OMEGA_MAX_MICROS);
         Self {
             pool_fee_ppm,
-            weights: WeightPolicy { omega_max_micros },
+            weights: WeightPolicy {
+                omega_max_micros,
+                alpha_micros: WeightPolicy::knob("PPLNS_ALPHA", DEFAULT_ALPHA_MICROS),
+                beta_micros: WeightPolicy::knob("PPLNS_BETA", DEFAULT_BETA_MICROS),
+                gamma_micros: WeightPolicy::knob("PPLNS_GAMMA", DEFAULT_GAMMA_MICROS),
+                delta_micros: WeightPolicy::knob("PPLNS_DELTA", DEFAULT_DELTA_MICROS),
+                eta_micros: WeightPolicy::knob("PPLNS_ETA", DEFAULT_ETA_MICROS),
+            },
         }
     }
 }
@@ -408,12 +464,27 @@ pub struct CloseReport {
     pub gross_qu: String,
     pub provider_fee_qu: String,
     pub pool_fee_qu: String,
+    /// Provider plus pool fee, presented to operators as one operations cost.
+    pub operations_fee_qu: String,
+    pub operations_fee_ppm: u64,
     pub distributable_qu: String,
     pub reserve_dust_qu: String,
     pub total_weight: String,
     pub eligible_candidates: usize,
     pub excluded_candidates: usize,
     pub exclusions: BTreeMap<String, u64>,
+    /// Mining leases (attempts) for the epoch, including failed attempts.
+    pub attempts: i64,
+    /// Eligible accepted contributions used for the allocation.
+    pub accepted: i64,
+    /// Accepted contributions that were the final best or on its lineage.
+    pub improved: i64,
+    pub reward_per_attempt_qu: String,
+    pub reward_per_accepted_qu: String,
+    /// Operations cost per eligible accepted contribution.
+    pub cost_per_accepted_qu: String,
+    /// Accepted contributions per attempt, in parts per million.
+    pub accepted_per_attempt_ppm: u64,
     pub workers: Vec<WorkerAllocation>,
     pub ledger_transactions: usize,
 }
@@ -425,10 +496,19 @@ pub struct CycleSummary {
     pub gross_qu: String,
     pub provider_fee_qu: String,
     pub pool_fee_qu: String,
+    pub operations_fee_qu: String,
+    pub operations_fee_ppm: Option<i64>,
     pub distributable_qu: String,
     pub reserve_qu: String,
     pub eligible_count: i64,
     pub excluded_count: i64,
+    pub attempt_count: i64,
+    pub accepted_count: i64,
+    pub improved_count: i64,
+    pub reward_per_attempt_qu: String,
+    pub reward_per_accepted_qu: String,
+    pub cost_per_accepted_qu: String,
+    pub accepted_per_attempt_ppm: i64,
     pub closed_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -651,7 +731,8 @@ pub async fn close_epoch(
     }
 
     let rows = load_candidate_rows(&mut tx, epoch).await?;
-    let (evidence, exclusions) = freeze_evidence(rows, epoch, &policy.weights)?;
+    let improvement = load_improvement_index(&mut tx, epoch).await?;
+    let (evidence, exclusions) = freeze_evidence(rows, epoch, &policy.weights, &improvement)?;
     let snapshot_sha256 = snapshot_hash(&evidence);
 
     let provider_fee = gross.saturating_mul(PROVIDER_FEE_PPM) / PPM;
@@ -661,6 +742,18 @@ pub async fn close_epoch(
         return Err(CloseError::FeesExceedGross);
     }
     let distributable = gross - fees;
+    let operations_fee = fees;
+    let operations_fee_ppm = PROVIDER_FEE_PPM + pool_fee_ppm;
+
+    let attempts: i64 = sqlx::query_scalar("SELECT count(*) FROM leases WHERE epoch = $1")
+        .bind(epoch)
+        .fetch_one(&mut *tx)
+        .await?;
+    let accepted = evidence.len() as i64;
+    let improved = evidence
+        .iter()
+        .filter(|item| item.flags.best || item.flags.lineage)
+        .count() as i64;
 
     let mut worker_weights: BTreeMap<String, u128> = BTreeMap::new();
     for item in &evidence {
@@ -689,6 +782,31 @@ pub async fn close_epoch(
     let dust = distributable.saturating_sub(allocated);
     let excluded_candidates: usize = exclusions.values().map(|count| *count as usize).sum();
 
+    check_cycle_invariants(
+        gross,
+        provider_fee,
+        pool_fee,
+        distributable,
+        allocated,
+        dust,
+        total_weight,
+    )?;
+
+    let reward_per_attempt = divide_floor(distributable, attempts.max(0) as u128);
+    let reward_per_accepted = divide_floor(distributable, accepted.max(0) as u128);
+    let cost_per_accepted = divide_floor(operations_fee, accepted.max(0) as u128);
+    let accepted_per_attempt_ppm = if attempts > 0 {
+        u64::try_from(
+            (accepted.max(0) as u128)
+                .saturating_mul(PPM)
+                .checked_div(attempts as u128)
+                .unwrap_or(0),
+        )
+        .unwrap_or(u64::MAX)
+    } else {
+        0
+    };
+
     let report = CloseReport {
         status: "dry_run".to_owned(),
         epoch,
@@ -697,12 +815,21 @@ pub async fn close_epoch(
         gross_qu: gross.to_string(),
         provider_fee_qu: provider_fee.to_string(),
         pool_fee_qu: pool_fee.to_string(),
+        operations_fee_qu: operations_fee.to_string(),
+        operations_fee_ppm: u64::try_from(operations_fee_ppm).unwrap_or(u64::MAX),
         distributable_qu: distributable.to_string(),
         reserve_dust_qu: dust.to_string(),
         total_weight: micros_to_decimal(u64::try_from(total_weight).unwrap_or(u64::MAX)),
         eligible_candidates: evidence.len(),
         excluded_candidates,
         exclusions: exclusions.clone(),
+        attempts,
+        accepted,
+        improved,
+        reward_per_attempt_qu: reward_per_attempt.to_string(),
+        reward_per_accepted_qu: reward_per_accepted.to_string(),
+        cost_per_accepted_qu: cost_per_accepted.to_string(),
+        accepted_per_attempt_ppm,
         workers: allocations.clone(),
         ledger_transactions: 0,
     };
@@ -713,10 +840,19 @@ pub async fn close_epoch(
                 && parse_u128_numeric(&cycle.gross_qu) == Some(gross)
                 && parse_u128_numeric(&cycle.provider_fee_qu) == Some(provider_fee)
                 && parse_u128_numeric(&cycle.pool_fee_qu) == Some(pool_fee)
+                && parse_u128_numeric(&cycle.operations_fee_qu) == Some(operations_fee)
                 && parse_u128_numeric(&cycle.distributable_qu) == Some(distributable)
                 && parse_u128_numeric(&cycle.reserve_qu) == Some(dust)
-                && cycle.eligible_count == evidence.len() as i64
+                && cycle.eligible_count == accepted
                 && cycle.excluded_count == excluded_candidates as i64
+                && cycle.attempt_count == attempts
+                && cycle.accepted_count == accepted
+                && cycle.improved_count == improved
+                && parse_u128_numeric(&cycle.reward_per_attempt_qu) == Some(reward_per_attempt)
+                && parse_u128_numeric(&cycle.reward_per_accepted_qu) == Some(reward_per_accepted)
+                && parse_u128_numeric(&cycle.cost_per_accepted_qu) == Some(cost_per_accepted)
+                && cycle.accepted_per_attempt_ppm
+                    == i64::try_from(accepted_per_attempt_ppm).unwrap_or(i64::MAX)
                 && cycle.provider_fee_ppm == Some(PROVIDER_FEE_PPM as i64)
                 && cycle.pool_fee_ppm == Some(pool_fee_ppm as i64);
             let existing_transactions: i64 =
@@ -766,11 +902,16 @@ pub async fn close_epoch(
     sqlx::query(
         "INSERT INTO epoch_cycles (
             epoch, revenue_epoch, status, snapshot_sha256, gross_qu,
-            provider_fee_qu, pool_fee_qu, distributable_qu, closed_at, updated_at,
-            provider_fee_ppm, pool_fee_ppm, reserve_qu, eligible_count, excluded_count
+            provider_fee_qu, pool_fee_qu, operations_fee_qu, operations_fee_ppm,
+            distributable_qu, closed_at, updated_at,
+            provider_fee_ppm, pool_fee_ppm, reserve_qu, eligible_count, excluded_count,
+            attempt_count, accepted_count, improved_count,
+            reward_per_attempt_qu, reward_per_accepted_qu, cost_per_accepted_qu,
+            accepted_per_attempt_ppm
          ) VALUES (
             $1, $1, 'closed', $2, $3::numeric, $4::numeric, $5::numeric, $6::numeric,
-            now(), now(), $7, $8, $9::numeric, $10, $11
+            $7, $8::numeric, now(), now(), $9, $10, $11::numeric, $12, $13,
+            $14, $15, $16, $17::numeric, $18::numeric, $19::numeric, $20
          )
          ON CONFLICT (epoch) DO UPDATE SET
             revenue_epoch = EXCLUDED.revenue_epoch,
@@ -779,6 +920,8 @@ pub async fn close_epoch(
             gross_qu = EXCLUDED.gross_qu,
             provider_fee_qu = EXCLUDED.provider_fee_qu,
             pool_fee_qu = EXCLUDED.pool_fee_qu,
+            operations_fee_qu = EXCLUDED.operations_fee_qu,
+            operations_fee_ppm = EXCLUDED.operations_fee_ppm,
             distributable_qu = EXCLUDED.distributable_qu,
             closed_at = EXCLUDED.closed_at,
             updated_at = EXCLUDED.updated_at,
@@ -786,19 +929,35 @@ pub async fn close_epoch(
             pool_fee_ppm = EXCLUDED.pool_fee_ppm,
             reserve_qu = EXCLUDED.reserve_qu,
             eligible_count = EXCLUDED.eligible_count,
-            excluded_count = EXCLUDED.excluded_count",
+            excluded_count = EXCLUDED.excluded_count,
+            attempt_count = EXCLUDED.attempt_count,
+            accepted_count = EXCLUDED.accepted_count,
+            improved_count = EXCLUDED.improved_count,
+            reward_per_attempt_qu = EXCLUDED.reward_per_attempt_qu,
+            reward_per_accepted_qu = EXCLUDED.reward_per_accepted_qu,
+            cost_per_accepted_qu = EXCLUDED.cost_per_accepted_qu,
+            accepted_per_attempt_ppm = EXCLUDED.accepted_per_attempt_ppm",
     )
     .bind(epoch)
     .bind(&snapshot_sha256)
     .bind(gross.to_string())
     .bind(provider_fee.to_string())
     .bind(pool_fee.to_string())
+    .bind(operations_fee.to_string())
+    .bind(i64::try_from(operations_fee_ppm).unwrap_or(i64::MAX))
     .bind(distributable.to_string())
     .bind(PROVIDER_FEE_PPM as i64)
     .bind(pool_fee_ppm as i64)
     .bind(dust.to_string())
-    .bind(evidence.len() as i64)
+    .bind(accepted)
     .bind(excluded_candidates as i64)
+    .bind(attempts)
+    .bind(accepted)
+    .bind(improved)
+    .bind(reward_per_attempt.to_string())
+    .bind(reward_per_accepted.to_string())
+    .bind(cost_per_accepted.to_string())
+    .bind(i64::try_from(accepted_per_attempt_ppm).unwrap_or(i64::MAX))
     .execute(&mut *tx)
     .await?;
 
@@ -892,6 +1051,7 @@ pub async fn close_epoch(
         );
     }
 
+    verify_ledger_invariants(&mut tx, epoch, to_i128(allocated)?).await?;
     tx.commit().await?;
 
     let mut report = report;
@@ -955,10 +1115,19 @@ struct CycleRow {
     gross_qu: String,
     provider_fee_qu: String,
     pool_fee_qu: String,
+    operations_fee_qu: String,
+    operations_fee_ppm: Option<i64>,
     distributable_qu: String,
     reserve_qu: String,
     eligible_count: i64,
     excluded_count: i64,
+    attempt_count: i64,
+    accepted_count: i64,
+    improved_count: i64,
+    reward_per_attempt_qu: String,
+    reward_per_accepted_qu: String,
+    cost_per_accepted_qu: String,
+    accepted_per_attempt_ppm: i64,
     provider_fee_ppm: Option<i64>,
     pool_fee_ppm: Option<i64>,
     closed_at: Option<DateTime<Utc>>,
@@ -973,10 +1142,19 @@ impl CycleRow {
             gross_qu: self.gross_qu,
             provider_fee_qu: self.provider_fee_qu,
             pool_fee_qu: self.pool_fee_qu,
+            operations_fee_qu: self.operations_fee_qu,
+            operations_fee_ppm: self.operations_fee_ppm,
             distributable_qu: self.distributable_qu,
             reserve_qu: self.reserve_qu,
             eligible_count: self.eligible_count,
             excluded_count: self.excluded_count,
+            attempt_count: self.attempt_count,
+            accepted_count: self.accepted_count,
+            improved_count: self.improved_count,
+            reward_per_attempt_qu: self.reward_per_attempt_qu,
+            reward_per_accepted_qu: self.reward_per_accepted_qu,
+            cost_per_accepted_qu: self.cost_per_accepted_qu,
+            accepted_per_attempt_ppm: self.accepted_per_attempt_ppm,
             closed_at: self.closed_at,
             updated_at: self.updated_at,
         }
@@ -988,10 +1166,23 @@ const CYCLE_COLUMNS: &str = "status,
     gross_qu::text AS gross_qu,
     provider_fee_qu::text AS provider_fee_qu,
     pool_fee_qu::text AS pool_fee_qu,
+    CASE
+        WHEN operations_fee_qu = 0 AND provider_fee_qu + pool_fee_qu > 0
+        THEN provider_fee_qu + pool_fee_qu
+        ELSE operations_fee_qu
+    END::text AS operations_fee_qu,
+    operations_fee_ppm,
     distributable_qu::text AS distributable_qu,
     COALESCE(reserve_qu, 0)::text AS reserve_qu,
     eligible_count,
     excluded_count,
+    attempt_count,
+    accepted_count,
+    improved_count,
+    reward_per_attempt_qu::text AS reward_per_attempt_qu,
+    reward_per_accepted_qu::text AS reward_per_accepted_qu,
+    cost_per_accepted_qu::text AS cost_per_accepted_qu,
+    accepted_per_attempt_ppm,
     provider_fee_ppm,
     pool_fee_ppm,
     closed_at,
@@ -1027,10 +1218,19 @@ fn decode_cycle_row(row: sqlx::postgres::PgRow) -> Result<CycleRow, CloseError> 
         gross_qu: row.try_get("gross_qu")?,
         provider_fee_qu: row.try_get("provider_fee_qu")?,
         pool_fee_qu: row.try_get("pool_fee_qu")?,
+        operations_fee_qu: row.try_get("operations_fee_qu")?,
+        operations_fee_ppm: row.try_get("operations_fee_ppm")?,
         distributable_qu: row.try_get("distributable_qu")?,
         reserve_qu: row.try_get("reserve_qu")?,
         eligible_count: row.try_get("eligible_count")?,
         excluded_count: row.try_get("excluded_count")?,
+        attempt_count: row.try_get("attempt_count")?,
+        accepted_count: row.try_get("accepted_count")?,
+        improved_count: row.try_get("improved_count")?,
+        reward_per_attempt_qu: row.try_get("reward_per_attempt_qu")?,
+        reward_per_accepted_qu: row.try_get("reward_per_accepted_qu")?,
+        cost_per_accepted_qu: row.try_get("cost_per_accepted_qu")?,
+        accepted_per_attempt_ppm: row.try_get("accepted_per_attempt_ppm")?,
         provider_fee_ppm: row.try_get("provider_fee_ppm")?,
         pool_fee_ppm: row.try_get("pool_fee_ppm")?,
         closed_at: row.try_get("closed_at")?,
@@ -1057,6 +1257,8 @@ struct CandidateRow {
     submission_epoch: Option<i64>,
     onchain: Option<Value>,
     depth: Option<i64>,
+    tree_self_tick: Option<i64>,
+    tree_self_index: Option<i64>,
 }
 
 async fn load_candidate_rows(
@@ -1082,13 +1284,15 @@ async fn load_candidate_rows(
                 s.status AS submission_status,
                 s.epoch AS submission_epoch,
                 s.onchain,
-                tn.depth
+                tn.depth,
+                tn.self_tick AS tree_self_tick,
+                tn.self_index AS tree_self_index
          FROM candidates c
          JOIN leases l ON l.id = c.lease_id
          JOIN workers w ON w.id = c.worker_id
          LEFT JOIN submissions s ON s.candidate_id = c.id
          LEFT JOIN LATERAL (
-             SELECT t.depth
+             SELECT t.depth, t.self_tick, t.self_index
              FROM tree_nodes t
              WHERE t.epoch = l.epoch
                AND t.identity = l.identity
@@ -1127,6 +1331,8 @@ async fn load_candidate_rows(
                 submission_epoch: row.try_get("submission_epoch")?,
                 onchain: row.try_get("onchain")?,
                 depth: row.try_get("depth")?,
+                tree_self_tick: row.try_get("tree_self_tick")?,
+                tree_self_index: row.try_get("tree_self_index")?,
             })
         })
         .collect()
@@ -1134,7 +1340,9 @@ async fn load_candidate_rows(
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WeightFlags {
+    /// The candidate improved the identity's best-so-far rating at acceptance.
     pub best: bool,
+    /// The candidate is on the identity's final best parent chain.
     pub lineage: bool,
     pub prediction: bool,
 }
@@ -1170,10 +1378,121 @@ pub struct FrozenEvidence {
     pub reason: String,
 }
 
+/// Trusted final-best and final-best-lineage membership, keyed by the indexed
+/// tree position. A candidate only earns an improvement factor if its nonce
+/// resolved to one of these nodes; a worker body can never claim it.
+#[derive(Debug, Default)]
+struct ImprovementIndex {
+    /// Best-so-far positions in acceptance order.
+    best: BTreeSet<(String, i64, i64)>,
+    /// Positions on the final best parent chain.
+    lineage: BTreeSet<(String, i64, i64)>,
+}
+
+async fn load_improvement_index(
+    tx: &mut Transaction<'_, Postgres>,
+    epoch: i64,
+) -> Result<ImprovementIndex, CloseError> {
+    // Best-so-far at acceptance: no earlier indexed node for the identity
+    // strictly beats this node's rating. Higher shift wins; equal shift uses a
+    // lower error. This is the `B_s` factor from the accounting design.
+    let best_rows = sqlx::query(
+        "SELECT tn.identity, tn.self_tick, tn.self_index
+           FROM tree_nodes tn
+          WHERE tn.epoch = $1
+            AND NOT EXISTS (
+                SELECT 1
+                  FROM tree_nodes previous
+                 WHERE previous.epoch = tn.epoch
+                   AND previous.identity = tn.identity
+                   AND (
+                       previous.self_tick < tn.self_tick
+                       OR (
+                           previous.self_tick = tn.self_tick
+                           AND previous.self_index < tn.self_index
+                       )
+                   )
+                   AND (
+                       COALESCE(previous.shift, -1) > COALESCE(tn.shift, -1)
+                       OR (
+                           COALESCE(previous.shift, -1) = COALESCE(tn.shift, -1)
+                           AND COALESCE(previous.score, 9223372036854775807)
+                               < COALESCE(tn.score, 9223372036854775807)
+                       )
+                   )
+            )",
+    )
+    .bind(epoch)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut index = ImprovementIndex::default();
+    for row in best_rows {
+        index.best.insert((
+            row.try_get("identity")?,
+            row.try_get("self_tick")?,
+            row.try_get("self_index")?,
+        ));
+    }
+
+    let lineage_rows = sqlx::query(
+        "WITH RECURSIVE ranked AS (
+             SELECT identity, self_tick, self_index,
+                    row_number() OVER (
+                        PARTITION BY identity
+                        ORDER BY shift DESC NULLS LAST,
+                                 score ASC NULLS LAST,
+                                 self_tick DESC,
+                                 self_index DESC
+                    ) AS rank
+               FROM tree_nodes
+              WHERE epoch = $1
+         ),
+         best AS (
+             SELECT identity, self_tick, self_index
+               FROM ranked
+              WHERE rank = 1
+         ),
+         lineage AS (
+             SELECT tn.identity, tn.self_tick, tn.self_index,
+                    tn.parent_tick, tn.parent_index
+               FROM tree_nodes tn
+               JOIN best b
+                 ON b.identity = tn.identity
+                AND b.self_tick = tn.self_tick
+                AND b.self_index = tn.self_index
+              WHERE tn.epoch = $1
+             UNION
+             SELECT parent.identity, parent.self_tick, parent.self_index,
+                    parent.parent_tick, parent.parent_index
+               FROM tree_nodes parent
+               JOIN lineage child
+                 ON child.identity = parent.identity
+                AND child.parent_tick = parent.self_tick
+                AND child.parent_index = parent.self_index
+              WHERE parent.epoch = $1
+         )
+         SELECT identity, self_tick, self_index FROM lineage",
+    )
+    .bind(epoch)
+    .fetch_all(&mut **tx)
+    .await?;
+    for row in lineage_rows {
+        index.lineage.insert((
+            row.try_get("identity")?,
+            row.try_get("self_tick")?,
+            row.try_get("self_index")?,
+        ));
+    }
+
+    Ok(index)
+}
+
 fn freeze_evidence(
     rows: Vec<CandidateRow>,
     epoch: i64,
     policy: &WeightPolicy,
+    improvement: &ImprovementIndex,
 ) -> Result<(Vec<FrozenEvidence>, BTreeMap<String, u64>), CloseError> {
     let mut evidence = Vec::new();
     let mut exclusions: BTreeMap<String, u64> = BTreeMap::new();
@@ -1186,15 +1505,25 @@ fn freeze_evidence(
         let depth_raw = row.depth.unwrap_or(0);
         let depth = depth_raw.clamp(0, DEPTH_CAP);
         let depth_capped = depth_raw > DEPTH_CAP;
-        let base = base_weight_micros(depth);
+        let (best, lineage) = match (row.tree_self_tick, row.tree_self_index) {
+            (Some(tick), Some(position)) => {
+                let key = (row.identity.clone(), tick, position);
+                (
+                    improvement.best.contains(&key),
+                    improvement.lineage.contains(&key),
+                )
+            }
+            _ => (false, false),
+        };
+        let base = raw_weight_micros(depth, best, lineage, policy);
         let weight_micros = base.min(policy.omega_max_micros);
         let mut caps = Vec::new();
         if base > policy.omega_max_micros {
             caps.push("solution".to_owned());
         }
         let flags = WeightFlags {
-            best: false,
-            lineage: false,
+            best,
+            lineage,
             prediction: false,
         };
         let onchain_sha256 = match row.onchain.as_ref() {
@@ -1205,7 +1534,7 @@ fn freeze_evidence(
             None => String::new(),
         };
         let reason = format!(
-            "base=1+d_hat;depth={depth};flags=best:false,lineage:false,prediction:false;caps={}",
+            "base=(1+alpha*d_hat)*(1+beta*lineage)*(1+gamma*best);depth={depth};flags=best:{best},lineage:{lineage},prediction:false;caps={}",
             if caps.is_empty() {
                 "none".to_owned()
             } else {
@@ -1285,9 +1614,147 @@ fn sanitize_key(value: &str) -> String {
         .collect()
 }
 
-fn base_weight_micros(depth: i64) -> u64 {
-    let depth = depth.clamp(0, DEPTH_CAP) as u64;
-    WEIGHT_SCALE + depth * (WEIGHT_SCALE / DEPTH_CAP as u64)
+/// PPLNS contribution weight in micro-units, before the `omega_max` cap.
+///
+/// `(1 + alpha*d_hat) * (1 + beta*lineage) * (1 + gamma*best)`. Every
+/// coefficient is expressed in micro-units so an operator can publish decimal
+/// policy without a schema change.
+fn raw_weight_micros(depth: i64, best: bool, lineage: bool, policy: &WeightPolicy) -> u64 {
+    let scale = u128::from(WEIGHT_SCALE);
+    let depth = u128::from(depth.clamp(0, DEPTH_CAP) as u64);
+    let depth_hat = depth * scale / u128::from(DEPTH_CAP as u64);
+    let base = scale + u128::from(policy.alpha_micros).saturating_mul(depth_hat) / scale;
+    let lineage_factor = scale
+        + if lineage {
+            u128::from(policy.beta_micros)
+        } else {
+            0
+        };
+    let best_factor = scale
+        + if best {
+            u128::from(policy.gamma_micros)
+        } else {
+            0
+        };
+    let weight = base
+        .saturating_mul(best_factor)
+        .saturating_div(scale)
+        .saturating_mul(lineage_factor)
+        .saturating_div(scale);
+    u64::try_from(weight).unwrap_or(u64::MAX)
+}
+
+fn divide_floor(numerator: u128, denominator: u128) -> u128 {
+    numerator.checked_div(denominator).unwrap_or(0)
+}
+
+/// Fail closed when the close arithmetic cannot be represented by the ledger.
+///
+/// Invariants:
+/// 1. `provider + pool + distributable == gross` (fee floors only remove
+///    value once).
+/// 2. `sum(allocations) + dust == distributable` (nothing is minted or lost).
+/// 3. A positive distributable implies positive total weight.
+/// 4. No single allocation exceeds the distributable.
+fn check_cycle_invariants(
+    gross: u128,
+    provider_fee: u128,
+    pool_fee: u128,
+    distributable: u128,
+    allocated: u128,
+    dust: u128,
+    total_weight: u128,
+) -> Result<(), CloseError> {
+    if provider_fee
+        .saturating_add(pool_fee)
+        .saturating_add(distributable)
+        != gross
+    {
+        return Err(CloseError::Internal(
+            "cycle_fee_split_does_not_reconstruct_gross".to_owned(),
+        ));
+    }
+    if allocated.saturating_add(dust) != distributable {
+        return Err(CloseError::Internal(
+            "cycle_allocation_does_not_reconstruct_distributable".to_owned(),
+        ));
+    }
+    if distributable > 0 && total_weight == 0 {
+        return Err(CloseError::NoEligibleContributions);
+    }
+    if allocated > distributable {
+        return Err(CloseError::Internal(
+            "cycle_allocated_exceeds_distributable".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Verify the postings written by this close before the transaction commits.
+///
+/// Every transaction must balance, the total `L:MINER:UNPAID` liability must
+/// equal the allocation sum, and `R:MINING:GROSS` must net to zero. A failure
+/// aborts the close instead of leaving an unpayable ledger.
+async fn verify_ledger_invariants(
+    tx: &mut Transaction<'_, Postgres>,
+    epoch: i64,
+    expected_liability: i128,
+) -> Result<(), CloseError> {
+    let unbalanced: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (
+             SELECT p.transaction_id
+               FROM ledger_postings p
+               JOIN ledger_transactions t ON t.id = p.transaction_id
+              WHERE t.epoch = $1
+              GROUP BY p.transaction_id
+             HAVING sum(p.amount) <> 0
+         ) unbalanced",
+    )
+    .bind(epoch)
+    .fetch_one(&mut **tx)
+    .await?;
+    if unbalanced != 0 {
+        return Err(CloseError::Internal(
+            "ledger_transaction_unbalanced".to_owned(),
+        ));
+    }
+
+    let rows = sqlx::query(
+        "SELECT p.account,
+                COALESCE(sum(p.amount), 0)::numeric(38, 0)::text AS amount
+           FROM ledger_postings p
+           JOIN ledger_transactions t ON t.id = p.transaction_id
+          WHERE t.epoch = $1
+          GROUP BY p.account",
+    )
+    .bind(epoch)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut balances: BTreeMap<String, i128> = BTreeMap::new();
+    for row in rows {
+        let account: String = row.try_get("account")?;
+        let text: String = row.try_get("amount")?;
+        let amount = parse_i128_numeric(&text)
+            .ok_or(CloseError::Internal("ledger_amount_not_integer".to_owned()))?;
+        balances.insert(account, amount);
+    }
+
+    let liability: i128 = balances
+        .iter()
+        .filter(|(account, _)| account.starts_with(L_MINER_UNPAID_PREFIX))
+        .map(|(_, amount)| *amount)
+        .sum();
+    if liability != -expected_liability {
+        return Err(CloseError::Internal("ledger_liability_mismatch".to_owned()));
+    }
+    if balances.get(R_MINING_GROSS).copied().unwrap_or(0) != 0 {
+        return Err(CloseError::Internal("ledger_revenue_not_netted".to_owned()));
+    }
+    if balances.values().copied().sum::<i128>() != 0 {
+        return Err(CloseError::Internal("ledger_epoch_not_balanced".to_owned()));
+    }
+    Ok(())
 }
 
 fn snapshot_hash(evidence: &[FrozenEvidence]) -> String {
@@ -1413,6 +1880,28 @@ fn parse_u128_numeric(text: &str) -> Option<u128> {
     whole.parse().ok()
 }
 
+/// Parse signed integer text such as `123`, `-5` or `123.000`. The ledger
+/// stores integer QU postings, so a non-zero fractional part is a hard error.
+fn parse_i128_numeric(text: &str) -> Option<i128> {
+    let text = text.trim();
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (text, ""),
+    };
+    if whole.is_empty()
+        || !whole.chars().all(|c| c.is_ascii_digit())
+        || !fraction.chars().all(|c| c == '0')
+    {
+        return None;
+    }
+    let value: i128 = whole.parse().ok()?;
+    Some(if negative { -value } else { value })
+}
+
 fn to_i128(value: u128) -> Result<i128, CloseError> {
     i128::try_from(value).map_err(|_| CloseError::Internal("amount_exceeds_i128".to_owned()))
 }
@@ -1426,22 +1915,81 @@ mod tests {
     use super::*;
 
     #[test]
-    fn base_weight_matches_policy() {
-        assert_eq!(base_weight_micros(0), 1_000_000);
-        assert_eq!(base_weight_micros(1), 1_015_625);
-        assert_eq!(base_weight_micros(32), 1_500_000);
-        assert_eq!(base_weight_micros(64), 2_000_000);
-        assert_eq!(base_weight_micros(65), 2_000_000);
-        assert_eq!(base_weight_micros(-4), 1_000_000);
+    fn baseline_depth_weight_matches_policy() {
+        let policy = WeightPolicy::default();
+        assert_eq!(raw_weight_micros(0, false, false, &policy), 1_000_000);
+        assert_eq!(raw_weight_micros(1, false, false, &policy), 1_015_625);
+        assert_eq!(raw_weight_micros(32, false, false, &policy), 1_500_000);
+        assert_eq!(raw_weight_micros(64, false, false, &policy), 2_000_000);
+        assert_eq!(raw_weight_micros(65, false, false, &policy), 2_000_000);
+        assert_eq!(raw_weight_micros(-4, false, false, &policy), 1_000_000);
+    }
+
+    #[test]
+    fn improvement_and_lineage_multiply_weight() {
+        let policy = WeightPolicy::default();
+        assert_eq!(raw_weight_micros(0, false, false, &policy), 1_000_000);
+        assert_eq!(raw_weight_micros(64, false, false, &policy), 2_000_000);
+        assert_eq!(raw_weight_micros(0, true, false, &policy), 3_000_000);
+        assert_eq!(raw_weight_micros(0, false, true, &policy), 3_000_000);
+        assert_eq!(raw_weight_micros(0, true, true, &policy), 9_000_000);
+    }
+
+    #[test]
+    fn improvement_flags_require_indexed_tree_position() {
+        let policy = WeightPolicy::default();
+        let mut index = ImprovementIndex::default();
+        index.best.insert(("ID-1".to_owned(), 10, 0));
+        index.lineage.insert(("ID-1".to_owned(), 10, 0));
+
+        let row = test_row("c1", 0, "accepted", Some(true), "scored", true);
+        let (evidence, _) = freeze_evidence(vec![row], 242, &policy, &index).unwrap();
+        assert!(evidence[0].flags.best);
+        assert!(evidence[0].flags.lineage);
+        assert_eq!(evidence[0].weight_micros, policy.omega_max_micros);
+        assert!(evidence[0].reason.contains("best:true,lineage:true"));
+
+        let mut unindexed = test_row("c2", 0, "accepted", Some(true), "scored", true);
+        unindexed.tree_self_tick = None;
+        unindexed.tree_self_index = None;
+        let (evidence, _) = freeze_evidence(vec![unindexed], 242, &policy, &index).unwrap();
+        assert!(!evidence[0].flags.best);
+        assert!(!evidence[0].flags.lineage);
+        assert_eq!(evidence[0].weight_micros, 1_000_000);
+    }
+
+    #[test]
+    fn cycle_invariants_fail_closed_on_imbalance() {
+        assert!(check_cycle_invariants(150, 9, 2, 139, 139, 0, 10).is_ok());
+        assert_eq!(
+            check_cycle_invariants(150, 9, 2, 138, 139, 0, 10)
+                .unwrap_err()
+                .code(),
+            "internal_error"
+        );
+        assert_eq!(
+            check_cycle_invariants(150, 9, 2, 139, 138, 0, 10)
+                .unwrap_err()
+                .code(),
+            "internal_error"
+        );
+        assert_eq!(
+            check_cycle_invariants(150, 9, 2, 139, 139, 0, 0)
+                .unwrap_err()
+                .code(),
+            "no_eligible_contributions"
+        );
     }
 
     #[test]
     fn solution_cap_is_applied() {
         let policy = WeightPolicy {
             omega_max_micros: 1_500_000,
+            ..WeightPolicy::default()
         };
         let row = test_row("c1", 64, "accepted", Some(true), "scored", true);
-        let (evidence, exclusions) = freeze_evidence(vec![row], 242, &policy).unwrap();
+        let (evidence, exclusions) =
+            freeze_evidence(vec![row], 242, &policy, &ImprovementIndex::default()).unwrap();
         assert!(exclusions.is_empty());
         assert_eq!(evidence[0].weight_micros, 1_500_000);
         assert_eq!(evidence[0].caps, vec!["solution"]);
@@ -1457,7 +2005,8 @@ mod tests {
             test_row("queued", 0, "accepted", Some(true), "queued", true),
             test_row("no_onchain", 0, "accepted", Some(true), "scored", false),
         ];
-        let (evidence, exclusions) = freeze_evidence(rows, 242, &policy).unwrap();
+        let (evidence, exclusions) =
+            freeze_evidence(rows, 242, &policy, &ImprovementIndex::default()).unwrap();
         assert!(evidence.is_empty());
         assert_eq!(exclusions.get("candidate_rejected"), Some(&1));
         assert_eq!(exclusions.get("not_admissible"), Some(&1));
@@ -1471,8 +2020,13 @@ mod tests {
         let mut expired_lease = test_row("expired", 0, "accepted", Some(true), "scored", true);
         expired_lease.lease_status = "expired".to_owned();
         let retracted = test_row("retracted", 0, "retracted", Some(true), "scored", true);
-        let (evidence, exclusions) =
-            freeze_evidence(vec![expired_lease, retracted], 242, &policy).unwrap();
+        let (evidence, exclusions) = freeze_evidence(
+            vec![expired_lease, retracted],
+            242,
+            &policy,
+            &ImprovementIndex::default(),
+        )
+        .unwrap();
         assert!(evidence.is_empty());
         assert_eq!(exclusions.get("lease_expired"), Some(&1));
         assert_eq!(exclusions.get("candidate_retracted"), Some(&1));
@@ -1483,8 +2037,10 @@ mod tests {
         let policy = WeightPolicy::default();
         let left = test_row("b", 2, "accepted", Some(true), "scored", true);
         let right = test_row("a", 4, "accepted", Some(true), "scored", true);
-        let (mut evidence, _) = freeze_evidence(vec![left], 242, &policy).unwrap();
-        let (mut more, _) = freeze_evidence(vec![right], 242, &policy).unwrap();
+        let (mut evidence, _) =
+            freeze_evidence(vec![left], 242, &policy, &ImprovementIndex::default()).unwrap();
+        let (mut more, _) =
+            freeze_evidence(vec![right], 242, &policy, &ImprovementIndex::default()).unwrap();
         evidence.append(&mut more);
         evidence.sort_by(|left, right| left.candidate_id.cmp(&right.candidate_id));
         let forward = snapshot_hash(&evidence);
@@ -1568,6 +2124,8 @@ mod tests {
             submission_epoch: Some(242),
             onchain: onchain.then(|| json!({"tick": 10})),
             depth: Some(depth),
+            tree_self_tick: Some(10),
+            tree_self_index: Some(0),
         }
     }
 }
@@ -1631,6 +2189,7 @@ mod db_tests {
             include_str!("../../../migrations/0003_dry_run.sql"),
             include_str!("../../../migrations/0004_control_plane.sql"),
             include_str!("../../../migrations/0005_accounting.sql"),
+            include_str!("../../../migrations/0012_accounting_metrics.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.ok()?;
         }
@@ -1743,6 +2302,45 @@ mod db_tests {
         .unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_tree_node(
+        pool: &PgPool,
+        identity: &str,
+        self_tick: i64,
+        self_index: i64,
+        parent: Option<(i64, i64)>,
+        depth: i64,
+        score: i64,
+        shift: i64,
+        nonce: &str,
+    ) {
+        let (parent_tick, parent_index) = match parent {
+            Some((tick, index)) => (Some(tick), Some(index)),
+            None => (None, None),
+        };
+        sqlx::query(
+            "INSERT INTO tree_nodes (
+                epoch, identity, self_tick, self_index, parent_tick, parent_index,
+                anchor_tick, depth, score, shift, child_count, nonce,
+                raw, raw_bytes, raw_sha256
+             ) VALUES ($1, $2, $3, $4, $5, $6, 100, $7, $8, $9, 0, $10,
+                       '{}'::jsonb, ''::bytea, 'x')",
+        )
+        .bind(EPOCH)
+        .bind(identity)
+        .bind(self_tick)
+        .bind(self_index)
+        .bind(parent_tick)
+        .bind(parent_index)
+        .bind(depth)
+        .bind(score)
+        .bind(shift)
+        .bind(nonce)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     fn policy() -> ClosePolicy {
         ClosePolicy {
             pool_fee_ppm: None,
@@ -1770,6 +2368,15 @@ mod db_tests {
         assert_eq!(first.distributable_qu, "139200000");
         assert_eq!(first.eligible_candidates, 2);
         assert_eq!(first.excluded_candidates, 0);
+        assert_eq!(first.attempts, 1);
+        assert_eq!(first.accepted, 2);
+        assert_eq!(first.improved, 0);
+        assert_eq!(first.operations_fee_qu, "10800000");
+        assert_eq!(first.operations_fee_ppm, 72_000);
+        assert_eq!(first.reward_per_attempt_qu, "139200000");
+        assert_eq!(first.reward_per_accepted_qu, "69600000");
+        assert_eq!(first.cost_per_accepted_qu, "5400000");
+        assert_eq!(first.accepted_per_attempt_ppm, 2_000_000);
         let debug_snapshot = first.snapshot_sha256.clone();
 
         let second = close_epoch(&pool, EPOCH, false, &policy()).await.unwrap();
@@ -1901,10 +2508,61 @@ mod db_tests {
         let cycle = summary.cycle.unwrap();
         assert_eq!(cycle.status, "closed");
         assert_eq!(cycle.distributable_qu, "139200000");
+        assert_eq!(cycle.operations_fee_qu, "10800000");
+        assert_eq!(cycle.operations_fee_ppm, Some(72_000));
+        assert_eq!(cycle.attempt_count, 1);
+        assert_eq!(cycle.accepted_count, 1);
+        assert_eq!(cycle.cost_per_accepted_qu, "10800000");
         assert_eq!(summary.counts.candidates_total, 2);
         assert_eq!(summary.counts.candidates_eligible, 1);
         assert_eq!(summary.weights.rows, 1);
         assert!(!summary.payouts.promised);
+    }
+
+    #[tokio::test]
+    async fn close_weights_best_and_lineage_from_indexed_tree() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch(&pool, "1.2").await;
+        seed_revenue(&pool, "150000000").await;
+        let seed = seed(&pool).await;
+        seed_candidate(&pool, &seed, "c1", "accepted", true, "scored", true, 1).await;
+        seed_candidate(&pool, &seed, "c2", "accepted", true, "scored", true, 2).await;
+        // c1 is the root child and best-so-far; c2 strictly improves it and is
+        // on the final best lineage.
+        seed_tree_node(&pool, "ID-1", 10, 0, None, 0, 100, 1, "1").await;
+        seed_tree_node(&pool, "ID-1", 11, 0, Some((10, 0)), 1, 90, 1, "2").await;
+
+        let report = close_epoch(&pool, EPOCH, false, &policy()).await.unwrap();
+        assert_eq!(report.attempts, 1);
+        assert_eq!(report.accepted, 2);
+        assert_eq!(report.improved, 2);
+        // Both are best-so-far and on the final lineage, so each raw weight
+        // exceeds the 4.0 cap; the worker total is 8.0.
+        assert_eq!(report.workers[0].weight, "8.000000");
+
+        let rows = sqlx::query(
+            "SELECT c.candidate_id,
+                    (sw.evidence->'flags'->>'best')::bool AS best,
+                    (sw.evidence->'flags'->>'lineage')::bool AS lineage
+               FROM share_weights sw
+               JOIN candidates c ON c.id = sw.candidate_id
+              WHERE sw.epoch = $1
+              ORDER BY c.candidate_id",
+        )
+        .bind(EPOCH)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get::<String, _>("candidate_id"), "c1");
+        assert!(rows[0].get::<bool, _>("best"));
+        assert!(rows[0].get::<bool, _>("lineage"));
+        assert_eq!(rows[1].get::<String, _>("candidate_id"), "c2");
+        assert!(rows[1].get::<bool, _>("best"));
+        assert!(rows[1].get::<bool, _>("lineage"));
     }
 
     #[tokio::test]

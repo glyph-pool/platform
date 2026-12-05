@@ -23,8 +23,9 @@ use axum::{
     Router,
 };
 use glyph_pool_payout::{
-    app, approve, build_instruction, cancel, issue_instruction, next_approval_status, plan_epoch,
-    reconcile, summary, Service, REQUIRED_APPROVALS,
+    app, approve, build_batch_instruction, build_instruction, cancel, issue_instruction,
+    next_approval_status, plan_batches, plan_epoch, reconcile, summary, BatchRecipient, Service,
+    MAX_BATCH_RECIPIENTS, REQUIRED_APPROVALS,
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
@@ -83,6 +84,8 @@ async fn test_pool() -> Option<PgPool> {
         "../../migrations/0004_control_plane.sql",
         "../../migrations/0005_accounting.sql",
         "../../migrations/0008_payout.sql",
+        "../../migrations/0012_accounting_metrics.sql",
+        "../../migrations/0013_payout_batches.sql",
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(migration);
         let sql = fs::read_to_string(&path).expect("migration exists");
@@ -140,8 +143,10 @@ async fn seed(pool: &PgPool) -> Seeds {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO epoch_cycles (epoch, status, gross_qu, distributable_qu, closed_at)
-         VALUES ($1, 'closed', 2000, 2000, now())",
+        "INSERT INTO epoch_cycles (
+            epoch, status, gross_qu, provider_fee_qu, pool_fee_qu,
+            distributable_qu, provider_fee_ppm, pool_fee_ppm, closed_at
+         ) VALUES ($1, 'closed', 2000, 120, 24, 1856, 60000, 12000, now())",
     )
     .bind(epoch)
     .execute(pool)
@@ -176,7 +181,16 @@ async fn seed(pool: &PgPool) -> Seeds {
     sqlx::query(
         "INSERT INTO revenue_observations
             (epoch, identity, amount_qu, source, reference, confidence, donation_applied)
-         VALUES ($1, 'identity-1', 700, 'test', 'receipt-1', 'final', true)",
+         VALUES ($1, 'identity-1', 2000, 'test', 'receipt-100', 'final', true)",
+    )
+    .bind(epoch)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO revenue_observations
+            (epoch, identity, amount_qu, source, reference, confidence, donation_applied)
+         VALUES ($1, 'identity-2', 700, 'test', 'receipt-101', 'final', true)",
     )
     .bind(epoch + 1)
     .execute(pool)
@@ -258,6 +272,43 @@ async fn instruction_is_deterministic_and_contains_no_secret() {
         );
     }
     assert_eq!(object["kind"], "qu_transfer");
+}
+
+#[tokio::test]
+async fn batch_instruction_is_deterministic_and_has_no_secret() {
+    let first_id = Uuid::parse_str("018f4f0e-7d5a-7c3b-9a1e-4f2c8d6b1a30").unwrap();
+    let second_id = Uuid::parse_str("018f4f0e-7d5a-7c3b-9a1e-4f2c8d6b1a31").unwrap();
+    let recipients = vec![
+        BatchRecipient {
+            intent_id: first_id,
+            worker_id: "worker-alpha".to_owned(),
+            recipient: "RECIPIENT-ALPHA".to_owned(),
+            amount_qu: "10".to_owned(),
+        },
+        BatchRecipient {
+            intent_id: second_id,
+            worker_id: "worker-beta".to_owned(),
+            recipient: "RECIPIENT-BETA".to_owned(),
+            amount_qu: "20".to_owned(),
+        },
+    ];
+    let first = build_batch_instruction(9, 0, 42, "10", recipients.clone()).unwrap();
+    let second = build_batch_instruction(9, 0, 42, "10", recipients.clone()).unwrap();
+    assert_eq!(first, second);
+    assert_eq!(first.kind, "qu_send_many");
+    assert_eq!(first.recipient_count, 2);
+    assert_eq!(first.total_qu, "30");
+    assert_eq!(first.nonce.len(), 32);
+    assert_eq!(first.reference, "glyph-pool:payout-batch:9:0");
+
+    let mut value = serde_json::to_value(&first).unwrap();
+    let claimed = value["instruction_sha256"].as_str().unwrap().to_owned();
+    value.as_object_mut().unwrap().remove("instruction_sha256");
+    assert_eq!(claimed, sha256_hex(&serde_json::to_vec(&value).unwrap()));
+    let object = value.as_object().unwrap();
+    for forbidden in ["signature", "private_key", "secret", "seed"] {
+        assert!(!object.contains_key(forbidden));
+    }
 }
 
 #[tokio::test]
@@ -682,7 +733,18 @@ async fn reconcile_reports_variance_duplicates_and_stores_hash() {
     // The unmapped beta worker stays a liability and therefore a variance.
     assert_eq!(first.report.totals.liability_qu, "1500");
     assert_eq!(first.report.totals.variance_qu, "-500");
-    assert_eq!(first.report.totals.revenue_qu, "0");
+    assert_eq!(first.report.totals.revenue_qu, "2000");
+    assert_eq!(first.report.totals.received_qu, "2000");
+    assert_eq!(first.report.totals.operations_cost_qu, "144");
+    assert_eq!(first.report.totals.distributable_qu, "1856");
+    assert_eq!(first.report.totals.funded_qu, "1856");
+    assert_eq!(first.report.totals.shortfall_qu, "0");
+    assert_eq!(first.report.totals.unfunded_commitment_qu, "0");
+    assert!(first.report.unmatched_receipts.is_empty());
+    let epoch_report = &first.report.epochs[0];
+    assert!(epoch_report.funding_ok);
+    assert_eq!(epoch_report.batch_count, 1);
+    assert_eq!(epoch_report.nonces_saved, 0);
     assert_eq!(first.report.totals.legacy_payouts_qu, "2250");
     let kinds: Vec<&str> = first
         .report
@@ -730,6 +792,345 @@ async fn reconcile_reports_variance_duplicates_and_stores_hash() {
         .await
         .unwrap();
     assert_eq!(legacy, 3);
+}
+
+#[tokio::test]
+async fn plan_fails_closed_on_received_revenue_shortfall() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let seeds = seed(&pool).await;
+    // Replace the final 2000 receipt with 1000: operations cost is 144, so the
+    // funded amount (856) cannot cover the 1856 distributable or 1500 liability.
+    sqlx::query(
+        "UPDATE revenue_observations
+            SET amount_qu = 1000
+          WHERE epoch = $1 AND reference = 'receipt-100'",
+    )
+    .bind(seeds.epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let error = plan_epoch(&pool, seeds.epoch, false).await.unwrap_err();
+    assert_eq!(error.code(), "insufficient_received_revenue");
+    let intents: i64 = sqlx::query_scalar("SELECT count(*) FROM payout_intents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(intents, 0, "a shortfall writes no intent");
+
+    let stored = reconcile(&pool, Some(seeds.epoch), "ops-1").await.unwrap();
+    assert_eq!(stored.report.status, "shortfall");
+    assert_eq!(stored.report.totals.received_qu, "1000");
+    assert_eq!(stored.report.totals.funded_qu, "856");
+    assert_eq!(stored.report.totals.shortfall_qu, "1000");
+    let epoch_report = &stored.report.epochs[0];
+    assert!(!epoch_report.funding_ok);
+    assert_eq!(epoch_report.shortfall_qu, "1000");
+    assert_eq!(epoch_report.unfunded_commitment_qu, "0");
+}
+
+#[tokio::test]
+async fn plan_fails_closed_on_provisional_receipt() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let seeds = seed(&pool).await;
+    sqlx::query(
+        "UPDATE revenue_observations
+            SET confidence = 'provisional'
+          WHERE epoch = $1 AND reference = 'receipt-100'",
+    )
+    .bind(seeds.epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let error = plan_epoch(&pool, seeds.epoch, false).await.unwrap_err();
+    assert_eq!(error.code(), "revenue_not_final");
+    let stored = reconcile(&pool, Some(seeds.epoch), "ops-1").await.unwrap();
+    assert_eq!(stored.report.status, "shortfall");
+    assert!(!stored.report.epochs[0].funding_ok);
+    assert!(stored
+        .report
+        .unmatched_receipts
+        .iter()
+        .any(|entry| entry.reason == "revenue_not_final"));
+}
+
+#[tokio::test]
+async fn instruction_fails_closed_when_receipt_vanishes() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let seeds = seed(&pool).await;
+    plan_epoch(&pool, seeds.epoch, false).await.unwrap();
+    let id = intent_id(&pool, seeds.epoch, seeds.worker).await;
+    approve_twice(&pool, id, &seeds).await;
+
+    // The intent is approved, but a provisional receipt must still block the
+    // unsigned instruction from leaving the service.
+    sqlx::query(
+        "UPDATE revenue_observations
+            SET confidence = 'provisional'
+          WHERE epoch = $1",
+    )
+    .bind(seeds.epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = issue_instruction(&pool, id).await.unwrap_err();
+    assert_eq!(error.code(), "revenue_not_final");
+    let status: String = sqlx::query_scalar("SELECT status FROM payout_intents WHERE id = $1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "approved");
+}
+
+#[tokio::test]
+async fn batch_plan_groups_send_many_and_is_idempotent() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let seeds = seed(&pool).await;
+    plan_epoch(&pool, seeds.epoch, false).await.unwrap();
+    sqlx::query(
+        "UPDATE payout_intents
+            SET status = 'approved', approval_count = 2
+          WHERE epoch = $1 AND worker_id IS NOT NULL",
+    )
+    .bind(seeds.epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO payout_intents (
+            epoch, worker_id, worker_code, recipient, amount_qu, status, approval_count
+         )
+         SELECT $1, NULL, 'extra-' || i, 'RECIPIENT-EXTRA-' || i, 10, 'approved', 2
+           FROM generate_series(1, 59) i",
+    )
+    .bind(seeds.epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let report = plan_batches(&pool, seeds.epoch, false, 10).await.unwrap();
+    assert_eq!(report.status, "planned");
+    assert_eq!(report.committed_intents, 60);
+    assert_eq!(report.batches, 3);
+    assert_eq!(report.single_transfer_nonces, 60);
+    assert_eq!(report.batch_nonces, 3);
+    assert_eq!(report.nonces_saved, 57);
+    assert_eq!(report.nonce_efficiency_ppm, 50_000);
+    assert_eq!(report.total_qu, "1590");
+    assert_eq!(report.total_fee_qu, "30");
+    let counts: Vec<u32> = report
+        .entries
+        .iter()
+        .map(|entry| entry.recipient_count)
+        .collect();
+    assert_eq!(counts, vec![25, 25, 10]);
+    assert_eq!(MAX_BATCH_RECIPIENTS, 25);
+    let nonces: std::collections::BTreeSet<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.nonce.as_str())
+        .collect();
+    assert_eq!(nonces.len(), report.entries.len());
+    let references: std::collections::BTreeSet<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.reference.as_str())
+        .collect();
+    assert_eq!(references.len(), report.entries.len());
+    for entry in &report.entries {
+        assert_eq!(entry.instruction_sha256.len(), 64);
+    }
+
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM payout_batches WHERE epoch = $1")
+        .bind(seeds.epoch)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 3);
+    let items: i64 = sqlx::query_scalar("SELECT count(*) FROM payout_batch_items")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(items, 60);
+
+    let again = plan_batches(&pool, seeds.epoch, false, 10).await.unwrap();
+    let original_hashes: Vec<&str> = report
+        .entries
+        .iter()
+        .map(|entry| entry.instruction_sha256.as_str())
+        .collect();
+    let repeated_hashes: Vec<&str> = again
+        .entries
+        .iter()
+        .map(|entry| entry.instruction_sha256.as_str())
+        .collect();
+    assert_eq!(original_hashes, repeated_hashes, "batch bytes are frozen");
+
+    let dry = plan_batches(&pool, seeds.epoch, true, 10).await.unwrap();
+    assert_eq!(dry.status, "dry_run");
+    assert_eq!(dry.entries.len(), report.entries.len());
+
+    // A changed amount changes the batch bytes; the stored hash no longer
+    // matches, so the planner fails closed instead of reusing a nonce.
+    sqlx::query(
+        "UPDATE payout_intents
+            SET amount_qu = 11
+          WHERE epoch = $1 AND recipient = 'RECIPIENT-EXTRA-1'",
+    )
+    .bind(seeds.epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = plan_batches(&pool, seeds.epoch, false, 10)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "batch_plan_changed");
+}
+
+#[tokio::test]
+async fn canary_statement_reconciles_180_identities() {
+    let Some(pool) = test_pool().await else {
+        return;
+    };
+    let epoch = 242i64;
+    // One realistic closed cycle: 180 seats at 1,000,000 QU each, provider 6%,
+    // pool 1.2%, leaving 167,040,000 QU distributable.
+    sqlx::query(
+        "INSERT INTO epoch_cycles (
+            epoch, status, gross_qu, provider_fee_qu, pool_fee_qu,
+            distributable_qu, provider_fee_ppm, pool_fee_ppm, closed_at
+         ) VALUES ($1, 'closed', 180000000, 10800000, 2160000,
+                   167040000, 60000, 12000, now())",
+    )
+    .bind(epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO workers (worker_id, name, version, token_hash)
+         SELECT 'canary-' || lpad(i::text, 3, '0'), 'canary', '0.1.0',
+                'canary-hash-' || i
+           FROM generate_series(1, 180) i",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO payout_recipients (worker_id, recipient)
+         SELECT id, 'RECIPIENT-' || worker_id
+           FROM workers
+          WHERE worker_id LIKE 'canary-%'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO revenue_observations (
+            epoch, identity, amount_qu, source, reference, confidence, donation_applied
+         )
+         SELECT $1, repeat('C', 57) || lpad(i::text, 3, '0'), 1000000,
+                'canary', 'canary-' || i, 'final', true
+           FROM generate_series(1, 180) i",
+    )
+    .bind(epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ledger_transactions (epoch, kind, reference)
+         SELECT $1, 'miner_allocation', 'canary:' || $1 || ':' || worker_id
+           FROM workers
+          WHERE worker_id LIKE 'canary-%'",
+    )
+    .bind(epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO ledger_postings (transaction_id, account, amount)
+         SELECT t.id, 'L:MINER:UNPAID:' || w.worker_id, -928000
+           FROM ledger_transactions t
+           JOIN workers w ON t.reference = 'canary:' || $1 || ':' || w.worker_id
+          WHERE t.epoch = $1",
+    )
+    .bind(epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE indexer_state SET tick = 1200 WHERE singleton")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let plan = plan_epoch(&pool, epoch, false).await.unwrap();
+    assert_eq!(plan.created, 180);
+    assert_eq!(plan.planned_qu, "167040000");
+    sqlx::query(
+        "UPDATE payout_intents
+            SET status = 'approved', approval_count = 2
+          WHERE epoch = $1",
+    )
+    .bind(epoch)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let batches = plan_batches(&pool, epoch, false, 0).await.unwrap();
+    assert_eq!(batches.committed_intents, 180);
+    assert_eq!(batches.batches, 8);
+    assert_eq!(batches.nonces_saved, 172);
+    assert_eq!(batches.nonce_efficiency_ppm, 44_444);
+    assert_eq!(batches.total_qu, "167040000");
+    let counts: Vec<u32> = batches
+        .entries
+        .iter()
+        .map(|entry| entry.recipient_count)
+        .collect();
+    assert_eq!(counts, vec![25, 25, 25, 25, 25, 25, 25, 5]);
+    let nonces: std::collections::BTreeSet<&str> = batches
+        .entries
+        .iter()
+        .map(|entry| entry.nonce.as_str())
+        .collect();
+    assert_eq!(nonces.len(), 8);
+
+    let first = reconcile(&pool, Some(epoch), "canary-ops").await.unwrap();
+    assert_eq!(first.report.status, "zero_variance");
+    assert_eq!(first.report.totals.received_qu, "180000000");
+    assert_eq!(first.report.totals.operations_cost_qu, "12960000");
+    assert_eq!(first.report.totals.distributable_qu, "167040000");
+    assert_eq!(first.report.totals.funded_qu, "167040000");
+    assert_eq!(first.report.totals.liability_qu, "167040000");
+    assert_eq!(first.report.totals.shortfall_qu, "0");
+    assert_eq!(first.report.totals.variance_qu, "0");
+    assert!(first.report.duplicate_suspicions.is_empty());
+    let epoch_report = &first.report.epochs[0];
+    assert!(epoch_report.funding_ok);
+    assert_eq!(epoch_report.batch_count, 8);
+    assert_eq!(epoch_report.nonces_saved, 172);
+    assert_eq!(epoch_report.nonce_efficiency_ppm, 44_444);
+
+    // The statement core is deterministic across runs; only the timestamp and
+    // its hash change.
+    let second = reconcile(&pool, Some(epoch), "canary-ops").await.unwrap();
+    let mut left = serde_json::to_value(&first.report).unwrap();
+    let mut right = serde_json::to_value(&second.report).unwrap();
+    for value in [&mut left, &mut right] {
+        let map = value.as_object_mut().unwrap();
+        map.remove("generated_at");
+        map.remove("report_sha256");
+    }
+    assert_eq!(left, right);
 }
 
 #[tokio::test]
@@ -819,6 +1220,22 @@ async fn http_flow_plans_approves_and_freezes_instruction() {
         first["instruction_sha256"], second["instruction_sha256"],
         "frozen instruction is stable"
     );
+
+    let (status, batch) = call(
+        Router::clone(&service),
+        "POST",
+        "/v1/payout/batch",
+        Some("payout-token"),
+        None,
+        Some(json!({"epoch": seeds.epoch, "dry_run": true, "fee_qu": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    assert_eq!(batch["batches"], 1);
+    assert_eq!(batch["committed_intents"], 1);
+    assert_eq!(batch["nonces_saved"], 0);
+    assert_eq!(batch["nonce_efficiency_ppm"], 1_000_000);
+    assert_eq!(batch["total_qu"], "1000");
 
     let (status, body) = call(
         service,

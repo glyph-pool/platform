@@ -53,7 +53,22 @@ pub struct EpochReconcile {
     pub liability_qu: String,
     pub variance_qu: String,
     pub revenue_qu: String,
+    /// Final/attested revenue after the donation table.
+    pub received_qu: String,
     pub gross_qu: Option<String>,
+    pub operations_cost_qu: String,
+    pub distributable_qu: String,
+    /// Received revenue after the provider + pool operations cost.
+    pub funded_qu: String,
+    /// `max(0, max(liability, distributable) - funded)`.
+    pub shortfall_qu: String,
+    /// `max(0, committed - funded)`.
+    pub unfunded_commitment_qu: String,
+    pub funding_ok: bool,
+    /// Ceiling of committed intents divided by the batch recipient cap.
+    pub batch_count: i64,
+    pub nonces_saved: i64,
+    pub nonce_efficiency_ppm: i64,
     pub legacy_payout_qu: String,
     pub unmatched_receipt_qu: String,
     pub duplicate_suspicion: bool,
@@ -68,6 +83,12 @@ pub struct ReconcileTotals {
     pub liability_qu: String,
     pub variance_qu: String,
     pub revenue_qu: String,
+    pub received_qu: String,
+    pub operations_cost_qu: String,
+    pub distributable_qu: String,
+    pub funded_qu: String,
+    pub shortfall_qu: String,
+    pub unfunded_commitment_qu: String,
     pub legacy_payouts_qu: String,
     pub unmatched_receipt_qu: String,
 }
@@ -98,6 +119,9 @@ pub struct StoredReconciliation {
 struct CycleRow {
     closed: bool,
     gross_qu: Option<String>,
+    provider_fee_qu: String,
+    pool_fee_qu: String,
+    distributable_qu: String,
 }
 
 /// Reconcile one epoch, or every epoch present in the payout/revenue tables.
@@ -143,6 +167,7 @@ pub async fn reconcile(
     };
 
     let mut intents: BTreeMap<i64, BTreeMap<String, i128>> = BTreeMap::new();
+    let mut intent_counts: BTreeMap<i64, BTreeMap<String, i64>> = BTreeMap::new();
     let intent_rows = sqlx::query(
         "SELECT epoch, status, count(*) AS count,
                 COALESCE(sum(amount_qu), 0)::numeric(38, 0)::text AS amount_qu
@@ -159,7 +184,14 @@ pub async fn reconcile(
         let amount: String = row.try_get("amount_qu")?;
         let parsed = parse_qu_i128(&amount)
             .ok_or_else(|| PayoutError::Internal(format!("intent_amount_not_integer:{epoch}")))?;
-        intents.entry(epoch).or_default().insert(status, parsed);
+        intents
+            .entry(epoch)
+            .or_default()
+            .insert(status.clone(), parsed);
+        intent_counts
+            .entry(epoch)
+            .or_default()
+            .insert(status, row.try_get("count")?);
     }
 
     let mut liabilities: BTreeMap<i64, i128> = BTreeMap::new();
@@ -179,8 +211,24 @@ pub async fn reconcile(
     }
 
     let mut revenues: BTreeMap<i64, i128> = BTreeMap::new();
+    let mut received: BTreeMap<i64, i128> = BTreeMap::new();
+    let mut confirmed: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut unconfirmed: BTreeMap<i64, i64> = BTreeMap::new();
     let revenue_rows = sqlx::query(
-        "SELECT epoch, COALESCE(sum(amount_qu), 0)::numeric(38, 0)::text AS amount_qu
+        "SELECT epoch,
+                COALESCE(sum(amount_qu), 0)::numeric(38, 0)::text AS amount_qu,
+                COALESCE(sum(amount_qu) FILTER (
+                    WHERE confidence IN ('final', 'attested')
+                      AND donation_applied IS TRUE
+                ), 0)::numeric(38, 0)::text AS received_qu,
+                count(*) FILTER (
+                    WHERE confidence IN ('final', 'attested')
+                      AND donation_applied IS TRUE
+                ) AS confirmed,
+                count(*) FILTER (
+                    WHERE confidence NOT IN ('final', 'attested')
+                       OR donation_applied IS NOT TRUE
+                ) AS unconfirmed
          FROM revenue_observations
          WHERE epoch = ANY($1)
          GROUP BY epoch",
@@ -189,12 +237,19 @@ pub async fn reconcile(
     .fetch_all(pool)
     .await?;
     for row in revenue_rows {
-        revenues.insert(row.try_get("epoch")?, parse_amount(&row, "amount_qu")?);
+        let epoch: i64 = row.try_get("epoch")?;
+        revenues.insert(epoch, parse_amount(&row, "amount_qu")?);
+        received.insert(epoch, parse_amount(&row, "received_qu")?);
+        confirmed.insert(epoch, row.try_get("confirmed")?);
+        unconfirmed.insert(epoch, row.try_get("unconfirmed")?);
     }
 
     let mut cycles: BTreeMap<i64, CycleRow> = BTreeMap::new();
     let cycle_rows = sqlx::query(
-        "SELECT epoch, status, gross_qu::text AS gross_qu
+        "SELECT epoch, status, gross_qu::text AS gross_qu,
+                provider_fee_qu::text AS provider_fee_qu,
+                pool_fee_qu::text AS pool_fee_qu,
+                distributable_qu::text AS distributable_qu
          FROM epoch_cycles
          WHERE epoch = ANY($1)",
     )
@@ -208,6 +263,9 @@ pub async fn reconcile(
             CycleRow {
                 closed: status == "closed",
                 gross_qu: Some(row.try_get("gross_qu")?),
+                provider_fee_qu: row.try_get("provider_fee_qu")?,
+                pool_fee_qu: row.try_get("pool_fee_qu")?,
+                distributable_qu: row.try_get("distributable_qu")?,
             },
         );
     }
@@ -362,6 +420,139 @@ pub async fn reconcile(
         });
     }
 
+    let duplicate_intent_nonces = sqlx::query(
+        "SELECT epoch, instruction->>'nonce' AS nonce, count(*) AS count
+         FROM payout_intents
+         WHERE instruction IS NOT NULL
+           AND instruction->>'nonce' IS NOT NULL
+           AND epoch = ANY($1)
+         GROUP BY epoch, instruction->>'nonce'
+         HAVING count(*) > 1",
+    )
+    .bind(&epochs)
+    .fetch_all(pool)
+    .await?;
+    for row in duplicate_intent_nonces {
+        suspicions.push(DuplicateSuspicion {
+            epoch: row.try_get("epoch")?,
+            kind: "intent_nonce_reused",
+            detail: row.try_get::<String, _>("nonce")?,
+            count: row.try_get("count")?,
+        });
+    }
+
+    let instruction_without_hash = sqlx::query(
+        "SELECT epoch, count(*) AS count
+         FROM payout_intents
+         WHERE status = 'instruction_ready'
+           AND (instruction_sha256 IS NULL OR btrim(instruction_sha256) = '')
+           AND epoch = ANY($1)
+         GROUP BY epoch",
+    )
+    .bind(&epochs)
+    .fetch_all(pool)
+    .await?;
+    for row in instruction_without_hash {
+        suspicions.push(DuplicateSuspicion {
+            epoch: row.try_get("epoch")?,
+            kind: "instruction_ready_without_hash",
+            detail: "instruction_ready intent has no frozen hash".to_owned(),
+            count: row.try_get("count")?,
+        });
+    }
+
+    let duplicate_batch_nonces = sqlx::query(
+        "SELECT epoch, nonce, count(*) AS count
+         FROM payout_batches
+         WHERE epoch = ANY($1)
+         GROUP BY epoch, nonce
+         HAVING count(*) > 1",
+    )
+    .bind(&epochs)
+    .fetch_all(pool)
+    .await?;
+    for row in duplicate_batch_nonces {
+        suspicions.push(DuplicateSuspicion {
+            epoch: row.try_get("epoch")?,
+            kind: "batch_nonce_reused",
+            detail: row.try_get::<String, _>("nonce")?,
+            count: row.try_get("count")?,
+        });
+    }
+
+    let mut batch_amounts: BTreeMap<i64, i128> = BTreeMap::new();
+    let batch_amount_rows = sqlx::query(
+        "SELECT b.epoch,
+                COALESCE(sum(bi.amount_qu), 0)::numeric(38, 0)::text AS amount_qu
+         FROM payout_batches b
+         LEFT JOIN payout_batch_items bi ON bi.batch_id = b.id
+         WHERE b.epoch = ANY($1)
+         GROUP BY b.epoch",
+    )
+    .bind(&epochs)
+    .fetch_all(pool)
+    .await?;
+    for row in batch_amount_rows {
+        batch_amounts.insert(row.try_get("epoch")?, parse_amount(&row, "amount_qu")?);
+    }
+
+    let mut batch_counts: BTreeMap<i64, i64> = BTreeMap::new();
+    let batch_count_rows = sqlx::query(
+        "SELECT epoch, count(*) AS count
+         FROM payout_batches
+         WHERE epoch = ANY($1)
+         GROUP BY epoch",
+    )
+    .bind(&epochs)
+    .fetch_all(pool)
+    .await?;
+    for row in batch_count_rows {
+        batch_counts.insert(row.try_get("epoch")?, row.try_get("count")?);
+    }
+
+    let mut committed_by_epoch: BTreeMap<i64, i128> = BTreeMap::new();
+    let mut committed_count_by_epoch: BTreeMap<i64, i64> = BTreeMap::new();
+    for epoch in &epochs {
+        let states = intents.get(epoch);
+        let counts = intent_counts.get(epoch);
+        committed_by_epoch.insert(
+            *epoch,
+            state_amount(states, "approved")
+                + state_amount(states, "instruction_ready")
+                + state_amount(states, "paid"),
+        );
+        committed_count_by_epoch.insert(
+            *epoch,
+            state_count(counts, "approved")
+                + state_count(counts, "instruction_ready")
+                + state_count(counts, "paid"),
+        );
+    }
+
+    for (epoch, amount) in &batch_amounts {
+        let committed = committed_by_epoch.get(epoch).copied().unwrap_or(0);
+        if *amount != committed {
+            suspicions.push(DuplicateSuspicion {
+                epoch: *epoch,
+                kind: "batch_committed_mismatch",
+                detail: format!("batched_qu={amount} committed_qu={committed}"),
+                count: 1,
+            });
+        }
+    }
+    for (epoch, count) in &batch_counts {
+        let committed = committed_count_by_epoch.get(epoch).copied().unwrap_or(0);
+        let expected = expected_batch_count(committed);
+        if *count != expected {
+            suspicions.push(DuplicateSuspicion {
+                epoch: *epoch,
+                kind: "batch_count_mismatch",
+                detail: format!("stored={count} expected={expected}"),
+                count: 1,
+            });
+        }
+    }
+
     let mut epoch_reports = Vec::with_capacity(epochs.len());
     let mut unmatched_receipts = Vec::new();
     let mut duplicate_epochs: BTreeSet<i64> = BTreeSet::new();
@@ -376,18 +567,57 @@ pub async fn reconcile(
             + state_amount(states, "approved")
             + state_amount(states, "instruction_ready")
             + state_amount(states, "paid");
-        let committed = state_amount(states, "approved")
-            + state_amount(states, "instruction_ready")
-            + state_amount(states, "paid");
+        let committed = committed_by_epoch.get(epoch).copied().unwrap_or(0);
         let paid = state_amount(states, "paid");
         let cancelled = state_amount(states, "cancelled");
         let liability = liabilities.get(epoch).copied().unwrap_or(0);
         let variance = planned - liability;
         let revenue = revenues.get(epoch).copied().unwrap_or(0);
+        let received_qu = received.get(epoch).copied().unwrap_or(0);
+        let confirmed_count = confirmed.get(epoch).copied().unwrap_or(0);
+        let unconfirmed_count = unconfirmed.get(epoch).copied().unwrap_or(0);
         let legacy_total = legacy.get(epoch).copied().unwrap_or(0);
         let cycle = cycles.get(epoch);
         let closed = cycle.map(|cycle| cycle.closed).unwrap_or(false);
         let gross = cycle.and_then(|cycle| cycle.gross_qu.clone());
+        let (operations_cost, distributable) = match cycle {
+            Some(cycle) => (
+                parse_qu_i128(&cycle.provider_fee_qu)
+                    .ok_or_else(|| PayoutError::Internal("cycle_fee_not_integer".to_owned()))?
+                    + parse_qu_i128(&cycle.pool_fee_qu)
+                        .ok_or_else(|| PayoutError::Internal("cycle_fee_not_integer".to_owned()))?,
+                parse_qu_i128(&cycle.distributable_qu)
+                    .ok_or_else(|| PayoutError::Internal("distributable_not_integer".to_owned()))?,
+            ),
+            None => (0, 0),
+        };
+        let funded = if closed {
+            (received_qu - operations_cost).max(0)
+        } else {
+            0
+        };
+        let (shortfall, unfunded_commitment, funding_ok) = if closed {
+            let shortfall = liability.max(distributable).saturating_sub(funded);
+            let unfunded_commitment = committed.saturating_sub(funded);
+            (
+                shortfall.max(0),
+                unfunded_commitment.max(0),
+                shortfall <= 0
+                    && unfunded_commitment <= 0
+                    && unconfirmed_count == 0
+                    && confirmed_count > 0,
+            )
+        } else {
+            (0, 0, false)
+        };
+        let committed_count = committed_count_by_epoch.get(epoch).copied().unwrap_or(0);
+        let batch_count = expected_batch_count(committed_count);
+        let nonces_saved = (committed_count - batch_count).max(0);
+        let nonce_efficiency_ppm = if committed_count > 0 {
+            batch_count.saturating_mul(1_000_000) / committed_count
+        } else {
+            0
+        };
 
         let (unmatched_receipt, reason) = if !closed && revenue != 0 {
             (revenue, Some("epoch_not_closed"))
@@ -397,6 +627,7 @@ pub async fn reconcile(
                     (revenue - gross, Some("revenue_exceeds_close"))
                 }
                 Some(gross) if gross != revenue => (revenue - gross, Some("close_exceeds_revenue")),
+                _ if unconfirmed_count > 0 => (revenue - received_qu, Some("revenue_not_final")),
                 _ => (0, None),
             }
         } else {
@@ -421,7 +652,17 @@ pub async fn reconcile(
             liability_qu: liability.to_string(),
             variance_qu: variance.to_string(),
             revenue_qu: revenue.to_string(),
+            received_qu: received_qu.to_string(),
             gross_qu: gross,
+            operations_cost_qu: operations_cost.to_string(),
+            distributable_qu: distributable.to_string(),
+            funded_qu: funded.to_string(),
+            shortfall_qu: shortfall.to_string(),
+            unfunded_commitment_qu: unfunded_commitment.to_string(),
+            funding_ok,
+            batch_count,
+            nonces_saved,
+            nonce_efficiency_ppm,
             legacy_payout_qu: legacy_total.to_string(),
             unmatched_receipt_qu: unmatched_receipt.to_string(),
             duplicate_suspicion: duplicate_epochs.contains(epoch),
@@ -471,6 +712,38 @@ pub async fn reconcile(
                 .map(|report| report.revenue_qu.as_str()),
         )?
         .to_string(),
+        received_qu: sum_qu(
+            epoch_reports
+                .iter()
+                .map(|report| report.received_qu.as_str()),
+        )?
+        .to_string(),
+        operations_cost_qu: sum_qu(
+            epoch_reports
+                .iter()
+                .map(|report| report.operations_cost_qu.as_str()),
+        )?
+        .to_string(),
+        distributable_qu: sum_qu(
+            epoch_reports
+                .iter()
+                .map(|report| report.distributable_qu.as_str()),
+        )?
+        .to_string(),
+        funded_qu: sum_qu(epoch_reports.iter().map(|report| report.funded_qu.as_str()))?
+            .to_string(),
+        shortfall_qu: sum_qu(
+            epoch_reports
+                .iter()
+                .map(|report| report.shortfall_qu.as_str()),
+        )?
+        .to_string(),
+        unfunded_commitment_qu: sum_qu(
+            epoch_reports
+                .iter()
+                .map(|report| report.unfunded_commitment_qu.as_str()),
+        )?
+        .to_string(),
         legacy_payouts_qu: sum_qu(
             epoch_reports
                 .iter()
@@ -488,7 +761,15 @@ pub async fn reconcile(
     let variance_nonzero = epoch_reports
         .iter()
         .any(|report| report.variance_qu.parse::<i128>().unwrap_or(0) != 0);
-    let status = if !suspicions.is_empty() {
+    let shortfall_nonzero = epoch_reports.iter().any(|report| {
+        report.closed
+            && (report.shortfall_qu.parse::<i128>().unwrap_or(0) != 0
+                || report.unfunded_commitment_qu.parse::<i128>().unwrap_or(0) != 0
+                || !report.funding_ok)
+    });
+    let status = if shortfall_nonzero {
+        "shortfall"
+    } else if !suspicions.is_empty() {
         "duplicate_suspected"
     } else if variance_nonzero {
         "variance"
@@ -538,6 +819,24 @@ fn state_amount(states: Option<&BTreeMap<String, i128>>, state: &str) -> i128 {
         .and_then(|states| states.get(state))
         .copied()
         .unwrap_or(0)
+}
+
+fn state_count(counts: Option<&BTreeMap<String, i64>>, state: &str) -> i64 {
+    counts
+        .and_then(|counts| counts.get(state))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Batch transfers cover at most 25 recipients, so one nonce replaces one
+/// nonce per intent.
+fn expected_batch_count(committed_intents: i64) -> i64 {
+    if committed_intents <= 0 {
+        0
+    } else {
+        (committed_intents + (crate::MAX_BATCH_RECIPIENTS as i64) - 1)
+            / crate::MAX_BATCH_RECIPIENTS as i64
+    }
 }
 
 fn parse_amount(row: &sqlx::postgres::PgRow, column: &str) -> Result<i128, PayoutError> {
