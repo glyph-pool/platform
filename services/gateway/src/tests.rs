@@ -500,7 +500,7 @@ mod database {
         assert_eq!(summary["seats"]["active"], 1);
         assert_eq!(summary["seats"]["known"], true);
         assert_eq!(summary["stale"], false);
-        assert_eq!(summary["counters_source"], "not_indexed");
+        assert_eq!(summary["counters_source"], "dry_run_db");
         assert!(summary["last_success_at"].is_string());
         assert_eq!(summary["fees"]["pool_percent"], 1.2);
         assert_eq!(summary["fees"]["provider_percent"], 6.0);
@@ -566,7 +566,7 @@ mod database {
         assert_eq!(summary["seats"]["known"], true);
         assert!(summary["last_success_at"].is_string());
         assert!(summary["age_secs"].as_i64().unwrap() >= 60);
-        assert_eq!(summary["counters_source"], "not_indexed");
+        assert_eq!(summary["counters_source"], "dry_run_db");
     }
 
     #[tokio::test]

@@ -101,6 +101,9 @@ struct LiveSnapshot {
     epoch: u64,
     tick: u64,
     qualified: Option<u64>,
+    workers_online: u64,
+    leases_active: u64,
+    candidates_verified: u64,
     last_success_at: chrono::DateTime<Utc>,
     age_secs: i64,
     stale: bool,
@@ -171,7 +174,13 @@ impl GatewayState {
                     COALESCE(p.qualified_indexed, false) AS qualified_indexed,
                     (p.epoch = c.epoch) AS assignments_match,
                     (SELECT count(*) FROM pool_assignments a
-                      WHERE a.epoch = c.epoch AND a.qualified) AS qualified
+                      WHERE a.epoch = c.epoch AND a.qualified) AS qualified,
+                    (SELECT count(*) FROM dry_run_workers) AS workers_online,
+                    (SELECT count(*) FROM dry_run_leases l
+                      WHERE l.epoch = c.epoch AND l.expires_at_tick > c.tick) AS leases_active,
+                    (SELECT count(*) FROM dry_run_candidates dc
+                      JOIN dry_run_leases l ON l.lease_id = dc.lease_id
+                      WHERE l.epoch = c.epoch AND dc.verdict = 'accepted') AS candidates_verified
                FROM epoch_contexts c
                CROSS JOIN indexer_state s
                LEFT JOIN pool_snapshots p ON p.epoch = c.epoch
@@ -200,6 +209,9 @@ impl GatewayState {
         let qualified_indexed: bool = row.try_get("qualified_indexed").unwrap_or(false);
         let assignments_match: Option<bool> = row.try_get("assignments_match").ok().flatten();
         let qualified: i64 = row.try_get("qualified").unwrap_or(0);
+        let workers_online: i64 = row.try_get("workers_online").unwrap_or(0);
+        let leases_active: i64 = row.try_get("leases_active").unwrap_or(0);
+        let candidates_verified: i64 = row.try_get("candidates_verified").unwrap_or(0);
         let age = Utc::now() - last_success_at;
         let age_secs = age.num_seconds().max(0);
         // Seats are only known when the provider indexed this epoch's seat
@@ -213,6 +225,9 @@ impl GatewayState {
             epoch: epoch.max(0) as u64,
             tick: tick.max(0) as u64,
             qualified: seats_known.then_some(qualified.max(0) as u64),
+            workers_online: workers_online.max(0) as u64,
+            leases_active: leases_active.max(0) as u64,
+            candidates_verified: candidates_verified.max(0) as u64,
             last_success_at,
             age_secs,
             stale,
@@ -851,10 +866,10 @@ async fn pool_summary(State(state): State<GatewayState>) -> Json<PoolSummary> {
                 stale: snapshot.stale,
                 last_success_at: Some(snapshot.last_success_at.to_rfc3339()),
                 age_secs: Some(snapshot.age_secs),
-                counters_source: "not_indexed".to_owned(),
-                workers_online: 0,
-                leases_active: 0,
-                candidates_verified: 0,
+                counters_source: "dry_run_db".to_owned(),
+                workers_online: snapshot.workers_online,
+                leases_active: snapshot.leases_active,
+                candidates_verified: snapshot.candidates_verified,
                 seats: Seats {
                     target: SEATS_TARGET,
                     active: snapshot.qualified,
