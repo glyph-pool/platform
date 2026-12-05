@@ -329,6 +329,19 @@ async fn mount_provider(server: &MockServer, advance_threshold: i64) {
         .mount(server)
         .await;
     Mock::given(method("GET"))
+        .and(path("/v1/ant/parents/110/1/ann"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "mode": "live",
+            "parentTick": 110,
+            "parentIndex": 1,
+            "epoch": 242,
+            "status": "ok",
+            "annBytes": 4,
+            "annHex": "0e0f1011"
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
         .and(path("/v1/ant/solutions/ant-existing"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "dedupId": "ant-existing",
@@ -626,7 +639,7 @@ async fn poll_persists_context_assignments_tenant_anchor_and_task_data() {
     assert_eq!(inventory.total_balance_qu, 5_000_000);
     assert_eq!(inventory.roots_indexed, 1);
     assert_eq!(inventory.tree_nodes, 2);
-    assert_eq!(inventory.parent_anns, 1);
+    assert_eq!(inventory.parent_anns, 2);
     assert_eq!(inventory.computor_count, 2);
     assert_eq!(inventory.batch_count, 1);
     assert!(

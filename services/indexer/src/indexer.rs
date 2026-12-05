@@ -504,10 +504,15 @@ impl IndexerState {
             for tree in &trees {
                 for page in &tree.pages {
                     for node in page.value.nodes.iter().flatten() {
-                        if node.parent_index == u32::MAX as i64 || node.parent_tick <= 0 {
-                            continue;
+                        // Fetch each tree node's own ANN. A child lease
+                        // inherits this network, and a deeper node's parent ANN
+                        // is already covered by the parent node's own row. This
+                        // is what lets the scheduler extend a fresh root child;
+                        // fetching only parent links left root children
+                        // unreachable.
+                        if node.self_index != u32::MAX as i64 && node.self_tick > 0 {
+                            parents.insert((node.self_tick, node.self_index));
                         }
-                        parents.insert((node.parent_tick, node.parent_index));
                     }
                 }
             }

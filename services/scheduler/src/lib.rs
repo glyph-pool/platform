@@ -64,6 +64,9 @@ pub struct SchedulerConfig {
     pub token: String,
     pub staleness: Duration,
     pub nonce_count: u64,
+    pub parent_nonce_count: u64,
+    pub nonce_l: Option<u8>,
+    pub nonce_k: Option<u8>,
     pub lease_ttl_ticks: i64,
     pub seat_mode: SeatMode,
     pub explore_percent: u8,
@@ -98,6 +101,24 @@ impl SchedulerConfig {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(1)
             .clamp(1, 2048);
+        let parent_nonce_count = env::var("LEASE_PARENT_NONCE_COUNT")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(512)
+            .clamp(1, 8192);
+        let nonce_l = env::var("SCHEDULER_NONCE_L")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<u8>().ok())
+            .filter(|value| (1..=15).contains(value));
+        let nonce_k = env::var("SCHEDULER_NONCE_K")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<u8>().ok());
         let lease_ttl_ticks = env::var("LEASE_TTL_TICKS")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -125,6 +146,9 @@ impl SchedulerConfig {
             token,
             staleness,
             nonce_count,
+            parent_nonce_count,
+            nonce_l,
+            nonce_k,
             lease_ttl_ticks,
             seat_mode,
             explore_percent,
@@ -140,6 +164,9 @@ pub struct SchedulerState {
     token: Arc<str>,
     staleness: Duration,
     nonce_count: u64,
+    parent_nonce_count: u64,
+    nonce_l: Option<u8>,
+    nonce_k: Option<u8>,
     lease_ttl_ticks: i64,
     draining: bool,
     seat_mode: SeatMode,
@@ -164,6 +191,9 @@ impl SchedulerState {
             token: Arc::from(token.into().into_boxed_str()),
             staleness,
             nonce_count: 1,
+            parent_nonce_count: 1,
+            nonce_l: None,
+            nonce_k: None,
             lease_ttl_ticks: LEASE_TTL_TICKS,
             draining: std::env::var("SCHEDULER_DRAIN")
                 .ok()
@@ -181,7 +211,8 @@ impl SchedulerState {
     /// Set the number of nonces a lease authorises. The worker may pick any
     /// offset in `[0, nonce_count)` from the base nonce.
     pub fn with_nonce_count(mut self, nonce_count: u64) -> Self {
-        self.nonce_count = nonce_count.clamp(1, 2048);
+        self.nonce_count = nonce_count.clamp(1, 8192);
+        self.parent_nonce_count = self.nonce_count;
         self
     }
 
@@ -668,14 +699,31 @@ async fn select_lease(
     }
 
     let lease_id = format!("l_{}_{}", context.epoch, Uuid::new_v4().simple());
+    // L and K are excluded from the walk seed, so a pool can tune them without
+    // changing candidate identity. The defaults preserve the provider rules;
+    // operators can set a non-greedy explore profile (for example L=3, K=64)
+    // once benchmarked on the live task.
+    let lease_l = state
+        .nonce_l
+        .map(|value| value.clamp(l_min as u8, l_max as u8))
+        .unwrap_or(l_min as u8);
+    let lease_k = state
+        .nonce_k
+        .map(|value| value.clamp(k_min as u8, k_max as u8))
+        .unwrap_or(if parent.is_some() { k as u8 } else { 0 });
     let nonce = canonical_nonce(
         worker_id,
         &lease_id,
         ordinal,
         context.epoch,
-        l_min as u8,
-        k as u8,
+        lease_l,
+        lease_k,
     );
+    let lease_nonce_count = if parent.is_some() {
+        state.parent_nonce_count
+    } else {
+        state.nonce_count
+    };
     let targets = hex(&target_bytes);
     let task_hash = sha256_hex(&target_bytes);
 
@@ -701,7 +749,7 @@ async fn select_lease(
             epoch: context.epoch.max(0) as u64,
             anchor_tick: anchor_tick.max(0) as u64,
             nonce_start: 0,
-            nonce_count: state.nonce_count,
+            nonce_count: lease_nonce_count,
             task_hash,
             expires_at_tick: (context.tick + state.lease_ttl_ticks).max(0) as u64,
             parent_tick: parent.as_ref().map_or(0, |node| node.tick.max(0) as u64),
