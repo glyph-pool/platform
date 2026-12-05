@@ -1337,7 +1337,11 @@ async fn load_identity(
     .bind(tick)
     .bind(freshness_window.max(0))
     .bind(SEAT_LANE_LIMIT)
-    .bind(focus)
+    .bind(if state.identity_allowlist.is_empty() {
+        focus.to_vec()
+    } else {
+        state.identity_allowlist.clone()
+    })
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
