@@ -126,6 +126,18 @@ gp_scorer* gp_scorer_new(const uint8_t* seed, const uint8_t* task, std::size_t t
 
 void gp_scorer_free(gp_scorer* handle) { delete handle; }
 
+uint32_t gp_scorer_load_targets(gp_scorer* handle, const uint8_t* targets,
+                                std::size_t count) {
+    if (handle == nullptr || (targets == nullptr && count != 0)) {
+        return GP_STATUS_ARGUMENT;
+    }
+    std::string error;
+    if (!handle->engine->load_targets(targets, count, &error)) {
+        return GP_STATUS_TASK;
+    }
+    return GP_STATUS_OK;
+}
+
 int32_t gp_scorer_kernel(const gp_scorer* handle) {
     return handle->engine->kind() == gp::EngineKind::Avx2 ? 2 : 1;
 }

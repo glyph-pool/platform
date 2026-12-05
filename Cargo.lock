@@ -707,11 +707,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "glyph-pool-common",
  "glyph-pool-scorer",
+ "http-body-util",
  "serde",
  "serde_json",
+ "sha2",
+ "sqlx",
  "tokio",
+ "tower",
+ "tracing",
 ]
 
 [[package]]

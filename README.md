@@ -8,7 +8,7 @@ The gateway still implements the worker/lease demo against **in-memory state**,
 but the indexer is real: it polls a read-only upstream provider, persists the
 epoch context, hosted assignments, tenant float and anchors/task data in
 Postgres, and the gateway reports `mode: "live"` from that snapshot when it is
-fresh. The verifier has a real bpp9000 scorer core (`crates/scorer`) and replays pinned golden fixtures; live verification returns `not_configured` until indexer-bound epoch/task state is wired. Submission and payouts remain placeholders.
+fresh. The verifier has a real bpp9000 scorer core (`crates/scorer`) and replays pinned golden fixtures. When `DATABASE_URL` is set it also replays a live root-child candidate from `dry_run_leases` plus indexed epoch/task/anchor/root state; missing or inconsistent state returns `not_configured`. Submission and payouts remain placeholders.
 
 ## Layout
 
@@ -19,7 +19,7 @@ crates/protocol     serde types for the gateway contract (unit tested)
 crates/scorer       native bpp9000 scorer core + safe Rust wrapper + vector CLI
 services/gateway    worker registration, leases, candidate intake, pool summary
 services/scheduler  GET  /v1/scheduler/status
-services/verifier   POST /v1/verify              -> bpp9000 replay (golden fixtures; live not_configured)
+services/verifier   POST /v1/verify              -> bpp9000 fixture replay + DB-bound live root-child replay
 services/indexer    live provider indexer: GET /v1/indexer/status
 services/submitter  GET  /v1/submitter/status
 services/accounting GET  /v1/accounting/summary
@@ -186,8 +186,8 @@ mixed across modes.
   values. `seats.active` is `0` in demo mode and comes from the index in live
   mode.
 - CORS is fully permissive for the web app.
-- No candidate is verified and nothing is submitted upstream. `POST /v1/verify`
-  returns `501`; bpp9000 replay verification is the next implementation step.
+- The verifier reads indexed state and never writes or submits upstream. Candidate
+  submission, claims and releases remain disabled.
 
 ## Store schema
 
