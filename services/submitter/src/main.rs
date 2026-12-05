@@ -1,7 +1,7 @@
 use glyph_pool_common::{service_name, Metrics};
 use glyph_pool_provider::{ProviderClient, ProviderConfig};
 use glyph_pool_provider_write::{ProviderWriter, WriteConfig};
-use glyph_pool_submitter::{config::SubmitterConfig, router, SubmitterState};
+use glyph_pool_submitter::{config::SubmitterConfig, router, spawn_background, SubmitterState};
 use sqlx::postgres::PgPoolOptions;
 
 #[tokio::main]
@@ -34,5 +34,6 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!(%error, "could not persist submitter mode; status will report the database error");
     }
 
+    spawn_background(state.clone());
     glyph_pool_common::serve_with_metrics(service, router(state), metrics).await
 }

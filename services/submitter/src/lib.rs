@@ -84,6 +84,13 @@ impl SubmitterState {
         &self.inner.config
     }
 
+    pub fn background_ready(&self) -> bool {
+        self.inner.config.mode.is_enabled()
+            && self.inner.database.is_some()
+            && self.inner.writer.is_some()
+            && self.inner.reader.is_some()
+    }
+
     pub(crate) fn pool(&self) -> Option<&PgPool> {
         self.inner.database.as_ref()
     }
@@ -119,6 +126,36 @@ impl SubmitterState {
         }
         Ok(())
     }
+}
+
+/// Run the submitter on a fixed cadence when enabled. The run lock makes a
+/// background pass and an operator-triggered pass mutually exclusive.
+pub fn spawn_background(state: SubmitterState) {
+    if !state.background_ready() {
+        return;
+    }
+    let seconds = std::env::var("SUBMITTER_INTERVAL_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(30);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(seconds));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match run(&state).await {
+                Ok(outcome) => tracing::debug!(
+                    submitted = outcome.submitted,
+                    retried = outcome.retried,
+                    polled = outcome.polled,
+                    breaker_open = outcome.breaker_open,
+                    "submitter pass"
+                ),
+                Err(error) => tracing::warn!(%error, "submitter pass failed"),
+            }
+        }
+    });
 }
 
 pub fn router(state: SubmitterState) -> Router {
