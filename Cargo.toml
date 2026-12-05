@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/common",
     "crates/protocol",
+    "crates/scorer",
     "services/gateway",
     "services/scheduler",
     "services/verifier",
@@ -21,6 +22,7 @@ rust-version = "1.100"
 [workspace.dependencies]
 glyph-pool-common = { path = "crates/common" }
 glyph-pool-protocol = { path = "crates/protocol" }
+glyph-pool-scorer = { path = "crates/scorer" }
 anyhow = "1"
 axum = "0.8"
 http-body-util = "0.1"

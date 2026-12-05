@@ -5,18 +5,22 @@ skeletons that will grow into scheduling, verification, indexing, submission,
 accounting, payouts and governance.
 
 This is a scaffold. The gateway implements the public contract against
-**in-memory state**; the other services expose health endpoints and a single
-placeholder route. Nothing here performs verification, submission or payouts,
-and no database or upstream network call is made.
+**in-memory state**; most services expose health endpoints and a single
+placeholder route. The verifier has a real bpp9000 scorer core
+(`crates/scorer`) and replays pinned golden fixtures, but live verification
+returns `not_configured` until indexer-bound epoch, task and parent state are
+wired. Nothing here performs submission or payouts, and no database or
+upstream network call is made.
 
 ## Layout
 
 ```
 crates/common       HTTP runtime: tracing, graceful shutdown, /healthz, /readyz, /metrics
 crates/protocol     serde types for the gateway contract (unit tested)
+crates/scorer       native bpp9000 scorer core + safe Rust wrapper + vector CLI
 services/gateway    worker registration, leases, candidate intake, pool summary
 services/scheduler  GET  /v1/scheduler/status
-services/verifier   POST /v1/verify              -> 501 not_implemented
+services/verifier   POST /v1/verify              -> bpp9000 replay (golden fixtures; live not_configured)
 services/indexer    GET  /v1/indexer/status
 services/submitter  GET  /v1/submitter/status
 services/accounting GET  /v1/accounting/summary
