@@ -816,3 +816,32 @@ fn hex_decode(value: &str) -> Vec<u8> {
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
+
+#[tokio::test]
+async fn expired_reservation_does_not_block_a_new_grant() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    sqlx::query(
+        "INSERT INTO lease_reservations (
+            lease_id, worker_id, epoch, identity, parent_tick, parent_index,
+            expires_at_tick
+         ) VALUES ('l_expired', 'w_old', 242, $1, NULL, NULL, 0)",
+    )
+    .bind("A".repeat(60))
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = app(pool.clone());
+    let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["identity"], "A".repeat(60));
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM lease_reservations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 1);
+}
