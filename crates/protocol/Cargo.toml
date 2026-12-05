@@ -1,0 +1,12 @@
+[package]
+name = "abysspool-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Wire types for the AbyssPool control-plane contract"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

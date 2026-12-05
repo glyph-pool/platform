@@ -1,0 +1,267 @@
+//! Wire types for the AbyssPool control-plane contract.
+//!
+//! These types are shared by the gateway, the web app and miners. They only
+//! describe JSON payloads; persistence and transport live elsewhere.
+
+use serde::{Deserialize, Serialize};
+
+/// Request body for `POST /v1/workers/register`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRegisterRequest {
+    pub name: String,
+    pub version: String,
+}
+
+/// Successful response for `POST /v1/workers/register`.
+///
+/// `token` is returned exactly once. The scaffold gateway keeps it in memory;
+/// production must only persist a hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkerRegisterResponse {
+    pub worker_id: String,
+    pub token: String,
+}
+
+fn default_max_leases() -> u32 {
+    1
+}
+
+/// Request body for `POST /v1/leases:pull`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeasePullRequest {
+    pub worker_id: String,
+    #[serde(default = "default_max_leases")]
+    pub max_leases: u32,
+}
+
+/// A unit of mining work handed to a worker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lease {
+    pub lease_id: String,
+    pub identity: String,
+    pub epoch: u64,
+    pub anchor_tick: u64,
+    pub nonce_start: u64,
+    pub nonce_count: u64,
+    pub task_hash: String,
+    pub expires_at_tick: u64,
+}
+
+/// Response body for a successful `POST /v1/leases:pull`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeasePullResponse {
+    pub lease: Lease,
+}
+
+/// Request body for `POST /v1/candidates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateSubmitRequest {
+    pub lease_id: String,
+    pub worker_id: String,
+    pub nonce: u64,
+    pub score: u64,
+    pub payload_hash: String,
+}
+
+/// Outcome of candidate intake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CandidateStatus {
+    Accepted,
+    Rejected,
+}
+
+/// Response body for `POST /v1/candidates`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateSubmitResponse {
+    pub candidate_id: String,
+    pub status: CandidateStatus,
+    pub reason: Option<String>,
+}
+
+/// Public pool snapshot returned by `GET /v1/pool/summary`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PoolSummary {
+    pub epoch: u64,
+    pub tick: u64,
+    pub workers_online: u64,
+    pub leases_active: u64,
+    pub candidates_verified: u64,
+    pub seats: Seats,
+    pub fees: Fees,
+}
+
+/// Seat allocation inside a pool snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seats {
+    pub target: u64,
+    pub active: u64,
+}
+
+/// Fee configuration inside a pool snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fees {
+    pub pool_percent: f64,
+    pub provider_percent: f64,
+}
+
+/// Public governance listing returned by `GET /v1/governance/proposals`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernanceProposals {
+    pub proposals: Vec<Proposal>,
+}
+
+/// A governance proposal as exposed publicly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub proposal_id: String,
+    pub title: String,
+    pub status: String,
+    pub epoch: u64,
+}
+
+/// Envelope used for API errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorResponse {
+    pub error: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn register_request_matches_contract() {
+        let request: WorkerRegisterRequest =
+            serde_json::from_value(json!({"name": "rig-1", "version": "0.1.0"})).unwrap();
+        assert_eq!(request.name, "rig-1");
+        assert_eq!(request.version, "0.1.0");
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            json!({"name": "rig-1", "version": "0.1.0"})
+        );
+    }
+
+    #[test]
+    fn register_response_round_trips() {
+        let response = WorkerRegisterResponse {
+            worker_id: "w_000001".into(),
+            token: "wk_demo".into(),
+        };
+        let encoded = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            encoded,
+            json!({"worker_id": "w_000001", "token": "wk_demo"})
+        );
+        let decoded: WorkerRegisterResponse = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn lease_pull_request_defaults_to_one_lease() {
+        let request: LeasePullRequest =
+            serde_json::from_value(json!({"worker_id": "w_1"})).unwrap();
+        assert_eq!(request.max_leases, 1);
+    }
+
+    #[test]
+    fn lease_pull_response_uses_contract_field_names() {
+        let lease = Lease {
+            lease_id: "l_000001".into(),
+            identity: "ID-0001".into(),
+            epoch: 228,
+            anchor_tick: 0,
+            nonce_start: 1_000_000,
+            nonce_count: 1_000,
+            task_hash: "ab".repeat(32),
+            expires_at_tick: 120,
+        };
+        let encoded = serde_json::to_value(LeasePullResponse { lease }).unwrap();
+        let fields = encoded["lease"].as_object().unwrap();
+        for name in [
+            "lease_id",
+            "identity",
+            "epoch",
+            "anchor_tick",
+            "nonce_start",
+            "nonce_count",
+            "task_hash",
+            "expires_at_tick",
+        ] {
+            assert!(fields.contains_key(name), "missing {name}");
+        }
+    }
+
+    #[test]
+    fn candidate_status_serializes_lower_case() {
+        assert_eq!(
+            serde_json::to_value(CandidateStatus::Accepted).unwrap(),
+            json!("accepted")
+        );
+        assert_eq!(
+            serde_json::to_value(CandidateStatus::Rejected).unwrap(),
+            json!("rejected")
+        );
+        let rejected: CandidateStatus = serde_json::from_value(json!("rejected")).unwrap();
+        assert_eq!(rejected, CandidateStatus::Rejected);
+    }
+
+    #[test]
+    fn candidate_response_keeps_null_reason() {
+        let response = CandidateSubmitResponse {
+            candidate_id: "c_000001".into(),
+            status: CandidateStatus::Accepted,
+            reason: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&response).unwrap(),
+            json!({"candidate_id": "c_000001", "status": "accepted", "reason": null})
+        );
+    }
+
+    #[test]
+    fn pool_summary_round_trips() {
+        let summary = PoolSummary {
+            epoch: 228,
+            tick: 0,
+            workers_online: 2,
+            leases_active: 1,
+            candidates_verified: 3,
+            seats: Seats {
+                target: 225,
+                active: 0,
+            },
+            fees: Fees {
+                pool_percent: 1.2,
+                provider_percent: 6.0,
+            },
+        };
+        let encoded = serde_json::to_value(&summary).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "epoch": 228,
+                "tick": 0,
+                "workers_online": 2,
+                "leases_active": 1,
+                "candidates_verified": 3,
+                "seats": {"target": 225, "active": 0},
+                "fees": {"pool_percent": 1.2, "provider_percent": 6.0}
+            })
+        );
+        let decoded: PoolSummary = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, summary);
+    }
+
+    #[test]
+    fn empty_governance_listing_matches_contract() {
+        let listing = GovernanceProposals {
+            proposals: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&listing).unwrap(),
+            json!({"proposals": []})
+        );
+    }
+}
