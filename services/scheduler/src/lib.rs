@@ -75,6 +75,8 @@ pub struct SchedulerConfig {
     pub focus_size: usize,
     pub parent_attempts: i64,
     pub arms: Vec<(u8, u8)>,
+    pub uct_c: f64,
+    pub successive_halving: bool,
     pub seed_best_nonce: bool,
     pub lease_ttl_ticks: i64,
     pub seat_mode: SeatMode,
@@ -156,6 +158,16 @@ impl SchedulerConfig {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let uct_c = env::var("SCHEDULER_UCT_C")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            .clamp(0.0, 10.0);
+        let successive_halving = env::var("SCHEDULER_SUCCESSIVE_HALVING")
+            .ok()
+            .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
         let parent_attempts = env::var("SCHEDULER_PARENT_ATTEMPTS")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -213,6 +225,8 @@ impl SchedulerConfig {
             focus_size,
             parent_attempts,
             arms,
+            uct_c,
+            successive_halving,
             seed_best_nonce,
             lease_ttl_ticks,
             seat_mode,
@@ -238,6 +252,8 @@ pub struct SchedulerState {
     focus_size: usize,
     parent_attempts: i64,
     arms: Vec<(u8, u8)>,
+    uct_c: f64,
+    successive_halving: bool,
     seed_best_nonce: bool,
     lease_ttl_ticks: i64,
     draining: bool,
@@ -272,6 +288,8 @@ impl SchedulerState {
             focus_size: 0,
             parent_attempts: 0,
             arms: Vec::new(),
+            uct_c: 0.0,
+            successive_halving: false,
             seed_best_nonce: false,
             lease_ttl_ticks: LEASE_TTL_TICKS,
             draining: std::env::var("SCHEDULER_DRAIN")
@@ -307,6 +325,7 @@ impl SchedulerState {
         self
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn with_focus(
         mut self,
         safe_line: Option<i64>,
@@ -314,6 +333,8 @@ impl SchedulerState {
         focus_size: usize,
         parent_attempts: i64,
         arms: Vec<(u8, u8)>,
+        uct_c: f64,
+        successive_halving: bool,
         seed_best_nonce: bool,
     ) -> Self {
         self.safe_line = safe_line;
@@ -321,6 +342,8 @@ impl SchedulerState {
         self.focus_size = focus_size.clamp(0, 225);
         self.parent_attempts = parent_attempts.clamp(0, 1000);
         self.arms = arms;
+        self.uct_c = uct_c.clamp(0.0, 10.0);
+        self.successive_halving = successive_halving;
         self.seed_best_nonce = seed_best_nonce;
         self
     }
@@ -646,6 +669,7 @@ struct ParentNode {
     index: i64,
     ann: String,
     shift: u32,
+    score: u32,
     attempts: i64,
 }
 
@@ -944,7 +968,18 @@ async fn select_lease(
         seed_nonce.as_ref(),
     );
     let lease_nonce_count = if parent.is_some() {
-        state.parent_nonce_count
+        let full = state.parent_nonce_count;
+        if state.successive_halving {
+            // ASHA-style promotion: small probes first, full range only after
+            // a parent has survived two successive child attempts.
+            match parent.as_ref().map_or(0, |node| node.attempts) {
+                0 => (full / 4).max(1),
+                1 => (full / 2).max(1),
+                _ => full,
+            }
+        } else {
+            full
+        }
     } else {
         state.nonce_count
     };
@@ -1210,7 +1245,8 @@ async fn load_parent_node(
 ) -> Result<(Option<ParentNode>, ParentReason), GrantError> {
     let min_anchor = tick.saturating_sub(freshness_window.max(0));
     let rows = sqlx::query(
-        "SELECT n.self_tick, n.self_index, n.shift, p.ann_hex, p.ann_bytes, p.ann_sha256,
+        "SELECT n.self_tick, n.self_index, n.shift, n.score,
+                p.ann_hex, p.ann_bytes, p.ann_sha256,
                 (SELECT count(*)
                    FROM leases attempted
                   WHERE attempted.epoch = n.epoch
@@ -1307,11 +1343,17 @@ async fn load_parent_node(
         let self_tick: i64 = row.try_get("self_tick").map_err(db_error)?;
         let self_index: i64 = row.try_get("self_index").map_err(db_error)?;
         let attempts: i64 = row.try_get("attempts").map_err(db_error)?;
+        let score: i64 = row.try_get("score").map_err(db_error)?;
+        let Ok(score) = u32::try_from(score) else {
+            skipped_before_choice |= nodes.is_empty();
+            continue;
+        };
         nodes.push(ParentNode {
             tick: self_tick,
             index: self_index,
             ann,
             shift,
+            score,
             attempts,
         });
         if nodes.len() >= top_n {
@@ -1321,10 +1363,31 @@ async fn load_parent_node(
     if nodes.is_empty() {
         return Ok((None, ParentReason::BootstrapRoot));
     }
-    let (index, mut reason) = policy::choose_parent(explore, ordinal, nodes.len());
-    if reason == ParentReason::Best && skipped_before_choice {
-        reason = ParentReason::Rescue;
-    }
+    let (index, reason) = if state.uct_c > 0.0 && nodes.len() > 1 {
+        // UCT over persisted tree visits: exploit low-error nodes, but keep
+        // exploring parents that have received few attempts.
+        let total: f64 = nodes.iter().map(|node| (node.attempts + 1) as f64).sum();
+        let log_total = total.ln().max(0.0);
+        let min_score = nodes.iter().map(|node| node.score).min().unwrap_or(0);
+        let max_score = nodes.iter().map(|node| node.score).max().unwrap_or(0);
+        let span = (max_score.saturating_sub(min_score)).max(1) as f64;
+        let mut best = (f64::NEG_INFINITY, 0usize);
+        for (position, node) in nodes.iter().enumerate() {
+            let reward = (max_score.saturating_sub(node.score) as f64) / span;
+            let visits = (node.attempts + 1) as f64;
+            let value = reward + state.uct_c * (log_total / visits).sqrt();
+            if value > best.0 {
+                best = (value, position);
+            }
+        }
+        (best.1, ParentReason::Uct)
+    } else {
+        let (index, mut chosen) = policy::choose_parent(explore, ordinal, nodes.len());
+        if chosen == ParentReason::Best && skipped_before_choice {
+            chosen = ParentReason::Rescue;
+        }
+        (index, chosen)
+    };
     Ok((Some(nodes.swap_remove(index)), reason))
 }
 

@@ -296,6 +296,8 @@ fn take_next(
 pub enum ParentReason {
     /// The single highest-ranked trustworthy parent.
     Best,
+    /// UCT selected this parent from persisted visit counts.
+    Uct,
     /// A non-best parent from the top-N exploration set.
     ExploreTopN,
     /// No usable tree parent, so the lease is a virtual-root child.
@@ -308,6 +310,7 @@ impl ParentReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Best => "best",
+            Self::Uct => "uct",
             Self::ExploreTopN => "explore_top_n",
             Self::BootstrapRoot => "bootstrap_root",
             Self::Rescue => "rescue",

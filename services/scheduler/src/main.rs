@@ -25,6 +25,8 @@ async fn main() -> anyhow::Result<()> {
             config.focus_size,
             config.parent_attempts,
             config.arms.clone(),
+            config.uct_c,
+            config.successive_halving,
             config.seed_best_nonce,
         )
         .with_lease_ttl_ticks(config.lease_ttl_ticks)
