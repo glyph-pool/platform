@@ -72,6 +72,7 @@ pub struct SchedulerConfig {
     pub safe_line_margin: i64,
     pub focus_size: usize,
     pub parent_attempts: i64,
+    pub arms: Vec<(u8, u8)>,
     pub seed_best_nonce: bool,
     pub lease_ttl_ticks: i64,
     pub seat_mode: SeatMode,
@@ -140,6 +141,19 @@ impl SchedulerConfig {
             .filter(|value| !value.is_empty())
             .and_then(|value| value.parse::<i64>().ok())
             .filter(|value| *value > 0);
+        let arms = env::var("SCHEDULER_LK_ARMS")
+            .ok()
+            .map(|value| {
+                value
+                    .split(',')
+                    .filter_map(|arm| {
+                        let (l, k) = arm.trim().split_once(':')?;
+                        Some((l.parse::<u8>().ok()?, k.parse::<u8>().ok()?))
+                    })
+                    .filter(|(l, _)| (1..=15).contains(l))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let parent_attempts = env::var("SCHEDULER_PARENT_ATTEMPTS")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -196,6 +210,7 @@ impl SchedulerConfig {
             safe_line_margin,
             focus_size,
             parent_attempts,
+            arms,
             seed_best_nonce,
             lease_ttl_ticks,
             seat_mode,
@@ -220,6 +235,7 @@ pub struct SchedulerState {
     safe_line_margin: i64,
     focus_size: usize,
     parent_attempts: i64,
+    arms: Vec<(u8, u8)>,
     seed_best_nonce: bool,
     lease_ttl_ticks: i64,
     draining: bool,
@@ -253,6 +269,7 @@ impl SchedulerState {
             safe_line_margin: 196,
             focus_size: 0,
             parent_attempts: 0,
+            arms: Vec::new(),
             seed_best_nonce: false,
             lease_ttl_ticks: LEASE_TTL_TICKS,
             draining: std::env::var("SCHEDULER_DRAIN")
@@ -294,12 +311,14 @@ impl SchedulerState {
         safe_line_margin: i64,
         focus_size: usize,
         parent_attempts: i64,
+        arms: Vec<(u8, u8)>,
         seed_best_nonce: bool,
     ) -> Self {
         self.safe_line = safe_line;
         self.safe_line_margin = safe_line_margin.clamp(0, 10_000);
         self.focus_size = focus_size.clamp(0, 225);
         self.parent_attempts = parent_attempts.clamp(0, 1000);
+        self.arms = arms;
         self.seed_best_nonce = seed_best_nonce;
         self
     }
@@ -625,6 +644,7 @@ struct ParentNode {
     index: i64,
     ann: String,
     shift: u32,
+    attempts: i64,
 }
 
 struct SelectedLease {
@@ -871,7 +891,20 @@ async fn select_lease(
     // changing candidate identity. The defaults preserve the provider rules;
     // operators can set a non-greedy explore profile (for example L=3, K=64)
     // once benchmarked on the live task.
-    let (lease_l, lease_k) = if state.randomize_nonce {
+    let (lease_l, lease_k) = if !state.arms.is_empty() {
+        let attempt = parent.as_ref().map_or(0, |node| node.attempts);
+        let arm = if parent.is_some() {
+            // Tune L/K after each pair of plateau attempts on the same parent.
+            state.arms[(attempt.max(0) as usize / 2) % state.arms.len()]
+        } else {
+            // Root screening rotates the arm portfolio.
+            state.arms[(ordinal as usize / 4) % state.arms.len()]
+        };
+        (
+            arm.0.clamp(l_min as u8, l_max as u8),
+            arm.1.clamp(k_min as u8, k_max as u8),
+        )
+    } else if state.randomize_nonce {
         random_nonce_knobs(
             worker_id,
             &lease_id,
@@ -1154,7 +1187,12 @@ async fn load_parent_node(
 ) -> Result<(Option<ParentNode>, ParentReason), GrantError> {
     let min_anchor = tick.saturating_sub(freshness_window.max(0));
     let rows = sqlx::query(
-        "SELECT n.self_tick, n.self_index, n.shift, p.ann_hex, p.ann_bytes, p.ann_sha256
+        "SELECT n.self_tick, n.self_index, n.shift, p.ann_hex, p.ann_bytes, p.ann_sha256,
+                (SELECT count(*)
+                   FROM leases attempted
+                  WHERE attempted.epoch = n.epoch
+                    AND attempted.parent_tick = n.self_tick
+                    AND attempted.parent_index = n.self_index) AS attempts
            FROM tree_nodes n
            JOIN parent_anns p
              ON p.epoch = n.epoch
@@ -1245,11 +1283,13 @@ async fn load_parent_node(
         };
         let self_tick: i64 = row.try_get("self_tick").map_err(db_error)?;
         let self_index: i64 = row.try_get("self_index").map_err(db_error)?;
+        let attempts: i64 = row.try_get("attempts").map_err(db_error)?;
         nodes.push(ParentNode {
             tick: self_tick,
             index: self_index,
             ann,
             shift,
+            attempts,
         });
         if nodes.len() >= top_n {
             break;
