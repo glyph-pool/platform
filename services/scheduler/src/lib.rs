@@ -103,6 +103,7 @@ pub struct SchedulerState {
     staleness: Duration,
     nonce_count: u64,
     lease_ttl_ticks: i64,
+    draining: bool,
     counter: Arc<AtomicU64>,
     granted: Counter,
     rejected: Counter,
@@ -122,6 +123,9 @@ impl SchedulerState {
             staleness,
             nonce_count: 1,
             lease_ttl_ticks: LEASE_TTL_TICKS,
+            draining: std::env::var("SCHEDULER_DRAIN")
+                .ok()
+                .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes")),
             counter: Arc::new(AtomicU64::new(0)),
             granted: metrics.counter("scheduler_leases_granted"),
             rejected: metrics.counter("scheduler_leases_rejected"),
@@ -150,8 +154,14 @@ pub fn router(state: SchedulerState) -> Router {
         .with_state(state)
 }
 
-async fn status() -> Json<Value> {
-    Json(json!({"status": "ok", "service": "scheduler"}))
+async fn status(State(state): State<SchedulerState>) -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "scheduler",
+        "draining": state.draining,
+        "nonce_count": state.nonce_count,
+        "lease_ttl_ticks": state.lease_ttl_ticks,
+    }))
 }
 
 async fn grant(
@@ -161,6 +171,9 @@ async fn grant(
 ) -> Response {
     if !authorized(&state, &headers) {
         return api_error(StatusCode::UNAUTHORIZED, "invalid_scheduler_token");
+    }
+    if state.draining {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "scheduler_draining");
     }
     let worker_id = payload.worker_id.trim();
     if worker_id.is_empty() {
