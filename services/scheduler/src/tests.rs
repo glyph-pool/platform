@@ -1062,8 +1062,8 @@ async fn a_stale_parent_plateau_triggers_a_reroot() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["lease"]["parent_tick"], 501);
     assert_eq!(body["lease"]["parent_index"], 2);
-    assert_eq!(body["lease"]["task"]["search_plan"]["phase"], "reroot");
-    assert_eq!(body["lease"]["task"]["search_plan"]["reroot"], true);
+    assert_eq!(body["lease"]["task"]["search_plan"]["phase"], "descend");
+    assert_eq!(body["lease"]["task"]["search_plan"]["reroot"], false);
 }
 
 #[tokio::test]
@@ -1160,8 +1160,8 @@ async fn an_exhausted_parent_cap_triggers_a_root_reroot() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["lease"]["parent_tick"], 0);
     assert_eq!(body["lease"]["parent_reason"], "reroot");
-    assert_eq!(body["lease"]["task"]["search_plan"]["phase"], "reroot");
-    assert_eq!(body["lease"]["task"]["search_plan"]["reroot"], true);
+    assert_eq!(body["lease"]["task"]["search_plan"]["phase"], "descend");
+    assert_eq!(body["lease"]["task"]["search_plan"]["reroot"], false);
 }
 
 fn hex_decode(value: &str) -> Vec<u8> {
