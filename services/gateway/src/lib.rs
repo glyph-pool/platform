@@ -169,14 +169,18 @@ impl GatewayState {
         let age_secs = age.num_seconds().max(0);
         // Seats are only known when the provider indexed this epoch's seat
         // list and the assignment snapshot belongs to the same epoch.
-        let seats_known = qualified_indexed && assignments_match.unwrap_or(false);
+        let assignments_match = assignments_match.unwrap_or(false);
+        let seats_known = qualified_indexed && assignments_match;
+        // A context/assignment epoch mismatch is not a live summary, even if
+        // the poll itself is fresh. The last-good epoch is served as stale.
+        let stale = !assignments_match || age_secs > database.staleness.as_secs() as i64;
         Some(LiveSnapshot {
             epoch: epoch.max(0) as u64,
             tick: tick.max(0) as u64,
             qualified: seats_known.then_some(qualified.max(0) as u64),
             last_success_at,
             age_secs,
-            stale: age_secs > database.staleness.as_secs() as i64,
+            stale,
         })
     }
 

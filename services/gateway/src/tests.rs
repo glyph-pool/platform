@@ -601,7 +601,8 @@ mod database {
                 .with_database(pool, Duration::from_secs(180)),
         );
         let summary = summary(&app).await;
-        assert_eq!(summary["mode"], "live");
+        assert_eq!(summary["mode"], "stale");
+        assert_eq!(summary["stale"], true);
         assert_eq!(summary["epoch"], 9010);
         assert!(summary["seats"]["active"].is_null());
         assert_eq!(summary["seats"]["known"], false);
