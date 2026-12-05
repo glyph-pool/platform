@@ -1,7 +1,7 @@
 //! Public HTTP surface of the governance service.
 
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
@@ -17,6 +17,18 @@ use crate::state::{GovernanceCounts, GovernanceState, GovernanceStatus};
 pub fn router(state: GovernanceState) -> Router {
     Router::new()
         .route("/v1/governance/proposals", get(proposals_handler))
+        .route(
+            "/v1/governance/proposals/{proposal_id}",
+            get(proposal_handler),
+        )
+        .route(
+            "/v1/governance/proposals/{proposal_id}/ballot",
+            post(ballot_handler),
+        )
+        .route(
+            "/v1/governance/proposals/{proposal_id}/tally",
+            get(tally_handler),
+        )
         .route("/v1/governance/status", get(status_handler))
         .route("/v1/governance/refresh", post(refresh_handler))
         .with_state(state)
@@ -135,6 +147,242 @@ async fn refresh_handler(State(state): State<GovernanceState>, headers: HeaderMa
             error_response(status, code, &error.to_string())
         }
     }
+}
+
+async fn proposal_handler(
+    State(state): State<GovernanceState>,
+    Path(proposal_id): Path<String>,
+) -> Response {
+    let Some(pool) = state.pool.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "database_unavailable",
+            "no database",
+        );
+    };
+    let Some(proposal) = load_proposal(pool, &proposal_id).await else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "proposal_not_found",
+            "unknown proposal",
+        );
+    };
+    Json(json!({"proposal": proposal})).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct BallotBody {
+    choice: String,
+    #[serde(default)]
+    rationale: Option<String>,
+}
+
+async fn ballot_handler(
+    State(state): State<GovernanceState>,
+    Path(proposal_id): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<BallotBody>,
+) -> Response {
+    let Some(pool) = state.pool.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "database_unavailable",
+            "no database",
+        );
+    };
+    let choice = body.choice.trim().to_ascii_lowercase();
+    if !matches!(choice.as_str(), "yes" | "no" | "abstain") {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_choice",
+            "choice must be yes, no or abstain",
+        );
+    }
+    if body
+        .rationale
+        .as_deref()
+        .is_some_and(|text| text.len() > 2000)
+    {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "rationale_too_long",
+            "maximum 2000 characters",
+        );
+    }
+    let Some(voter_id) = authenticated_user(pool, &headers).await else {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "sign_in_required",
+            "a valid BetterAuth session is required",
+        );
+    };
+    let proposal_uuid: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM proposals WHERE proposal_id = $1")
+            .bind(&proposal_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    let Some(proposal_uuid) = proposal_uuid else {
+        return error_response(
+            StatusCode::NOT_FOUND,
+            "proposal_not_found",
+            "unknown proposal",
+        );
+    };
+    let result = sqlx::query(
+        "INSERT INTO governance_ballots (proposal_id, voter_id, choice, weight)
+         VALUES ($1,$2,$3,1)
+         ON CONFLICT (proposal_id, voter_id) WHERE voter_id IS NOT NULL
+         DO UPDATE SET choice = EXCLUDED.choice, weight = 1
+         RETURNING id, choice, weight::float8 AS weight, created_at",
+    )
+    .bind(proposal_uuid)
+    .bind(&voter_id)
+    .bind(&choice)
+    .fetch_one(pool)
+    .await;
+    match result {
+        Ok(row) => {
+            let id: uuid::Uuid = row.get("id");
+            let choice: String = row.get("choice");
+            let weight = row.try_get::<f64, _>("weight").unwrap_or(1.0);
+            let created_at: chrono::DateTime<chrono::Utc> = row.get("created_at");
+            Json(json!({
+                "status": "recorded",
+                "ballot": {"id": id.to_string(), "choice": choice, "weight": weight, "created_at": created_at},
+            }))
+            .into_response()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to record governance ballot");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database_unavailable",
+                "ballot not recorded",
+            )
+        }
+    }
+}
+
+async fn tally_handler(
+    State(state): State<GovernanceState>,
+    Path(proposal_id): Path<String>,
+) -> Response {
+    let Some(pool) = state.pool.as_ref() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "database_unavailable",
+            "no database",
+        );
+    };
+    let rows = sqlx::query(
+        "SELECT b.choice, count(*) AS ballots, coalesce(sum(b.weight),0)::float8 AS weight
+           FROM governance_ballots b
+           JOIN proposals p ON p.id = b.proposal_id
+          WHERE p.proposal_id = $1
+          GROUP BY b.choice ORDER BY b.choice",
+    )
+    .bind(&proposal_id)
+    .fetch_all(pool)
+    .await;
+    match rows {
+        Ok(rows) => {
+            let mut choices = Vec::new();
+            let mut total = 0i64;
+            for row in rows {
+                let count: i64 = row.get("ballots");
+                total += count;
+                choices.push(json!({
+                    "choice": row.get::<String,_>("choice"),
+                    "ballots": count,
+                    "weight": row.try_get::<f64, _>("weight").unwrap_or(0.0),
+                }));
+            }
+            Json(json!({"proposal_id": proposal_id, "total_ballots": total, "choices": choices}))
+                .into_response()
+        }
+        Err(error) => {
+            tracing::warn!(%error, "failed to tally governance ballot");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database_unavailable",
+                "tally unavailable",
+            )
+        }
+    }
+}
+
+async fn authenticated_user(pool: &sqlx::PgPool, headers: &HeaderMap) -> Option<String> {
+    let token = headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|cookies| {
+            cookies.split(';').find_map(|cookie| {
+                let (name, value) = cookie.trim().split_once('=')?;
+                (name == "better-auth.session_token")
+                    .then(|| value.split('.').next().unwrap_or(value).to_owned())
+            })
+        })?;
+    sqlx::query_scalar::<_, String>(
+        r#"SELECT "userId" FROM "session" WHERE token = $1 AND "expiresAt" > now()"#,
+    )
+    .bind(token)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn load_proposal(pool: &sqlx::PgPool, proposal_id: &str) -> Option<PublicProposal> {
+    let rows = sqlx::query(
+        "SELECT p.proposal_id, p.contract, p.proposal_index, p.proposal_tick,
+                p.description, p.title, p.status, p.epoch, p.kind, p.proposal_type, p.proposer,
+                r.proposal_index AS result_index, r.option_count,
+                r.proposal_tick AS result_tick, r.total_votes_authorized,
+                r.total_votes_casted, r.option_counts, r.raw AS result_raw
+           FROM proposals p
+           LEFT JOIN governance_results r ON r.proposal_id = p.proposal_id
+          WHERE p.proposal_id = $1",
+    )
+    .bind(proposal_id)
+    .fetch_all(pool)
+    .await
+    .ok()?;
+    let row = rows.into_iter().next()?;
+    let result_index: Option<i64> = row.try_get("result_index").ok().flatten();
+    let results = result_index.map(|index| PublicResults {
+        index,
+        option_count: row.try_get("option_count").unwrap_or(0),
+        proposal_tick: row.try_get("result_tick").unwrap_or(0),
+        total_votes_authorized: row.try_get("total_votes_authorized").unwrap_or(0),
+        total_votes_casted: row.try_get("total_votes_casted").unwrap_or(0),
+        option_counts: row
+            .try_get::<Option<Value>, _>("option_counts")
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default(),
+        raw: row
+            .try_get::<Option<String>, _>("result_raw")
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+    });
+    Some(PublicProposal {
+        proposal_id: row.try_get("proposal_id").ok()?,
+        contract: row.try_get("contract").ok()?,
+        index: row.try_get("proposal_index").ok()?,
+        proposal_tick: row.try_get("proposal_tick").ok()?,
+        url: row.try_get("description").ok()?,
+        title: row.try_get("title").ok()?,
+        status: row.try_get("status").ok()?,
+        epoch: row.try_get("epoch").ok()?,
+        kind: row.try_get("kind").ok()?,
+        proposal_type: row.try_get("proposal_type").ok().flatten(),
+        proposer: row.try_get("proposer").ok().flatten(),
+        results,
+    })
 }
 
 #[derive(Debug, Serialize)]

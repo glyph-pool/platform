@@ -27,9 +27,11 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 url.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 url.workspace = true
+uuid.workspace = true
 http-body-util.workspace = true
 tower.workspace = true
 wiremock.workspace = true
