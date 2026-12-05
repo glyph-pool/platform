@@ -17,6 +17,7 @@ async fn main() -> anyhow::Result<()> {
         .connect(&config.database_url)
         .await?;
     let state = SchedulerState::new(pool, config.token, config.staleness, &metrics)
-        .with_nonce_count(config.nonce_count);
+        .with_nonce_count(config.nonce_count)
+        .with_lease_ttl_ticks(config.lease_ttl_ticks);
     glyph_pool_common::serve_with_metrics(service, router(state), metrics).await
 }

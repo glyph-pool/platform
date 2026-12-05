@@ -34,8 +34,10 @@ use uuid::Uuid;
 /// Target samples before the shifted frame: `WINDOW_WIDTH` in the reference
 /// walk. A task must carry at least `8760 + shift_limit` target bytes.
 pub const WINDOW_WIDTH: usize = 8760;
-/// How long an issued lease stays valid, in provider ticks.
-pub const LEASE_TTL_TICKS: i64 = 120;
+/// How long an issued lease stays valid, in provider ticks. A multi-nonce
+/// batch can take hours on CPU, so the default covers a 512-nonce scan while
+/// still staying inside the 15,000-tick anchor freshness window.
+pub const LEASE_TTL_TICKS: i64 = 7_200;
 /// Default freshness window for the indexed snapshot.
 pub const DEFAULT_STALENESS_SECS: u64 = 180;
 
@@ -46,6 +48,7 @@ pub struct SchedulerConfig {
     pub token: String,
     pub staleness: Duration,
     pub nonce_count: u64,
+    pub lease_ttl_ticks: i64,
 }
 
 impl SchedulerConfig {
@@ -74,12 +77,20 @@ impl SchedulerConfig {
             .filter(|value| !value.is_empty())
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(1)
-            .clamp(1, 1024);
+            .clamp(1, 2048);
+        let lease_ttl_ticks = env::var("LEASE_TTL_TICKS")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(LEASE_TTL_TICKS)
+            .clamp(120, 20_000);
         Ok(Self {
             database_url,
             token,
             staleness,
             nonce_count,
+            lease_ttl_ticks,
         })
     }
 }
@@ -91,6 +102,7 @@ pub struct SchedulerState {
     token: Arc<str>,
     staleness: Duration,
     nonce_count: u64,
+    lease_ttl_ticks: i64,
     counter: Arc<AtomicU64>,
     granted: Counter,
     rejected: Counter,
@@ -109,6 +121,7 @@ impl SchedulerState {
             token: Arc::from(token.into().into_boxed_str()),
             staleness,
             nonce_count: 1,
+            lease_ttl_ticks: LEASE_TTL_TICKS,
             counter: Arc::new(AtomicU64::new(0)),
             granted: metrics.counter("scheduler_leases_granted"),
             rejected: metrics.counter("scheduler_leases_rejected"),
@@ -118,7 +131,12 @@ impl SchedulerState {
     /// Set the number of nonces a lease authorises. The worker may pick any
     /// offset in `[0, nonce_count)` from the base nonce.
     pub fn with_nonce_count(mut self, nonce_count: u64) -> Self {
-        self.nonce_count = nonce_count.clamp(1, 1024);
+        self.nonce_count = nonce_count.clamp(1, 2048);
+        self
+    }
+
+    pub fn with_lease_ttl_ticks(mut self, lease_ttl_ticks: i64) -> Self {
+        self.lease_ttl_ticks = lease_ttl_ticks.clamp(120, 20_000);
         self
     }
 }
@@ -267,7 +285,7 @@ async fn select_lease(state: &SchedulerState, worker_id: &str) -> Result<Lease, 
         nonce_start: 0,
         nonce_count: state.nonce_count,
         task_hash,
-        expires_at_tick: (context.tick + LEASE_TTL_TICKS).max(0) as u64,
+        expires_at_tick: (context.tick + state.lease_ttl_ticks).max(0) as u64,
         task: Some(Box::new(task)),
     })
 }
