@@ -1604,7 +1604,9 @@ async fn load_parent_node(
         }
     }
     if viable.is_empty() {
-        return Ok((None, ParentReason::Reroot, true));
+        // A virtual root must scan its full range; carrying a plateau flag here
+        // turns it into a one-nonce reroot probe.
+        return Ok((None, ParentReason::Reroot, false));
     }
 
     // Quality-diversity shortlist: one best node per score/anchor/depth cell,
