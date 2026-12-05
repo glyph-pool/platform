@@ -25,6 +25,7 @@ async fn main() -> anyhow::Result<()> {
             config.focus_size,
             config.root_attempts,
             config.parent_attempts,
+            config.parent_score_band,
             config.arms.clone(),
             config.uct_c,
             config.successive_halving,

@@ -75,6 +75,7 @@ pub struct SchedulerConfig {
     pub focus_size: usize,
     pub root_attempts: i64,
     pub parent_attempts: i64,
+    pub parent_score_band: i64,
     pub arms: Vec<(u8, u8)>,
     pub uct_c: f64,
     pub successive_halving: bool,
@@ -170,6 +171,13 @@ impl SchedulerConfig {
         let successive_halving = env::var("SCHEDULER_SUCCESSIVE_HALVING")
             .ok()
             .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes"));
+        let parent_score_band = env::var("SCHEDULER_PARENT_SCORE_BAND")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(64)
+            .clamp(0, 8760);
         let root_attempts = env::var("SCHEDULER_ROOT_ATTEMPTS")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -250,6 +258,7 @@ impl SchedulerConfig {
             focus_size,
             root_attempts,
             parent_attempts,
+            parent_score_band,
             arms,
             uct_c,
             successive_halving,
@@ -300,6 +309,7 @@ pub struct SchedulerState {
     focus_size: usize,
     root_attempts: i64,
     parent_attempts: i64,
+    parent_score_band: i64,
     arms: Vec<(u8, u8)>,
     uct_c: f64,
     successive_halving: bool,
@@ -339,6 +349,7 @@ impl SchedulerState {
             focus_size: 0,
             root_attempts: 8,
             parent_attempts: 0,
+            parent_score_band: 64,
             arms: Vec::new(),
             uct_c: 0.0,
             successive_halving: false,
@@ -387,6 +398,7 @@ impl SchedulerState {
         focus_size: usize,
         root_attempts: i64,
         parent_attempts: i64,
+        parent_score_band: i64,
         arms: Vec<(u8, u8)>,
         uct_c: f64,
         successive_halving: bool,
@@ -397,6 +409,7 @@ impl SchedulerState {
         self.focus_size = focus_size.clamp(0, 225);
         self.root_attempts = root_attempts.clamp(1, 1000);
         self.parent_attempts = parent_attempts.clamp(0, 1000);
+        self.parent_score_band = parent_score_band.clamp(0, 8760);
         self.arms = arms;
         self.uct_c = uct_c.clamp(0.0, 10.0);
         self.successive_halving = successive_halving;
@@ -1584,6 +1597,13 @@ async fn load_parent_node(
     }
     if nodes.is_empty() {
         return Ok((None, ParentReason::BootstrapRoot, false));
+    }
+    // Exploit the best known frontier. Diversity across stale siblings burns
+    // leases on parents that cannot produce the next improvement.
+    if state.parent_score_band >= 0 {
+        let best = nodes.iter().map(|node| node.score).min().unwrap_or(0);
+        let ceiling = best.saturating_add(state.parent_score_band as u32);
+        nodes.retain(|node| node.score <= ceiling);
     }
 
     // Smart reroot: drop parents that have consumed their attempt budget or
