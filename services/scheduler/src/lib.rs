@@ -176,7 +176,7 @@ impl SchedulerConfig {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty())
             .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(64)
+            .unwrap_or(8760)
             .clamp(0, 8760);
         let root_attempts = env::var("SCHEDULER_ROOT_ATTEMPTS")
             .ok()
@@ -349,7 +349,7 @@ impl SchedulerState {
             focus_size: 0,
             root_attempts: 8,
             parent_attempts: 0,
-            parent_score_band: 64,
+            parent_score_band: 8760,
             arms: Vec::new(),
             uct_c: 0.0,
             successive_halving: false,
