@@ -4,6 +4,7 @@ members = [
     "crates/common",
     "crates/provider",
     "crates/protocol",
+    "crates/scorer",
     "services/gateway",
     "services/scheduler",
     "services/verifier",
@@ -23,6 +24,7 @@ rust-version = "1.100"
 glyph-pool-common = { path = "crates/common" }
 glyph-pool-provider = { path = "crates/provider" }
 glyph-pool-protocol = { path = "crates/protocol" }
+glyph-pool-scorer = { path = "crates/scorer" }
 anyhow = "1"
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }

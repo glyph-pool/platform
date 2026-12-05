@@ -8,7 +8,7 @@ The gateway still implements the worker/lease demo against **in-memory state**,
 but the indexer is real: it polls a read-only upstream provider, persists the
 epoch context, hosted assignments, tenant float and anchors/task data in
 Postgres, and the gateway reports `mode: "live"` from that snapshot when it is
-fresh. Verification, submission and payouts remain placeholders.
+fresh. The verifier has a real bpp9000 scorer core (`crates/scorer`) and replays pinned golden fixtures; live verification returns `not_configured` until indexer-bound epoch/task state is wired. Submission and payouts remain placeholders.
 
 ## Layout
 
@@ -16,9 +16,10 @@ fresh. Verification, submission and payouts remain placeholders.
 crates/common       HTTP runtime: tracing, graceful shutdown, /healthz, /readyz, /metrics
 crates/provider     typed read-only provider client (no submit/claim/release)
 crates/protocol     serde types for the gateway contract (unit tested)
+crates/scorer       native bpp9000 scorer core + safe Rust wrapper + vector CLI
 services/gateway    worker registration, leases, candidate intake, pool summary
 services/scheduler  GET  /v1/scheduler/status
-services/verifier   POST /v1/verify              -> 501 not_implemented
+services/verifier   POST /v1/verify              -> bpp9000 replay (golden fixtures; live not_configured)
 services/indexer    live provider indexer: GET /v1/indexer/status
 services/submitter  GET  /v1/submitter/status
 services/accounting GET  /v1/accounting/summary

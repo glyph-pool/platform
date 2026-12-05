@@ -3,7 +3,7 @@ name = "glyph-pool-verifier"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "Glyph Pool verifier service (scaffold)"
+description = "Glyph Pool verifier service: single-candidate bpp9000 replay"
 
 [[bin]]
 name = "verifier"
@@ -11,7 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 glyph-pool-common.workspace = true
+glyph-pool-scorer.workspace = true
 anyhow.workspace = true
 axum.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

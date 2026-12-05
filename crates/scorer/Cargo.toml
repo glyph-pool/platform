@@ -1,0 +1,22 @@
+[package]
+name = "glyph-pool-scorer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "bpp9000 scorer/verifier core: native reference scorer with a safe Rust wrapper"
+license = "LicenseRef-AntiMilitary"
+
+[lib]
+name = "glyph_pool_scorer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "scorer-vectors"
+path = "src/bin/vectors.rs"
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+
+[dev-dependencies]
