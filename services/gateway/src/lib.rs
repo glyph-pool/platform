@@ -25,6 +25,7 @@ use axum::{
     Router,
 };
 use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
 use glyph_pool_common::{Counter, Metrics};
 use glyph_pool_protocol::{
     proto::{self, envelope::Body as ProtoBody, ErrorCode},
@@ -33,8 +34,8 @@ use glyph_pool_protocol::{
     WorkerRegisterRequest, WorkerRegisterResponse,
 };
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Row};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use sqlx::{postgres::PgPoolOptions, PgPool, Row};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 use tower_http::cors::CorsLayer;
 use uuid::Uuid;
 
@@ -53,10 +54,41 @@ const LEASE_NONCE_COUNT: u64 = 1_000;
 const LEASE_TTL_TICKS: u64 = 120;
 const NONCE_STRIDE: u64 = 1_000_000;
 const MAX_NAME_CHARS: usize = 128;
-/// A verifier replay is bounded at 60 s. A candidate still pending after three
-/// minutes was abandoned by a crashed or cancelled request.
+/// A verifier replay is bounded at 60 s and runs in its own task, so a client
+/// disconnect no longer abandons it. A candidate still pending after three
+/// minutes was abandoned by a crashed gateway or a lost database round trip.
 const PENDING_REAP_AFTER_SECS: u64 = 180;
 const PENDING_REAP_INTERVAL_SECS: u64 = 60;
+/// How long a submit waits for a verifier slot before it is answered with a
+/// retryable 503. Replays take 10-25 s, so a longer wait would only queue the
+/// request behind work that cannot finish in time.
+const DEFAULT_VERIFIER_QUEUE_WAIT_MS: u64 = 1_000;
+/// Default in-flight frames per WebSocket session. The binary transport
+/// carries correlation ids, so a miner may pipeline this many submits.
+const DEFAULT_WS_INFLIGHT: usize = 8;
+/// Default Postgres pool share for the gateway. Candidates use four short
+/// queries each; the pool is sized for a burst of submits plus the summary
+/// queries, not for the verifier's 10-25 s replay.
+pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 16;
+/// A brief database stall must not fail a submit. Bursts measured well inside
+/// the old 2 s bound, so this is headroom; 5 s still surfaces a real outage.
+pub const DEFAULT_DB_ACQUIRE_TIMEOUT_MS: u64 = 5_000;
+
+/// Default in-flight verifier replays admitted per gateway process. The
+/// verifier replays one candidate per core on the launch host; matching that
+/// keeps its internal queue from growing without leaving cores idle.
+fn default_verifier_slots() -> usize {
+    std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn env_u64(name: &str) -> Option<u64> {
+    env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+}
 
 /// Cloneable in-memory gateway state.
 #[derive(Clone)]
@@ -71,10 +103,19 @@ pub struct GatewayState {
     loopback_url: Option<String>,
     demo_leases: bool,
     gates: KeyedGate,
+    /// Bounds concurrent verifier replays. The verifier's own semaphore is the
+    /// hard capacity; this keeps its queue short and lets the gateway answer
+    /// overload with a retryable 503 instead of a 60 s timeout.
+    verifier_slots: Arc<Semaphore>,
+    verifier_queue_wait: Duration,
+    /// In-flight frames admitted per WebSocket session.
+    ws_inflight: usize,
     workers_registered: Counter,
     leases_pulled: Counter,
     candidates_accepted: Counter,
     candidates_rejected: Counter,
+    verifier_calls: Counter,
+    verifier_busy: Counter,
 }
 
 #[derive(Clone)]
@@ -215,10 +256,19 @@ impl GatewayState {
             database: None,
             scheduler: None,
             verifier: None,
-            http: reqwest::Client::new(),
+            // A stalled verifier or scheduler must fail a call quickly rather
+            // than hold a slot while a TCP connect trickles.
+            http: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .pool_max_idle_per_host(32)
+                .build()
+                .expect("reqwest client configuration is valid"),
             loopback_url: None,
             demo_leases: true,
             gates: KeyedGate::default(),
+            verifier_slots: Arc::new(Semaphore::new(default_verifier_slots())),
+            verifier_queue_wait: Duration::from_millis(DEFAULT_VERIFIER_QUEUE_WAIT_MS),
+            ws_inflight: DEFAULT_WS_INFLIGHT,
             inner: Arc::new(RwLock::new(Inner {
                 epoch: DEFAULT_EPOCH,
                 tick: 0,
@@ -234,6 +284,8 @@ impl GatewayState {
             leases_pulled: metrics.counter("leases_pulled"),
             candidates_accepted: metrics.counter("candidates_accepted"),
             candidates_rejected: metrics.counter("candidates_rejected"),
+            verifier_calls: metrics.counter("verifier_calls"),
+            verifier_busy: metrics.counter("verifier_busy"),
         }
     }
 
@@ -270,6 +322,20 @@ impl GatewayState {
     /// Route scheduler-issued candidates to the verifier service.
     pub fn with_verifier(mut self, url: impl Into<String>) -> Self {
         self.verifier = Some(VerifierView { url: url.into() });
+        self
+    }
+
+    /// Bound concurrent verifier replays. A submit that cannot get a slot
+    /// within `queue_wait` is answered with a retryable 503.
+    pub fn with_verifier_limits(mut self, slots: usize, queue_wait: Duration) -> Self {
+        self.verifier_slots = Arc::new(Semaphore::new(slots.max(1)));
+        self.verifier_queue_wait = queue_wait;
+        self
+    }
+
+    /// Bound in-flight frames per WebSocket session.
+    pub fn with_ws_inflight(mut self, limit: usize) -> Self {
+        self.ws_inflight = limit.max(1);
         self
     }
 
@@ -420,12 +486,34 @@ async fn ws_stream(
         .on_upgrade(move |socket| ws_binary_session(state, socket, token, worker.worker_id))
 }
 
+/// Outbound frames queued per session. Replies are small, so a slow client
+/// blocks producers instead of growing the queue without bound.
+const WS_OUTBOUND_QUEUE: usize = 64;
+
+/// Binary miner session. Frames with correlation ids may be pipelined: each
+/// submit or lease pull is handled by its own task and answers through one
+/// writer, so a 10-25 s replay cannot stall heartbeats, pulls or the next
+/// submit. In-flight work is bounded per session; excess frames are answered
+/// with a retryable `rate_limited` error instead of being queued forever.
 async fn ws_binary_session(
     state: GatewayState,
-    mut socket: WebSocket,
+    socket: WebSocket,
     token: String,
     worker_id: String,
 ) {
+    let (mut sink, mut stream) = socket.split();
+    let (outbound, mut replies) = mpsc::channel::<Message>(WS_OUTBOUND_QUEUE);
+    let mut writer = tokio::spawn(async move {
+        while let Some(message) = replies.recv().await {
+            let closing = matches!(message, Message::Close(_));
+            if sink.send(message).await.is_err() || closing {
+                break;
+            }
+        }
+        let _ = sink.close().await;
+    });
+
+    let inflight = Arc::new(Semaphore::new(state.ws_inflight.max(1)));
     let mut seq = 0u64;
     let welcome = proto::Envelope::new(
         seq,
@@ -434,39 +522,43 @@ async fn ws_binary_session(
             min_supported: proto::MIN_SUPPORTED_PROTO,
         }),
     );
-    if !send_proto(&mut socket, welcome).await {
+    if !send_proto(&outbound, welcome).await {
+        writer.abort();
         return;
     }
 
+    let mut fatal = false;
     loop {
-        let Some(Ok(message)) = socket.recv().await else {
+        let Some(Ok(message)) = stream.next().await else {
             break;
         };
         match message {
             Message::Binary(bytes) => {
                 if bytes.len() > proto::MAX_FRAME_BYTES {
                     fail_proto_session(
-                        &mut socket,
+                        &outbound,
                         seq,
                         "",
                         ErrorCode::InvalidFrame,
                         "frame_too_large",
                     )
                     .await;
-                    return;
+                    fatal = true;
+                    break;
                 }
                 let envelope = match proto::Envelope::decode_frame(&bytes) {
                     Ok(envelope) => envelope,
                     Err(_) => {
                         fail_proto_session(
-                            &mut socket,
+                            &outbound,
                             seq,
                             "",
                             ErrorCode::InvalidFrame,
                             "malformed_frame",
                         )
                         .await;
-                        return;
+                        fatal = true;
+                        break;
                     }
                 };
                 let correlation = envelope.correlation_id.clone();
@@ -474,148 +566,30 @@ async fn ws_binary_session(
                     envelope.validate_proto()
                 {
                     fail_proto_session(
-                        &mut socket,
+                        &outbound,
                         seq,
                         &correlation,
                         ErrorCode::UnsupportedProtocol,
                         &format!("unsupported protocol {proto}"),
                     )
                     .await;
-                    return;
+                    fatal = true;
+                    break;
                 }
                 let Some(body) = envelope.body else {
                     fail_proto_session(
-                        &mut socket,
+                        &outbound,
                         seq,
                         &correlation,
                         ErrorCode::InvalidFrame,
                         "missing_body",
                     )
                     .await;
-                    return;
+                    fatal = true;
+                    break;
                 };
 
-                match body {
-                    ProtoBody::LeaseRequest(request) => {
-                        seq = seq.wrapping_add(1);
-                        let body = serde_json::json!({
-                            "worker_id": worker_id,
-                            "max_leases": request.want.max(1),
-                        });
-                        let payload = match serde_json::to_vec(&body) {
-                            Ok(payload) => payload,
-                            Err(_) => {
-                                let _ = send_ws_error(
-                                    &mut socket,
-                                    seq,
-                                    &correlation,
-                                    ErrorCode::Internal,
-                                    "internal",
-                                    false,
-                                )
-                                .await;
-                                continue;
-                            }
-                        };
-                        match ws_forward_bytes(&state, &token, "/v1/leases:pull", payload).await {
-                            Ok(None) => {
-                                let mut reply = proto::Envelope::new(
-                                    seq,
-                                    ProtoBody::NoLease(proto::NoLease { retry_after_ms: 0 }),
-                                );
-                                reply.correlation_id = correlation;
-                                let _ = send_proto(&mut socket, reply).await;
-                            }
-                            Ok(Some(bytes)) => {
-                                let Some(lease_json) = extract_lease_json(&bytes) else {
-                                    let _ = send_ws_error(
-                                        &mut socket,
-                                        seq,
-                                        &correlation,
-                                        ErrorCode::Internal,
-                                        "backend_malformed",
-                                        false,
-                                    )
-                                    .await;
-                                    continue;
-                                };
-                                let mut reply = proto::Envelope::new(
-                                    seq,
-                                    ProtoBody::LeaseGrant(proto::LeaseGrant { lease_json }),
-                                );
-                                reply.correlation_id = correlation;
-                                let _ = send_proto(&mut socket, reply).await;
-                            }
-                            Err(code) => {
-                                let mapped = proto_error_code(&code);
-                                let _ = send_ws_error(
-                                    &mut socket,
-                                    seq,
-                                    &correlation,
-                                    mapped,
-                                    &code,
-                                    false,
-                                )
-                                .await;
-                            }
-                        }
-                    }
-                    ProtoBody::Submit(submit) => {
-                        seq = seq.wrapping_add(1);
-                        if serde_json::from_slice::<serde_json::Value>(&submit.candidate_json)
-                            .is_err()
-                        {
-                            fail_proto_session(
-                                &mut socket,
-                                seq,
-                                &correlation,
-                                ErrorCode::InvalidFrame,
-                                "candidate_json_invalid",
-                            )
-                            .await;
-                            return;
-                        }
-                        match ws_forward_bytes(
-                            &state,
-                            &token,
-                            "/v1/candidates",
-                            submit.candidate_json,
-                        )
-                        .await
-                        {
-                            Ok(Some(verdict_json)) => {
-                                let mut reply = proto::Envelope::new(
-                                    seq,
-                                    ProtoBody::Verdict(proto::Verdict { verdict_json }),
-                                );
-                                reply.correlation_id = correlation;
-                                let _ = send_proto(&mut socket, reply).await;
-                            }
-                            Ok(None) => {
-                                let _ = send_ws_error(
-                                    &mut socket,
-                                    seq,
-                                    &correlation,
-                                    ErrorCode::Internal,
-                                    "backend_no_verdict",
-                                    false,
-                                )
-                                .await;
-                            }
-                            Err(code) => {
-                                let mapped = proto_error_code(&code);
-                                let _ = send_ws_error(
-                                    &mut socket,
-                                    seq,
-                                    &correlation,
-                                    mapped,
-                                    &code,
-                                    false,
-                                )
-                                .await;
-                            }
-                        }
-                    }
+                let body = match body {
                     ProtoBody::Ping(ping) => {
                         seq = seq.wrapping_add(1);
                         let mut reply = proto::Envelope::new(
@@ -625,49 +599,222 @@ async fn ws_binary_session(
                             }),
                         );
                         reply.correlation_id = correlation;
-                        let _ = send_proto(&mut socket, reply).await;
+                        let _ = send_proto(&outbound, reply).await;
+                        continue;
                     }
-                    ProtoBody::Pong(_) => {}
-                    _ => {
-                        fail_proto_session(
-                            &mut socket,
+                    ProtoBody::Pong(_) => continue,
+                    other => other,
+                };
+                if !matches!(body, ProtoBody::LeaseRequest(_) | ProtoBody::Submit(_)) {
+                    fail_proto_session(
+                        &outbound,
+                        seq,
+                        &correlation,
+                        ErrorCode::InvalidFrame,
+                        "unexpected_body",
+                    )
+                    .await;
+                    fatal = true;
+                    break;
+                }
+                let permit = match Arc::clone(&inflight).try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        // Backpressure without stalling the read loop: the
+                        // session stays responsive and the client retries.
+                        let _ = send_ws_error(
+                            &outbound,
                             seq,
                             &correlation,
-                            ErrorCode::InvalidFrame,
-                            "unexpected_body",
+                            ErrorCode::RateLimited,
+                            "too_many_inflight",
+                            250,
+                            false,
                         )
                         .await;
-                        return;
+                        continue;
                     }
-                }
+                };
+                let task_state = state.clone();
+                let task_token = token.clone();
+                let task_worker = worker_id.clone();
+                let task_outbound = outbound.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = run_ws_body(
+                        &task_state,
+                        &task_token,
+                        &task_worker,
+                        &task_outbound,
+                        seq,
+                        correlation,
+                        body,
+                    )
+                    .await;
+                });
             }
             Message::Text(_) => {
-                fail_proto_session(&mut socket, seq, "", ErrorCode::InvalidFrame, "text_frame")
-                    .await;
-                return;
+                fail_proto_session(&outbound, seq, "", ErrorCode::InvalidFrame, "text_frame").await;
+                fatal = true;
+                break;
             }
             Message::Ping(bytes) => {
-                let _ = socket.send(Message::Pong(bytes)).await;
+                if outbound.send(Message::Pong(bytes)).await.is_err() {
+                    break;
+                }
             }
             Message::Pong(_) => {}
             Message::Close(_) => break,
         }
     }
+    drop(outbound);
+    if fatal {
+        // Let the writer flush the protocol error and close frame.
+        if tokio::time::timeout(Duration::from_secs(1), &mut writer)
+            .await
+            .is_err()
+        {
+            writer.abort();
+            let _ = writer.await;
+        }
+    } else {
+        writer.abort();
+        let _ = writer.await;
+    }
 }
 
-async fn send_proto(socket: &mut WebSocket, envelope: proto::Envelope) -> bool {
+/// Forward one leased or submitted frame to the loopback HTTP contract and
+/// answer through the session writer. Returns whether the session may continue.
+async fn run_ws_body(
+    state: &GatewayState,
+    token: &str,
+    worker_id: &str,
+    outbound: &mpsc::Sender<Message>,
+    mut seq: u64,
+    correlation: String,
+    body: ProtoBody,
+) -> bool {
+    match body {
+        ProtoBody::LeaseRequest(request) => {
+            seq = seq.wrapping_add(1);
+            let body = serde_json::json!({
+                "worker_id": worker_id,
+                "max_leases": request.want.max(1),
+            });
+            let payload = match serde_json::to_vec(&body) {
+                Ok(payload) => payload,
+                Err(_) => {
+                    let _ = send_ws_error(
+                        outbound,
+                        seq,
+                        &correlation,
+                        ErrorCode::Internal,
+                        "internal",
+                        0,
+                        false,
+                    )
+                    .await;
+                    return true;
+                }
+            };
+            match ws_forward_bytes(state, token, "/v1/leases:pull", payload).await {
+                Ok(None) => {
+                    let mut reply = proto::Envelope::new(
+                        seq,
+                        ProtoBody::NoLease(proto::NoLease { retry_after_ms: 0 }),
+                    );
+                    reply.correlation_id = correlation;
+                    let _ = send_proto(outbound, reply).await;
+                }
+                Ok(Some(bytes)) => {
+                    let Some(lease_json) = extract_lease_json(&bytes) else {
+                        let _ = send_ws_error(
+                            outbound,
+                            seq,
+                            &correlation,
+                            ErrorCode::Internal,
+                            "backend_malformed",
+                            0,
+                            false,
+                        )
+                        .await;
+                        return true;
+                    };
+                    let mut reply = proto::Envelope::new(
+                        seq,
+                        ProtoBody::LeaseGrant(proto::LeaseGrant { lease_json }),
+                    );
+                    reply.correlation_id = correlation;
+                    let _ = send_proto(outbound, reply).await;
+                }
+                Err(code) => {
+                    let mapped = proto_error_code(&code);
+                    let _ =
+                        send_ws_error(outbound, seq, &correlation, mapped, &code, 0, false).await;
+                }
+            }
+            true
+        }
+        ProtoBody::Submit(submit) => {
+            seq = seq.wrapping_add(1);
+            if serde_json::from_slice::<serde_json::Value>(&submit.candidate_json).is_err() {
+                fail_proto_session(
+                    outbound,
+                    seq,
+                    &correlation,
+                    ErrorCode::InvalidFrame,
+                    "candidate_json_invalid",
+                )
+                .await;
+                return false;
+            }
+            match ws_forward_bytes(state, token, "/v1/candidates", submit.candidate_json).await {
+                Ok(Some(verdict_json)) => {
+                    let mut reply = proto::Envelope::new(
+                        seq,
+                        ProtoBody::Verdict(proto::Verdict { verdict_json }),
+                    );
+                    reply.correlation_id = correlation;
+                    let _ = send_proto(outbound, reply).await;
+                }
+                Ok(None) => {
+                    let _ = send_ws_error(
+                        outbound,
+                        seq,
+                        &correlation,
+                        ErrorCode::Internal,
+                        "backend_no_verdict",
+                        0,
+                        false,
+                    )
+                    .await;
+                }
+                Err(code) => {
+                    let mapped = proto_error_code(&code);
+                    let _ =
+                        send_ws_error(outbound, seq, &correlation, mapped, &code, 0, false).await;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn send_proto(outbound: &mpsc::Sender<Message>, envelope: proto::Envelope) -> bool {
     let Ok(bytes) = envelope.encode_frame() else {
         return false;
     };
-    socket.send(Message::Binary(bytes.into())).await.is_ok()
+    outbound.send(Message::Binary(bytes.into())).await.is_ok()
 }
 
 async fn send_ws_error(
-    socket: &mut WebSocket,
+    outbound: &mpsc::Sender<Message>,
     seq: u64,
     correlation: &str,
     code: ErrorCode,
     message: &str,
+    retry_after_ms: u32,
     fatal: bool,
 ) -> bool {
     let mut envelope = proto::Envelope::new(
@@ -675,25 +822,25 @@ async fn send_ws_error(
         ProtoBody::Error(proto::Error {
             code: code as i32,
             message: message.to_owned(),
-            retry_after_ms: 0,
+            retry_after_ms,
             fatal,
             correlation_id: correlation.to_owned(),
         }),
     );
     envelope.correlation_id = correlation.to_owned();
-    send_proto(socket, envelope).await
+    send_proto(outbound, envelope).await
 }
 
 /// Send a fatal protocol error followed by a protocol-close frame.
 async fn fail_proto_session(
-    socket: &mut WebSocket,
+    outbound: &mpsc::Sender<Message>,
     seq: u64,
     correlation: &str,
     code: ErrorCode,
     message: &str,
 ) {
-    let _ = send_ws_error(socket, seq, correlation, code, message, true).await;
-    let _ = socket
+    let _ = send_ws_error(outbound, seq, correlation, code, message, 0, true).await;
+    let _ = outbound
         .send(Message::Close(Some(CloseFrame {
             code: close_code::PROTOCOL,
             reason: code.as_str().into(),
@@ -704,13 +851,14 @@ async fn fail_proto_session(
 fn proto_error_code(code: &str) -> ErrorCode {
     match code {
         "invalid_token" | "missing_bearer_token" => ErrorCode::AuthFailed,
-        "rate_limited" => ErrorCode::RateLimited,
+        "rate_limited" | "verifier_busy" => ErrorCode::RateLimited,
         "lease_unknown" => ErrorCode::LeaseUnknown,
         "lease_expired" => ErrorCode::LeaseExpired,
         "backend_unavailable"
         | "scheduler_unavailable"
         | "database_unavailable"
-        | "leases_not_configured" => ErrorCode::UpstreamUnavailable,
+        | "leases_not_configured"
+        | "verifier_unavailable" => ErrorCode::UpstreamUnavailable,
         _ => ErrorCode::Internal,
     }
 }
@@ -1148,8 +1296,9 @@ async fn submit_db_candidate(
     // One verifier replay per (lease, nonce). A retry after a client timeout
     // waits here and then returns the stored verdict instead of replaying the
     // same candidate a second time. The gate is taken before the lease read so
-    // the tick and lease state are re-read, never stale after a wait.
-    let _gate = state
+    // the tick and lease state are re-read, never stale after a wait. It moves
+    // into the verification task below: the replay must outlive the request.
+    let gate = state
         .gates
         .acquire(format!("candidate:{}:{}", payload.lease_id, payload.nonce))
         .await;
@@ -1200,12 +1349,17 @@ async fn submit_db_candidate(
         }
     };
 
-    let verifier = match state.verifier.as_ref() {
-        Some(verifier) => verifier,
-        None => return api_error(StatusCode::SERVICE_UNAVAILABLE, "verifier_not_configured"),
-    };
+    if state.verifier.is_none() {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "verifier_not_configured");
+    }
 
-    let inserted = match insert_candidate(
+    let fresh = VerifierCall {
+        lease_id: record.lease.lease_id.clone(),
+        nonce_hex: nonce_hex.clone(),
+        claimed_score: payload.score,
+        claimed_ann_hash: payload.child_ann_hash.clone(),
+    };
+    let plan = match insert_candidate(
         &database.pool,
         &candidate_id,
         record.id,
@@ -1215,39 +1369,166 @@ async fn submit_db_candidate(
     )
     .await
     {
-        Ok(inserted) => inserted,
+        Ok(true) => Recovery::Verify {
+            lease_uuid: record.id,
+            candidate_id,
+            call: fresh,
+        },
+        Ok(false) => {
+            recover_existing_candidate(state, database, &record, &payload, tick, &nonce_hex).await
+        }
         Err(error) => {
             tracing::warn!(%error, "failed to persist the candidate");
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
         }
     };
-    if !inserted {
-        return recover_existing_candidate(
-            state, database, verifier, &record, &payload, tick, &nonce_hex,
-        )
-        .await;
-    }
+    let (lease_uuid, candidate_id, call) = match plan {
+        Recovery::Verify {
+            lease_uuid,
+            candidate_id,
+            call,
+        } => (lease_uuid, candidate_id, call),
+        Recovery::Answer(response) => return response,
+    };
 
-    let verdict = match call_verifier(
+    // Admission is bounded here rather than inside the verifier: an overloaded
+    // gateway answers a retryable 503 immediately instead of parking the
+    // request behind tens of replays until the 60 s client timeout fires.
+    let permit = match acquire_verifier_slot(state).await {
+        Ok(permit) => permit,
+        Err(response) => return response,
+    };
+    let receiver = spawn_verification(
+        state,
+        database,
+        gate,
+        permit,
+        lease_uuid,
+        candidate_id,
+        call,
+    );
+    await_verification(receiver).await
+}
+
+/// Owned inputs for one verifier replay, so the replay can outlive the HTTP
+/// request (and its cancellation).
+struct VerifierCall {
+    lease_id: String,
+    nonce_hex: String,
+    claimed_score: u64,
+    claimed_ann_hash: Option<String>,
+}
+
+/// What resolving an existing or freshly inserted candidate row requires.
+enum Recovery {
+    /// No verdict yet: replay the stored evidence in a background task.
+    Verify {
+        lease_uuid: Uuid,
+        candidate_id: String,
+        call: VerifierCall,
+    },
+    /// Answer from the stored row or a validation result without a replay.
+    Answer(Response),
+}
+
+/// Wait for a free verifier slot. Overload is a fast, retryable 503: the
+/// verifier is the scarce resource, so queueing here only hides the backlog
+/// until the client times out.
+async fn acquire_verifier_slot(state: &GatewayState) -> Result<OwnedSemaphorePermit, Response> {
+    let semaphore = Arc::clone(&state.verifier_slots);
+    if let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() {
+        return Ok(permit);
+    }
+    if state.verifier_queue_wait.is_zero() {
+        state.verifier_busy.inc();
+        return Err(api_error_retry(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "verifier_busy",
+            1,
+        ));
+    }
+    match tokio::time::timeout(state.verifier_queue_wait, semaphore.acquire_owned()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        Ok(Err(_)) => Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "verifier_unavailable",
+        )),
+        Err(_) => {
+            state.verifier_busy.inc();
+            Err(api_error_retry(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "verifier_busy",
+                1,
+            ))
+        }
+    }
+}
+
+/// Run the replay in its own task so a disconnected client cannot cancel a
+/// verdict that a retry would otherwise have to replay from scratch. The
+/// single-flight gate moves with it, so a retry waits for this verdict instead
+/// of starting a second replay.
+fn spawn_verification(
+    state: &GatewayState,
+    database: &DatabaseView,
+    gate: GateGuard,
+    permit: OwnedSemaphorePermit,
+    lease_uuid: Uuid,
+    candidate_id: String,
+    call: VerifierCall,
+) -> oneshot::Receiver<Response> {
+    let (sender, receiver) = oneshot::channel();
+    let state = state.clone();
+    let database = database.clone();
+    state.verifier_calls.inc();
+    tokio::spawn(async move {
+        let _gate = gate;
+        let _permit = permit;
+        let response = verify_and_finish(&state, &database, lease_uuid, candidate_id, call).await;
+        // A cancelled request dropped the receiver; the verdict is already
+        // durable in `candidates` either way.
+        let _ = sender.send(response);
+    });
+    receiver
+}
+
+async fn verify_and_finish(
+    state: &GatewayState,
+    database: &DatabaseView,
+    lease_uuid: Uuid,
+    candidate_id: String,
+    call: VerifierCall,
+) -> Response {
+    let Some(verifier) = state.verifier.as_ref() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "verifier_not_configured");
+    };
+    match call_verifier(
         &state.http,
         verifier,
-        &record.lease.lease_id,
-        &nonce_hex,
-        payload.score,
-        payload.child_ann_hash.as_deref(),
+        &call.lease_id,
+        &call.nonce_hex,
+        call.claimed_score,
+        call.claimed_ann_hash.as_deref(),
     )
     .await
     {
-        Ok(verdict) => verdict,
+        Ok(verdict) => finish_candidate(state, database, lease_uuid, candidate_id, verdict).await,
         Err(code) => {
             // A transient verifier failure must be retryable, so the pending
             // evidence row is dropped instead of poisoning the nonce.
             let _ = delete_candidate(&database.pool, &candidate_id).await;
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, code);
+            api_error(StatusCode::SERVICE_UNAVAILABLE, code)
         }
-    };
+    }
+}
 
-    finish_candidate(state, database, record.id, candidate_id, verdict).await
+async fn await_verification(receiver: oneshot::Receiver<Response>) -> Response {
+    match receiver.await {
+        Ok(response) => response,
+        // The background task keeps ownership of the row and the gate; the
+        // client can retry and read the stored verdict.
+        Err(_) => api_error(StatusCode::SERVICE_UNAVAILABLE, "verifier_unavailable"),
+    }
 }
 
 /// Record a verifier verdict and, for an admissible candidate, close the lease
@@ -1260,9 +1541,18 @@ async fn finish_candidate(
     candidate_id: String,
     verdict: VerifierVerdict,
 ) -> Response {
-    if let Err(error) = update_candidate(&database.pool, &candidate_id, &verdict).await {
-        tracing::warn!(%error, "failed to record the verifier verdict");
-        return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+    match update_candidate(&database.pool, &candidate_id, &verdict).await {
+        Ok(0) => {
+            // The reaper closed this row while the replay was still running.
+            // The verdict is still authoritative for the client and the lease
+            // transition below; only the stored row is already terminal.
+            tracing::warn!(%candidate_id, "verdict arrived after the candidate left pending");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "failed to record the verifier verdict");
+            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+        }
     }
     if verdict.submit_safe() {
         state.candidates_accepted.inc();
@@ -1278,31 +1568,37 @@ async fn finish_candidate(
 
 /// Resolve a `(lease_id, nonce)` replay while holding the single-flight gate.
 ///
-/// A finished row returns its stored verdict without another verifier call. A
-/// row still `pending` was abandoned (crash, cancellation, or a lost database
-/// round trip) because no other request in this process can be verifying it
-/// under the same gate; it is verified from its stored evidence and updated in
-/// place. A replay that changes the claimed evidence is rejected instead of
-/// overwriting the stored candidate.
+/// A terminal row returns its stored verdict without another verifier call. A
+/// row still `pending` has no live owner: the gate is held by this request, so
+/// any detached verification task would still own it; it was abandoned by a
+/// crash or a lost database round trip. It is replayed from its stored
+/// evidence in a background task, exactly like a fresh candidate. A replay
+/// that changes the claimed evidence is rejected instead of overwriting the
+/// stored candidate.
 async fn recover_existing_candidate(
     state: &GatewayState,
     database: &DatabaseView,
-    verifier: &VerifierView,
     record: &DbLease,
     payload: &CandidateSubmitRequest,
     tick: u64,
     nonce_hex: &str,
-) -> Response {
+) -> Recovery {
     let existing = match load_existing_candidate(&database.pool, record.id, payload.nonce).await {
         Ok(Some(existing)) => existing,
         Ok(None) => {
             // The row vanished between the conflict and the read; let the
             // client retry rather than inventing a verdict.
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+            return Recovery::Answer(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database_unavailable",
+            ));
         }
         Err(error) => {
             tracing::warn!(%error, "failed to load the duplicate candidate");
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+            return Recovery::Answer(api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database_unavailable",
+            ));
         }
     };
 
@@ -1311,40 +1607,33 @@ async fn recover_existing_candidate(
     {
         // Same nonce, different claimed evidence: keep the first row intact.
         state.candidates_rejected.inc();
-        return rejected_candidate(existing.candidate_id, "duplicate_candidate");
+        return Recovery::Answer(rejected_candidate(
+            existing.candidate_id,
+            "duplicate_candidate",
+        ));
     }
 
     if existing.status != "pending" {
-        return stored_verdict_response(&existing);
+        return Recovery::Answer(stored_verdict_response(&existing));
     }
 
     if record.lease.expires_at_tick <= tick {
         let _ = reject_candidate(&database.pool, &existing.candidate_id, "lease_expired").await;
         state.candidates_rejected.inc();
-        return rejected_candidate(existing.candidate_id, "lease_expired");
+        return Recovery::Answer(rejected_candidate(existing.candidate_id, "lease_expired"));
     }
 
-    let stored_nonce = existing.nonce_hex.as_deref().unwrap_or(nonce_hex);
-    let stored_score = u64::try_from(existing.score).unwrap_or(payload.score);
-    let verdict = match call_verifier(
-        &state.http,
-        verifier,
-        &record.lease.lease_id,
-        stored_nonce,
-        stored_score,
-        existing.child_ann_hash.as_deref(),
-    )
-    .await
-    {
-        Ok(verdict) => verdict,
-        Err(code) => {
-            // Recovery is retryable: drop the abandoned pending evidence so a
-            // later replay starts clean instead of inheriting it.
-            let _ = delete_candidate(&database.pool, &existing.candidate_id).await;
-            return api_error(StatusCode::SERVICE_UNAVAILABLE, code);
-        }
+    let call = VerifierCall {
+        lease_id: record.lease.lease_id.clone(),
+        nonce_hex: existing.nonce_hex.unwrap_or_else(|| nonce_hex.to_owned()),
+        claimed_score: u64::try_from(existing.score).unwrap_or(payload.score),
+        claimed_ann_hash: existing.child_ann_hash,
     };
-    finish_candidate(state, database, record.id, existing.candidate_id, verdict).await
+    Recovery::Verify {
+        lease_uuid: record.id,
+        candidate_id: existing.candidate_id,
+        call,
+    }
 }
 
 fn lease_accepts_candidates(status: &str) -> bool {
@@ -2003,16 +2292,19 @@ async fn mark_lease_accepted(pool: &PgPool, lease_id: Uuid) -> Result<(), sqlx::
     .map(|_| ())
 }
 
+/// Record the terminal verdict. The transition is conditional on `pending`, so
+/// a detached replay can never resurrect a row the reaper already closed; the
+/// affected-row count lets the caller see that race.
 async fn update_candidate(
     pool: &PgPool,
     candidate_id: &str,
     verdict: &VerifierVerdict,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
         "UPDATE candidates
             SET status = $2, reason = $3, admissible = $4, verifier = $5,
                 updated_at = now()
-          WHERE candidate_id = $1",
+          WHERE candidate_id = $1 AND status = 'pending'",
     )
     .bind(candidate_id)
     .bind(if verdict.submit_safe() {
@@ -2024,8 +2316,8 @@ async fn update_candidate(
     .bind(verdict.admissible)
     .bind(&verdict.raw)
     .execute(pool)
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(result.rows_affected())
 }
 
 async fn delete_candidate(pool: &PgPool, candidate_id: &str) -> Result<(), sqlx::Error> {
@@ -2054,10 +2346,10 @@ async fn reject_candidate(
     .map(|_| ())
 }
 
-/// Mark candidates whose verifier call died with the request. The verifier
-/// allows a 60 s replay, so a row pending for longer than that cannot still be
-/// live; storing the terminal state keeps `candidates` free of stranded
-/// pending rows after a crash or cancellation.
+/// Mark candidates whose verifier task died with the process or lost its
+/// database round trip. Replays are bounded at 60 s and outlive their request,
+/// so a row pending for minutes has no live owner; storing the terminal state
+/// keeps `candidates` free of stranded rows after a crash.
 pub async fn reap_stale_pending(pool: &PgPool, max_age: Duration) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
         "UPDATE candidates
@@ -2200,6 +2492,40 @@ pub fn verifier_from_env() -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+/// Verifier admission limits, from `GATEWAY_VERIFIER_SLOTS` (default: one per
+/// core) and `GATEWAY_VERIFIER_QUEUE_WAIT_MS` (default 1 s).
+pub fn verifier_limits_from_env() -> (usize, Duration) {
+    let slots = env_u64("GATEWAY_VERIFIER_SLOTS")
+        .map(|value| value as usize)
+        .filter(|value| *value > 0)
+        .unwrap_or_else(default_verifier_slots);
+    let wait = env_u64("GATEWAY_VERIFIER_QUEUE_WAIT_MS").unwrap_or(DEFAULT_VERIFIER_QUEUE_WAIT_MS);
+    (slots, Duration::from_millis(wait))
+}
+
+/// In-flight frames per WebSocket session, from `GATEWAY_WS_INFLIGHT`.
+pub fn ws_inflight_from_env() -> usize {
+    env_u64("GATEWAY_WS_INFLIGHT")
+        .map(|value| value as usize)
+        .filter(|value| *value > 0)
+        .unwrap_or(DEFAULT_WS_INFLIGHT)
+}
+
+/// Build the gateway's Postgres pool. `GATEWAY_DB_MAX_CONNECTIONS` and
+/// `GATEWAY_DB_ACQUIRE_TIMEOUT_MS` override the defaults; the connect stays
+/// lazy so a database outage does not stop the process from booting.
+pub fn database_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
+    let max_connections = env_u64("GATEWAY_DB_MAX_CONNECTIONS")
+        .map(|value| value.clamp(1, 100) as u32)
+        .unwrap_or(DEFAULT_DB_MAX_CONNECTIONS);
+    let acquire_timeout =
+        env_u64("GATEWAY_DB_ACQUIRE_TIMEOUT_MS").unwrap_or(DEFAULT_DB_ACQUIRE_TIMEOUT_MS);
+    PgPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(Duration::from_millis(acquire_timeout))
+        .connect_lazy(database_url)
 }
 
 /// Staleness window for the gateway summary, from `GATEWAY_STALENESS_SECS`.
@@ -2446,6 +2772,16 @@ fn api_error(status: StatusCode, error: &str) -> Response {
         }),
     )
         .into_response()
+}
+
+/// A retryable service error. `Retry-After` tells a client that does not back
+/// off on its own when the same candidate may be attempted again.
+fn api_error_retry(status: StatusCode, error: &str, retry_after_secs: u64) -> Response {
+    let mut response = api_error(status, error);
+    if let Ok(value) = header::HeaderValue::from_str(&retry_after_secs.to_string()) {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
 }
 
 fn task_hash(sequence: u64, epoch: u64, anchor_tick: u64) -> String {

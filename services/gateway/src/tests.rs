@@ -14,13 +14,13 @@ fn test_app() -> Router {
     router(GatewayState::new(Metrics::new("gateway")))
 }
 
-async fn call(
+async fn call_raw(
     app: &Router,
     method: &str,
     uri: &str,
     token: Option<&str>,
     body: Option<Value>,
-) -> (StatusCode, Option<Value>) {
+) -> axum::response::Response {
     let mut builder = Request::builder().method(method).uri(uri);
     if let Some(token) = token {
         builder = builder.header("authorization", format!("Bearer {token}"));
@@ -32,7 +32,17 @@ async fn call(
             .unwrap(),
         None => builder.body(Body::empty()).unwrap(),
     };
-    let response = app.clone().oneshot(request).await.unwrap();
+    app.clone().oneshot(request).await.unwrap()
+}
+
+async fn call(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Option<Value>) {
+    let response = call_raw(app, method, uri, token, body).await;
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let value = if bytes.is_empty() {
@@ -367,8 +377,11 @@ async fn governance_proposals_are_public_and_empty() {
 mod database {
     use std::{
         env,
-        sync::atomic::{AtomicU64, Ordering},
-        time::Duration,
+        sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
     };
 
     use sqlx::{postgres::PgPoolOptions, PgPool, Row};
@@ -378,6 +391,12 @@ mod database {
     static SCHEMA_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     async fn test_pool() -> Option<PgPool> {
+        pool_with(2, Duration::from_secs(30)).await
+    }
+
+    /// A schema-scoped pool with explicit limits, so a load test can compare
+    /// the gateway's pool sizing against the previous 5-connection / 2 s pool.
+    async fn pool_with(max_connections: u32, acquire_timeout: Duration) -> Option<PgPool> {
         let url = env::var("TEST_DATABASE_URL")
             .or_else(|_| env::var("DATABASE_URL"))
             .ok()?;
@@ -404,7 +423,8 @@ mod database {
             .ok()?
             .options([("search_path", schema)]);
         let pool = PgPoolOptions::new()
-            .max_connections(2)
+            .max_connections(max_connections)
+            .acquire_timeout(acquire_timeout)
             .connect_with(options)
             .await
             .ok()?;
@@ -1942,6 +1962,342 @@ mod database {
         assert_eq!(leases, 0);
     }
 
+    /// A verifier that signals when a replay arrives and blocks until the test
+    /// releases it, so cancellation and admission can be interleaved exactly.
+    #[derive(Clone)]
+    struct PausedVerifier {
+        started: Arc<tokio::sync::Notify>,
+        release: tokio::sync::watch::Receiver<bool>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    fn paused_verifier() -> (PausedVerifier, tokio::sync::watch::Sender<bool>) {
+        let (sender, receiver) = tokio::sync::watch::channel(false);
+        (
+            PausedVerifier {
+                started: Arc::new(tokio::sync::Notify::new()),
+                release: receiver,
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            },
+            sender,
+        )
+    }
+
+    fn verifier_calls(pause: &PausedVerifier) -> usize {
+        pause.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn paused_verify(
+        axum::extract::State(pause): axum::extract::State<PausedVerifier>,
+        axum::Json(_body): axum::Json<Value>,
+    ) -> axum::Json<Value> {
+        pause
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        pause.started.notify_one();
+        let mut release = pause.release.clone();
+        while !*release.borrow() {
+            if release.changed().await.is_err() {
+                break;
+            }
+        }
+        axum::Json(json!({
+            "status": "accepted",
+            "admissible": true,
+            "reason": "S_OK"
+        }))
+    }
+
+    async fn paused_verifier_server(
+        pause: &PausedVerifier,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_pause = pause.clone();
+        let handle = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                Router::new()
+                    .route("/v1/verify", axum::routing::post(paused_verify))
+                    .with_state(server_pause),
+            )
+            .await
+            .unwrap();
+        });
+        (url, handle)
+    }
+
+    async fn stored_candidate(pool: &PgPool) -> (String, String) {
+        sqlx::query_as(
+            "SELECT c.candidate_id, c.status
+               FROM candidates c JOIN leases l ON l.id = c.lease_id
+              WHERE l.lease_id = 'l_test_1'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cancelled_submit_still_records_its_verdict() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch_tick(&pool, 242, 900).await;
+        let scheduler = mock_scheduler().await;
+        let (pause, release) = paused_verifier();
+        let (verifier_url, server) = paused_verifier_server(&pause).await;
+        let app = router(
+            GatewayState::new(Metrics::new("gateway"))
+                .with_demo_leases(false)
+                .with_database(pool.clone(), Duration::from_secs(180))
+                .with_scheduler(scheduler.uri(), "sched-token")
+                .with_verifier(verifier_url),
+        );
+        let (worker_id, token) = register(&app, "rig-cancel").await;
+        let lease = pull(&app, &worker_id, &token).await;
+        let candidate = scheduler_candidate(&lease, &worker_id);
+
+        let request_app = app.clone();
+        let request_token = token.clone();
+        let request = tokio::spawn(async move {
+            call(
+                &request_app,
+                "POST",
+                "/v1/candidates",
+                Some(&request_token),
+                Some(candidate),
+            )
+            .await
+        });
+        pause.started.notified().await;
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.send(true).unwrap();
+
+        let mut stored = stored_candidate(&pool).await;
+        for _ in 0..200 {
+            if stored.1 != "pending" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stored = stored_candidate(&pool).await;
+        }
+        assert_eq!(stored.1, "accepted", "cancellation lost the verdict");
+
+        let (status, replay) = call(
+            &app,
+            "POST",
+            "/v1/candidates",
+            Some(&token),
+            Some(scheduler_candidate(&lease, &worker_id)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let replay = replay.unwrap();
+        assert_eq!(replay["status"], "accepted");
+        assert_eq!(replay["candidate_id"], stored.0);
+        assert_eq!(verifier_calls(&pause), 1, "replay must reuse the verdict");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn overloaded_verifier_answers_a_retryable_503() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch_tick(&pool, 242, 900).await;
+        let scheduler = mock_scheduler().await;
+        let (pause, release) = paused_verifier();
+        let (verifier_url, server) = paused_verifier_server(&pause).await;
+        let app = router(
+            GatewayState::new(Metrics::new("gateway"))
+                .with_demo_leases(false)
+                .with_database(pool.clone(), Duration::from_secs(180))
+                .with_scheduler(scheduler.uri(), "sched-token")
+                .with_verifier(verifier_url)
+                .with_verifier_limits(1, Duration::from_millis(50)),
+        );
+        let (worker_id, token) = register(&app, "rig-busy").await;
+        let lease = pull(&app, &worker_id, &token).await;
+        sqlx::query("UPDATE leases SET nonce_count = 2 WHERE lease_id = 'l_test_1'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let first = scheduler_candidate(&lease, &worker_id);
+        let mut second = first.clone();
+        second["nonce"] = json!(1);
+        second["nonce_hex"] = json!(scheduler_nonce_offset(1));
+
+        let first_app = app.clone();
+        let first_token = token.clone();
+        let first_request = tokio::spawn(async move {
+            call(
+                &first_app,
+                "POST",
+                "/v1/candidates",
+                Some(&first_token),
+                Some(first),
+            )
+            .await
+        });
+        pause.started.notified().await;
+
+        let response = call_raw(
+            &app,
+            "POST",
+            "/v1/candidates",
+            Some(&token),
+            Some(second.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .unwrap(),
+            "1"
+        );
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "verifier_busy");
+        assert_eq!(verifier_calls(&pause), 1, "overload must not replay");
+
+        release.send(true).unwrap();
+        let (status, admitted) = first_request.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(admitted.unwrap()["status"], "accepted");
+
+        let (status, retried) =
+            call(&app, "POST", "/v1/candidates", Some(&token), Some(second)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(retried.unwrap()["status"], "accepted");
+        assert_eq!(verifier_calls(&pause), 2);
+        server.abort();
+    }
+
+    fn perf_setting(name: &str, default: u64) -> u64 {
+        env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Load harness: `GATEWAY_PERF_SUBMITS` concurrent candidate POSTs against
+    /// a verifier with `GATEWAY_PERF_LATENCY_MS` per replay. The pool limits
+    /// are explicit (`GATEWAY_PERF_DB_MAX_CONNECTIONS`, `..._ACQUIRE_MS`) so
+    /// the same run compares the old 5/2000 pool with the current default.
+    #[tokio::test]
+    #[ignore = "load test: fires concurrent candidates at a slow verifier"]
+    async fn concurrent_candidate_throughput() {
+        let submits = perf_setting("GATEWAY_PERF_SUBMITS", 12).max(1);
+        let latency = Duration::from_millis(perf_setting("GATEWAY_PERF_LATENCY_MS", 10_000));
+        let max_connections = perf_setting(
+            "GATEWAY_PERF_DB_MAX_CONNECTIONS",
+            u64::from(crate::DEFAULT_DB_MAX_CONNECTIONS),
+        ) as u32;
+        let acquire = Duration::from_millis(perf_setting(
+            "GATEWAY_PERF_DB_ACQUIRE_MS",
+            crate::DEFAULT_DB_ACQUIRE_TIMEOUT_MS,
+        ));
+        let slots = perf_setting("GATEWAY_PERF_VERIFIER_SLOTS", 12) as usize;
+        let queue_wait =
+            Duration::from_millis(perf_setting("GATEWAY_PERF_VERIFIER_WAIT_MS", 1_000));
+        let Some(pool) = pool_with(max_connections, acquire).await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch_tick(&pool, 242, 900).await;
+        let scheduler = mock_scheduler().await;
+        let verifier = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/verify"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({
+                        "status": "accepted",
+                        "admissible": true,
+                        "reason": "S_OK"
+                    }))
+                    .set_delay(latency),
+            )
+            .mount(&verifier)
+            .await;
+        let app = router(
+            GatewayState::new(Metrics::new("gateway"))
+                .with_demo_leases(false)
+                .with_database(pool.clone(), Duration::from_secs(180))
+                .with_scheduler(scheduler.uri(), "sched-token")
+                .with_verifier(verifier.uri())
+                .with_verifier_limits(slots, queue_wait),
+        );
+        let (worker_id, token) = register(&app, "rig-load").await;
+        let lease = pull(&app, &worker_id, &token).await;
+        sqlx::query("UPDATE leases SET nonce_count = $1 WHERE lease_id = 'l_test_1'")
+            .bind(submits as i64)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let started = Instant::now();
+        let mut requests = Vec::new();
+        for index in 0..submits {
+            let mut body = scheduler_candidate(&lease, &worker_id);
+            body["nonce"] = json!(index);
+            body["nonce_hex"] = json!(scheduler_nonce_offset(index));
+            let task_app = app.clone();
+            let task_token = token.clone();
+            requests.push(tokio::spawn(async move {
+                call(
+                    &task_app,
+                    "POST",
+                    "/v1/candidates",
+                    Some(&task_token),
+                    Some(body),
+                )
+                .await
+            }));
+        }
+        let (mut ok, mut busy, mut failed) = (0usize, 0usize, 0usize);
+        for request in requests {
+            match request.await.unwrap() {
+                (StatusCode::OK, Some(body)) if body["status"] == "accepted" => ok += 1,
+                (StatusCode::SERVICE_UNAVAILABLE, Some(body))
+                    if body["error"] == "verifier_busy" =>
+                {
+                    busy += 1
+                }
+                (status, body) => {
+                    failed += 1;
+                    eprintln!("unexpected candidate result: {status} {body:?}");
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        let per_minute = ok as f64 * 60.0 / elapsed.as_secs_f64();
+        println!(
+            "perf: {submits} concurrent candidates at {} ms verifier latency, pool {max_connections}/{} ms -> {} ms, {per_minute:.1} accepted candidates/min (ok={ok} busy={busy} failed={failed})",
+            latency.as_millis(),
+            acquire.as_millis(),
+            elapsed.as_millis()
+        );
+        let stored: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM candidates WHERE status = 'accepted'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            stored, ok as i64,
+            "one durable row per verdict, no duplicates"
+        );
+        let replays = verifier.received_requests().await.unwrap().len();
+        assert_eq!(replays, ok, "no duplicate verifier replays");
+        assert_eq!(failed, 0);
+    }
+
     #[tokio::test]
     async fn reaper_rejects_only_stale_pending_candidates() {
         let Some(pool) = test_pool().await else {
@@ -2014,7 +2370,7 @@ async fn demo_leases_can_be_disabled() {
 }
 
 mod stream {
-    use std::time::Duration;
+    use std::{collections::HashSet, env, time::Duration, time::Instant};
 
     use axum::Router;
     use futures_util::{SinkExt, StreamExt};
@@ -2142,9 +2498,14 @@ mod stream {
             .expect("websocket error")
     }
 
-    async fn next_envelope(socket: &mut Client) -> proto::Envelope {
+    async fn next_envelope_within(socket: &mut Client, limit: Duration) -> proto::Envelope {
         loop {
-            match next_message(socket).await {
+            match tokio::time::timeout(limit, socket.next())
+                .await
+                .expect("frame timed out")
+                .expect("socket closed")
+                .expect("websocket error")
+            {
                 WsMessage::Binary(bytes) => {
                     return proto::Envelope::decode_frame(&bytes).expect("invalid gateway frame")
                 }
@@ -2152,6 +2513,10 @@ mod stream {
                 other => panic!("unexpected gateway frame: {other:?}"),
             }
         }
+    }
+
+    async fn next_envelope(socket: &mut Client) -> proto::Envelope {
+        next_envelope_within(socket, Duration::from_secs(5)).await
     }
 
     async fn next_text(socket: &mut Client) -> Value {
@@ -2171,6 +2536,195 @@ mod stream {
             ))
             .await
             .unwrap();
+    }
+
+    async fn slow_candidate_mock(latency: Duration) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/leases:pull"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "lease": lease() })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/candidates"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(verdict())
+                    .set_delay(latency),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn submit_frame(correlation: &str, nonce: u64, seq: u64) -> proto::Envelope {
+        let body = json!({
+            "lease_id": "l_stream_1",
+            "worker_id": "w_stream",
+            "nonce": nonce,
+            "score": 4400,
+            "payload_hash": "ab".repeat(32),
+        });
+        let mut envelope = proto::Envelope::new(
+            seq,
+            ProtoBody::Submit(proto::Submit {
+                candidate_json: serde_json::to_vec(&body).unwrap(),
+            }),
+        );
+        envelope.correlation_id = correlation.to_owned();
+        envelope
+    }
+
+    #[tokio::test]
+    async fn pipelined_submits_verify_concurrently_and_keep_correlation() {
+        // Serial forwarding would take 3 x 400 ms; one pipelined batch must
+        // finish close to a single replay.
+        let latency = Duration::from_millis(400);
+        let mock = slow_candidate_mock(latency).await;
+        let app = router(GatewayState::new(Metrics::new("gateway")).with_loopback_url(mock.uri()));
+        let (_worker_id, token) = register(&app, "rig-pipe").await;
+        let base = serve(app).await;
+        let (mut socket, _) = connect(&base, "/v1/stream", &token, Some(proto::SUBPROTOCOL)).await;
+        let _welcome = next_envelope(&mut socket).await;
+
+        let started = Instant::now();
+        for index in 0..3u64 {
+            send_envelope(
+                &mut socket,
+                submit_frame(&format!("c{index}"), index, 2 + index),
+            )
+            .await;
+        }
+        let mut seen = HashSet::new();
+        for _ in 0..3 {
+            let reply = next_envelope(&mut socket).await;
+            match reply.body {
+                Some(ProtoBody::Verdict(_)) => {
+                    seen.insert(reply.correlation_id);
+                }
+                other => panic!("expected verdict, got {other:?}"),
+            }
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "submits were serialized: {elapsed:?}"
+        );
+        assert_eq!(
+            seen,
+            HashSet::from(["c0".to_owned(), "c1".to_owned(), "c2".to_owned()]),
+            "every pipelined submit got exactly one correlated verdict"
+        );
+    }
+
+    #[tokio::test]
+    async fn ping_is_answered_while_a_submit_is_in_flight() {
+        let mock = slow_candidate_mock(Duration::from_millis(800)).await;
+        let app = router(GatewayState::new(Metrics::new("gateway")).with_loopback_url(mock.uri()));
+        let (_worker_id, token) = register(&app, "rig-ping").await;
+        let base = serve(app).await;
+        let (mut socket, _) = connect(&base, "/v1/stream", &token, Some(proto::SUBPROTOCOL)).await;
+        let _welcome = next_envelope(&mut socket).await;
+
+        send_envelope(&mut socket, submit_frame("slow", 0, 2)).await;
+        let mut ping = proto::Envelope::new(3, ProtoBody::Ping(proto::Ping { ts_tick: 42 }));
+        ping.correlation_id = "ping".to_owned();
+        send_envelope(&mut socket, ping).await;
+
+        let first = next_envelope(&mut socket).await;
+        match first.body {
+            Some(ProtoBody::Pong(pong)) => assert_eq!(pong.ts_tick, 42),
+            other => panic!("verdict arrived before the pong: {other:?}"),
+        }
+    }
+
+    fn perf_env(name: &str, default: u64) -> u64 {
+        env::var(name)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(default)
+    }
+
+    /// Measure candidate throughput for a client that pipelines submits on one
+    /// /v1/stream session against a verifier with `GATEWAY_PERF_LATENCY_MS`
+    /// (default 10 s) per replay. `GATEWAY_PERF_SUBMITS` sets the batch size.
+    ///
+    /// This is the load harness for the gateway's verification concurrency; it
+    /// is ignored because one run deliberately takes tens of seconds.
+    #[tokio::test]
+    #[ignore = "load test: pipelines submits against a slow verifier"]
+    async fn pipelined_candidate_throughput_is_not_serialized_by_replay() {
+        let latency = Duration::from_millis(perf_env("GATEWAY_PERF_LATENCY_MS", 10_000));
+        let submits = perf_env("GATEWAY_PERF_SUBMITS", 8).max(1);
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/leases:pull"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"lease": lease()}))
+                    .set_delay(latency),
+            )
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/candidates"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(verdict())
+                    .set_delay(latency),
+            )
+            .mount(&mock)
+            .await;
+
+        let app = router(GatewayState::new(Metrics::new("gateway")).with_loopback_url(mock.uri()));
+        let (_worker_id, token) = register(&app, "rig-perf").await;
+        let base = serve(app).await;
+        let (mut socket, _) = connect(&base, "/v1/stream", &token, Some(proto::SUBPROTOCOL)).await;
+        let _welcome = next_envelope(&mut socket).await;
+
+        let started = Instant::now();
+        for index in 0..submits {
+            let body = json!({
+                "lease_id": "l_perf",
+                "worker_id": "w_perf",
+                "nonce": index,
+                "score": 4400,
+                "payload_hash": "ab".repeat(32),
+                "nonce_hex": format!("{:064x}", index),
+            });
+            let mut envelope = proto::Envelope::new(
+                2 + index,
+                ProtoBody::Submit(proto::Submit {
+                    candidate_json: serde_json::to_vec(&body).unwrap(),
+                }),
+            );
+            envelope.correlation_id = format!("perf-{index}");
+            send_envelope(&mut socket, envelope).await;
+        }
+
+        let mut seen = HashSet::new();
+        for _ in 0..submits {
+            let reply = next_envelope_within(&mut socket, Duration::from_secs(180)).await;
+            match reply.body {
+                Some(ProtoBody::Verdict(_)) => {
+                    seen.insert(reply.correlation_id);
+                }
+                other => panic!("expected verdict, got {other:?}"),
+            }
+        }
+        let elapsed = started.elapsed();
+        let per_minute = submits as f64 * 60.0 / elapsed.as_secs_f64();
+        println!(
+            "perf: {submits} pipelined submits at {} ms verifier latency -> {} ms, {per_minute:.1} candidates/min",
+            latency.as_millis(),
+            elapsed.as_millis()
+        );
+        assert_eq!(
+            seen.len(),
+            submits as usize,
+            "one verdict per correlation id"
+        );
     }
 
     #[tokio::test]
