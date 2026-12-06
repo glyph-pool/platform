@@ -401,6 +401,40 @@ async fn seed_parent(
     .await;
 }
 
+/// Seed the anchor digest and task snapshot a fresh parent lease reuses, the
+/// way the live indexer keeps a task snapshot per accepted anchor.
+async fn seed_task_anchor(pool: &PgPool, epoch: i64, anchor_tick: i64) {
+    let digest = format!("{:064x}", u64::try_from(anchor_tick).unwrap_or(0));
+    sqlx::query(
+        "INSERT INTO anchors (epoch, tick, status, digest, raw, raw_bytes, raw_sha256)
+         VALUES ($1, $2, 'ok', $3, '{}'::jsonb, '{}'::bytea, $4)
+         ON CONFLICT (epoch, tick) DO NOTHING",
+    )
+    .bind(epoch)
+    .bind(anchor_tick)
+    .bind(&digest)
+    .bind(hex32("cc"))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO task_data (
+            epoch, anchor_tick, valid, tick, base_hour, shift_limit, targets,
+            data_hash, payload_hash, raw, raw_bytes
+         ) VALUES ($1, $2, true, 92900000, 92800000, 68, $3, $4, $5,
+                   '{}'::jsonb, '{}'::bytea)
+         ON CONFLICT (epoch, anchor_tick) DO NOTHING",
+    )
+    .bind(epoch)
+    .bind(anchor_tick)
+    .bind(targets_bits(68))
+    .bind(&digest)
+    .bind(hex32("dd"))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn seed_parent_full(
     pool: &PgPool,
@@ -414,6 +448,7 @@ async fn seed_parent_full(
     anchor_tick: i64,
     depth: i64,
 ) {
+    seed_task_anchor(pool, 242, anchor_tick).await;
     let sha = super::sha256_hex(&hex_decode(ann));
     sqlx::query(
         "INSERT INTO parent_anns (
@@ -776,6 +811,9 @@ async fn grant_prefers_a_verified_parent_tree_node() {
         return;
     };
     seed_index(&pool, 242, "now()").await;
+    // The child reuses the parent's anchor, so the indexer must hold that
+    // anchor's task snapshot.
+    seed_task_anchor(&pool, 242, 92_900_000).await;
     // Ant children draw K from the epoch rules, so require a non-zero K.
     sqlx::query(
         "UPDATE epoch_contexts
@@ -1608,6 +1646,7 @@ async fn an_aged_parent_keeps_its_unused_attempt_budget() {
     // Three attempts, no improving child, and an age far past the plateau tick
     // window. The attempt budget is eight, so the best lineage must survive
     // until the budget, not the tick age, retires it.
+    seed_task_anchor(&pool, 242, 92_899_000).await;
     seed_tree_node(&pool, &a, 500, 1, 400, 2, 92_899_000, 1, 5000, 0, "aa").await;
     seed_attempt_leases(&pool, &a, 500, 1, 3, "released").await;
 
@@ -1631,6 +1670,7 @@ async fn a_higher_shift_child_counts_as_a_recent_improvement() {
     // The parent is old, but a child advanced one shift (a protocol improvement
     // even though its error is higher). That recent improvement must keep the
     // parent out of the no-improvement age bucket.
+    seed_task_anchor(&pool, 242, 92_899_000).await;
     seed_tree_node(&pool, &a, 500, 1, 400, 2, 92_899_000, 1, 5000, 0, "aa").await;
     seed_tree_node(&pool, &a, 92_900_000, 2, 500, 1, 1000, 2, 6000, 69, "bb").await;
     seed_attempt_leases(&pool, &a, 500, 1, 2, "released").await;
@@ -1651,7 +1691,8 @@ async fn a_fresh_parent_anchor_is_reused_for_the_child() {
     };
     seed_index(&pool, 242, "now()").await;
     let a = "A".repeat(60);
-    let anchor_tick = 92_899_000;
+    // 300 ticks behind the context tick: inside the strong freshness window.
+    let anchor_tick = 92_899_700;
     sqlx::query(
         "INSERT INTO anchors (epoch, tick, status, digest, raw, raw_bytes, raw_sha256)
          VALUES (242, $1, 'ok', $2, '{}'::jsonb, '{}'::bytea, $3)",
@@ -1691,12 +1732,60 @@ async fn a_fresh_parent_anchor_is_reused_for_the_child() {
     )
     .await;
 
-    let app = app(pool);
+    let app = app_with_parent_freshness(pool, 500, 1_688);
     let (status, body) = grant(&app, Some(TOKEN), "w_reuse").await;
     assert_eq!(status, StatusCode::OK);
+    // Same task data as the parent: the child is graded on the parent's frame.
+    assert_eq!(body["lease"]["parent_tick"], 92_880_000);
     assert_eq!(body["lease"]["anchor_tick"], anchor_tick);
+    assert_eq!(body["lease"]["task"]["anchor"], hex32("44"));
     assert_eq!(body["lease"]["task"]["parent_ann"], "aa");
     assert_eq!(body["lease"]["task"]["shift_limit"], 68);
+}
+
+#[tokio::test]
+async fn a_stale_parent_anchor_falls_back_to_the_newest_task() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    // ~40,000 ticks behind the context tick, far outside both the parent
+    // freshness bound and the epoch child-anchor window. With the freshness
+    // preference disabled the parent is still selectable, but its anchor must
+    // not be reused: the lease falls back to the newest snapshot as a root.
+    seed_tree_node(&pool, &a, 500, 1, 400, 2, 92_860_000, 1, 5_000, 0, "aa").await;
+
+    let app = app_with_parent_freshness(pool, 0, 0);
+    let (status, body) = grant(&app, Some(TOKEN), "w_stale_anchor").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 0);
+    assert_eq!(body["lease"]["parent_reason"], "stale_root");
+    assert_eq!(body["lease"]["anchor_tick"], 1000);
+    assert_eq!(body["lease"]["task"]["parent_ann"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_fresh_parent_without_its_task_snapshot_grants_a_root() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    // The parent anchor is fresh, but the indexer never stored task_data (or
+    // an anchor digest) for it. Re-anchoring onto the newest snapshot would
+    // change the graded targets, so the lease becomes a virtual root.
+    seed_tree_node(&pool, &a, 500, 1, 400, 2, 92_899_000, 1, 5_000, 0, "aa").await;
+
+    let app = app_with_parent_freshness(pool, 500, 1_688);
+    let (status, body) = grant(&app, Some(TOKEN), "w_no_snapshot").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 0);
+    assert_eq!(body["lease"]["parent_reason"], "stale_root");
+    assert_eq!(body["lease"]["anchor_tick"], 1000);
+    assert_eq!(body["lease"]["task"]["parent_ann"], Value::Null);
 }
 
 #[tokio::test]

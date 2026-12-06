@@ -1168,9 +1168,12 @@ async fn select_lease(
     )
     .await?;
     // Anchor after parent: a child must never be anchored before its parent's
-    // task. Root leases can rotate through older recent anchors; parent leases
-    // take the newest eligible anchor.
-    let task = choose_task(
+    // task. A parent lease reuses the parent's anchor while it is fresh so the
+    // child is graded on the same targets the parent was accepted on; a stale
+    // parent anchor falls back to the newest snapshot and the parent is
+    // dropped below, so the lease becomes a virtual root instead of a
+    // re-anchored (unimprovable) child.
+    let (task, parent_anchor_reused) = choose_task(
         state,
         context.epoch,
         context.tick,
@@ -1180,6 +1183,11 @@ async fn select_lease(
         &arm_stats,
     )
     .await?;
+    let (parent, parent_reason, plateau_signal) = if parent.is_some() && !parent_anchor_reused {
+        (None, ParentReason::StaleRoot, false)
+    } else {
+        (parent, parent_reason, plateau_signal)
+    };
     let anchor_tick = task.anchor_tick;
     let shift_limit = task.shift_limit;
     let target_bytes = targets_from_bits(&task.targets, shift_limit).map_err(|reason| {
@@ -2007,6 +2015,17 @@ fn row_to_task(row: sqlx::postgres::PgRow) -> Result<TaskRow, GrantError> {
     })
 }
 
+/// Pick the task snapshot for a lease and report whether the selected parent's
+/// anchor was reused.
+///
+/// The measured top lineages reuse the parent's anchor on 231/254 accepted
+/// edges (median child gap 7 ticks). Re-anchoring a live parent onto the newest
+/// snapshot makes the child beat the parent re-rated on different targets,
+/// which the strict improvement gate almost never satisfies. So a fresh parent
+/// anchor is always reused; a stale anchor falls back to the newest snapshot
+/// and the caller grants a virtual root instead of an unimprovable child. A
+/// fresh anchor whose own task snapshot is missing also reports no reuse, for
+/// the same reason: never silently grade the child on other targets.
 async fn choose_task(
     state: &SchedulerState,
     epoch: i64,
@@ -2015,7 +2034,7 @@ async fn choose_task(
     _ordinal: u64,
     parent: Option<&ParentNode>,
     _arm_stats: &HashMap<(String, String), policy::ArmStat>,
-) -> Result<TaskRow, GrantError> {
+) -> Result<(TaskRow, bool), GrantError> {
     let rows = sqlx::query(
         "SELECT t.anchor_tick, t.shift_limit, t.targets, a.digest
            FROM task_data t
@@ -2032,17 +2051,19 @@ async fn choose_task(
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
-    if rows.is_empty() {
+    let Some(newest) = rows.into_iter().next() else {
         return Err(miss(StatusCode::NOT_FOUND, "no_task_data"));
-    }
-    // Reuse the parent's anchor while it is fresh. Rotating the anchor on every
-    // accepted edge forces each child onto a different graded frame and is the
-    // main divergence from the measured top lineages.
+    };
     if let Some(node) = parent {
-        let newest: i64 = rows[0].try_get("anchor_tick").map_err(db_error)?;
-        let min_fresh = tick.saturating_sub(freshness_window.max(0));
-        if node.anchor_tick >= min_fresh && node.anchor_tick <= newest {
-            if let Some(row) = sqlx::query(
+        // Same window `load_parent_node` applies, capped by the epoch's child
+        // anchor freshness so a reused anchor is always a valid task anchor.
+        let fresh_limit = if state.parent_anchor_max_ticks > 0 {
+            state.parent_anchor_max_ticks.min(freshness_window.max(0))
+        } else {
+            freshness_window.max(0)
+        };
+        if tick.saturating_sub(node.anchor_tick) <= fresh_limit {
+            let row = sqlx::query(
                 "SELECT t.anchor_tick, t.shift_limit, t.targets, a.digest
                    FROM task_data t
                    JOIN anchors a ON a.epoch = t.epoch AND a.tick = t.anchor_tick
@@ -2056,58 +2077,17 @@ async fn choose_task(
             .bind(node.shift as i64)
             .fetch_optional(&state.pool)
             .await
-            .map_err(db_error)?
-            {
-                return row_to_task(row);
-            }
+            .map_err(db_error)?;
+            return match row {
+                Some(row) => Ok((row_to_task(row)?, true)),
+                // No snapshot for the fresh parent anchor: root instead of
+                // changing targets under the child.
+                None => Ok((row_to_task(newest)?, false)),
+            };
         }
     }
-    let mut eligible: Vec<_> = rows
-        .into_iter()
-        .filter(|row| {
-            let anchor: i64 = row.try_get("anchor_tick").unwrap_or(0);
-            let shift: i64 = row.try_get("shift_limit").unwrap_or(0);
-            parent.is_none_or(|node| anchor >= node.anchor_tick && shift >= node.shift as i64)
-        })
-        .collect();
-    if eligible.is_empty() {
-        // Provider task snapshots can lag a just-accepted node. Fail open to
-        // the newest snapshot; the verifier still rejects a stale parent.
-        eligible = sqlx::query(
-            "SELECT t.anchor_tick, t.shift_limit, t.targets, a.digest
-               FROM task_data t
-               JOIN anchors a ON a.epoch = t.epoch AND a.tick = t.anchor_tick
-              WHERE t.epoch = $1 AND t.valid AND t.shift_limit IS NOT NULL
-                AND t.targets IS NOT NULL AND a.digest IS NOT NULL
-              ORDER BY t.anchor_tick DESC LIMIT 1",
-        )
-        .bind(epoch)
-        .fetch_all(&state.pool)
-        .await
-        .map_err(db_error)?;
-        if eligible.is_empty() {
-            return Err(miss(StatusCode::NOT_FOUND, "no_task_data"));
-        }
-    }
-    // Always anchor a root lease on the newest task data. Exploring older
-    // anchors cannot produce an extendable frontier and wastes the full scan.
-    let index = 0usize;
-    let row = eligible.remove(index);
-    let anchor_tick: i64 = row.try_get("anchor_tick").map_err(db_error)?;
-    let shift_limit: i64 = row.try_get("shift_limit").map_err(db_error)?;
-    let targets: String = row.try_get("targets").map_err(db_error)?;
-    let digest: String = row.try_get("digest").map_err(db_error)?;
-    let anchor =
-        canonical_hex32(&digest).ok_or_else(|| miss(StatusCode::NOT_FOUND, "invalid_anchor"))?;
-    if shift_limit <= 0 || shift_limit > 100_000 {
-        return Err(miss(StatusCode::NOT_FOUND, "invalid_shift_limit"));
-    }
-    Ok(TaskRow {
-        anchor_tick,
-        shift_limit,
-        targets,
-        anchor,
-    })
+    // Root lease, or a stale parent anchor: the newest indexed snapshot.
+    Ok((row_to_task(newest)?, false))
 }
 
 fn observed_lk_choice(
