@@ -39,6 +39,7 @@ jobs:
               - '.github/workflows/ci.yml'
             gateway: ['services/gateway/**']
             scheduler: ['services/scheduler/**']
+            coordinator: ['services/coordinator/**']
             verifier: ['services/verifier/**']
             indexer: ['services/indexer/**']
             submitter: ['services/submitter/**']
@@ -53,7 +54,7 @@ jobs:
           set -euo pipefail
           services=()
           if [[ "${{ steps.filter.outputs.common }}" == "true" ]]; then
-            services=(gateway scheduler verifier indexer submitter accounting payout governance)
+            services=(gateway scheduler coordinator verifier indexer submitter accounting payout governance)
           else
             while IFS=: read -r name changed; do
               [[ "$changed" == "true" ]] && services+=("$name")
