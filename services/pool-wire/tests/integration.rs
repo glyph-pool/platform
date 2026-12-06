@@ -364,6 +364,34 @@ async fn auth_task_submit_and_replay_are_translated() {
 }
 
 #[tokio::test]
+async fn qli_base64_seed_in_submit_is_accepted() {
+    let gateway = start_mock(mock(false)).await;
+    let (address, _) = start_wire(test_config(gateway)).await;
+    let mut ws = connect(address).await;
+    authenticate(&mut ws, EXTERNAL_TOKEN).await;
+    request_task(&mut ws).await;
+
+    let lease = sample_lease();
+    let task = lease.task.unwrap();
+    let nonce = [3u8; 32];
+    let frame = json!({
+        "MessageType": 11,
+        "MessageVersion": 1,
+        "DeviceId": "rig-1",
+        "Epoch": 242,
+        "PublicKey": b64(&hex_to_bytes(&task.public_key)),
+        "Solution": b64(&nonce),
+        "RandomMiningSeed": b64(&hex_to_bytes(&task.mining_seed)),
+        "Score": 7,
+        "LocalCreatedDate": "2026-12-06T00:00:00Z",
+    });
+    send_json(&mut ws, frame).await;
+    let accepted = recv_json(&mut ws).await;
+    assert_eq!(accepted["MessageType"], 12);
+    assert_eq!(accepted["Accepted"], true);
+}
+
+#[tokio::test]
 async fn rejection_reaches_ql_and_jetski_shapes() {
     let mock = mock(true);
     let calls = Arc::clone(&mock.calls);
