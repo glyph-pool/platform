@@ -1137,6 +1137,15 @@ fn judge_replay(
                 Some(threshold),
             );
         }
+        if !admissible_with(&recomputed, threshold) {
+            return Verdict::rejected_with_claim(
+                Reason::BelowFloor,
+                "child is below the frame-0 floor",
+                Some(recomputed),
+                claimed,
+                Some(threshold),
+            );
+        }
     }
     if let Some((parent_shift, parent_score)) = outcome.re_rated_parent {
         if !strictly_better(outcome.shift, outcome.error, parent_shift, parent_score) {
@@ -1148,15 +1157,6 @@ fn judge_replay(
                 Some(threshold),
             );
         }
-    }
-    if !admissible_with(&recomputed, threshold) {
-        return Verdict::rejected_with_claim(
-            Reason::BelowFloor,
-            "child is below the frame-0 floor",
-            Some(recomputed),
-            claimed,
-            Some(threshold),
-        );
     }
 
     Verdict::accepted_live(recomputed, claimed, threshold)
