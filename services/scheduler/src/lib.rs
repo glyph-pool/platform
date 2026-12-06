@@ -1629,17 +1629,22 @@ async fn load_parent_node(
     // Exploit the best known frontier. Diversity across stale siblings burns
     // leases on parents that cannot produce the next improvement.
     if state.parent_score_band >= 0 {
-        // Ratings are lexicographic: shift first, error only within a shift.
-        let best_shift = nodes.iter().map(|node| node.shift).max().unwrap_or(0);
-        let best_score = nodes
-            .iter()
-            .filter(|node| node.shift == best_shift)
-            .map(|node| node.score)
-            .min()
-            .unwrap_or(0);
-        let ceiling = best_score.saturating_add(state.parent_score_band as u32);
+        // Ratings are lexicographic: apply the error band within each shift.
+        // Lower-shift siblings stay available for exploration.
+        let mut best_by_shift: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::new();
+        for node in &nodes {
+            best_by_shift
+                .entry(node.shift)
+                .and_modify(|score| *score = (*score).min(node.score))
+                .or_insert(node.score);
+        }
         nodes.retain(|node| {
-            node.shift > best_shift || (node.shift == best_shift && node.score <= ceiling)
+            let best = best_by_shift
+                .get(&node.shift)
+                .copied()
+                .unwrap_or(node.score);
+            node.score <= best.saturating_add(state.parent_score_band as u32)
         });
     }
 
