@@ -17,7 +17,7 @@ mod inventory;
 mod sources;
 
 pub use config::CoordinatorConfig;
-pub use inventory::{DbSnapshot, Inventory, PgInventory};
+pub use inventory::{DbSnapshot, Inventory, InventoryWindow, PgInventory};
 pub use sources::{Fetched, SourceReport};
 
 use std::{
@@ -132,9 +132,51 @@ pub struct SubmissionsView {
     pub expired: Option<i64>,
     pub retracted: Option<i64>,
     pub retryable: Option<i64>,
+    pub submitted_per_minute: Option<f64>,
     pub accepted_per_minute: Option<f64>,
     pub rejected_per_minute: Option<f64>,
     pub reject_ratio: Option<f64>,
+}
+
+/// Queue depth, oldest wait and poll latency for one control-plane service.
+#[derive(Debug, Clone, Serialize)]
+pub struct ServiceBottleneck {
+    pub queue_depth: Option<i64>,
+    pub oldest_queue_age_secs: Option<i64>,
+    pub latency_ms: Option<u64>,
+}
+
+/// Cross-service bottleneck signals derived from the read-only snapshot.
+#[derive(Debug, Clone, Serialize)]
+pub struct BottlenecksView {
+    pub gateway: ServiceBottleneck,
+    pub indexer: ServiceBottleneck,
+    pub scheduler: ServiceBottleneck,
+    pub submitter: ServiceBottleneck,
+    pub verifier: ServiceBottleneck,
+    pub database: ServiceBottleneck,
+    /// New submission rows per minute between coordinator polls.
+    pub submission_rate_per_minute: Option<f64>,
+    /// Rejected provider submissions per minute between coordinator polls.
+    pub rejection_rate_per_minute: Option<f64>,
+    /// Candidates currently inside the verifier.
+    pub verifier_in_flight: Option<i64>,
+    /// Oldest candidate waiting anywhere (verifier or submitter).
+    pub oldest_candidate_age_secs: Option<i64>,
+    /// Admissible accepted candidates with no submission attempt yet.
+    pub accepted_unsubmitted: Option<i64>,
+    /// Age of the oldest accepted-but-unsubmitted candidate.
+    pub oldest_accepted_unsubmitted_age_secs: Option<i64>,
+    /// Age of the oldest posted submission still waiting for a receipt.
+    pub provider_receipt_lag_secs: Option<i64>,
+    /// Live active workers without an unexpired lease.
+    pub workers_idle: Option<i64>,
+    /// Age of the oldest idle worker since its last lease grant.
+    pub worker_idle_seconds: Option<i64>,
+    /// Provider submission attempts inside the zero-submit window.
+    pub submitted_last_window: Option<i64>,
+    /// True when work is available but no submission was attempted in the window.
+    pub zero_submit: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,6 +211,7 @@ pub struct CoordinatorStatus {
     pub workers: WorkersView,
     pub leases: LeasesView,
     pub submissions: SubmissionsView,
+    pub bottlenecks: BottlenecksView,
     pub sources: Vec<SourceReport>,
     pub recommendations: Vec<Recommendation>,
     pub actions: ActionsView,
@@ -177,6 +220,7 @@ pub struct CoordinatorStatus {
 #[derive(Debug, Clone)]
 struct RateBaseline {
     observed_at: DateTime<Utc>,
+    total: i64,
     accepted: i64,
     rejected: i64,
 }
@@ -288,7 +332,14 @@ impl Coordinator {
             ),
             async {
                 let started = Instant::now();
-                let result = self.inner.inventory.load(config.worker_stale_after).await;
+                let result = self
+                    .inner
+                    .inventory
+                    .load(InventoryWindow {
+                        worker_stale_after: config.worker_stale_after,
+                        zero_submit_window: config.zero_submit_window,
+                    })
+                    .await;
                 let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                 (result, latency_ms)
             }
@@ -425,12 +476,23 @@ fn assess(observations: Observations) -> Assessment {
     let submitter_ok = observations.submitter.is_ok();
     let breaker_open = submitter.map(|status| status.open);
     let counts = submitter.map(|status| &status.submissions);
-    let (accepted_per_minute, rejected_per_minute, baseline) =
+    let (submitted_per_minute, accepted_per_minute, rejected_per_minute, baseline) =
         rates(now, observations.rate_baseline.as_ref(), counts);
     let reject_ratio = counts.and_then(|counts| {
         let decided = counts.accepted + counts.rejected;
         (decided > 0).then(|| counts.rejected as f64 / decided as f64)
     });
+    let work_waiting = db.is_some_and(|snapshot| {
+        snapshot.candidates_accepted_unsubmitted > 0
+            || snapshot.submissions_queued > 0
+            || snapshot.submissions_retryable > 0
+    });
+    let zero_submit = ready
+        && submitter_ok
+        && breaker_open != Some(true)
+        && !draining
+        && work_waiting
+        && db.is_some_and(|snapshot| snapshot.submissions_submitted_recent == 0);
 
     let phase = if !ready {
         if db.is_some() && observations.gateway.report.ok && observations.indexer.report.ok {
@@ -442,6 +504,7 @@ fn assess(observations: Observations) -> Assessment {
         || !submitter_ok
         || draining
         || breaker_open == Some(true)
+        || zero_submit
         || db.is_some_and(|snapshot| snapshot.expired_open > 0)
     {
         "degraded"
@@ -556,9 +619,80 @@ fn assess(observations: Observations) -> Assessment {
         expired: counts.map(|counts| counts.expired),
         retracted: counts.map(|counts| counts.retracted),
         retryable: counts.map(|counts| counts.retryable),
+        submitted_per_minute,
         accepted_per_minute,
         rejected_per_minute,
         reject_ratio,
+    };
+
+    let db_metric = |read: fn(&DbSnapshot) -> i64| db.map(read);
+    let bottlenecks = BottlenecksView {
+        gateway: ServiceBottleneck {
+            queue_depth: None,
+            oldest_queue_age_secs: None,
+            latency_ms: observations
+                .gateway
+                .report
+                .configured
+                .then_some(observations.gateway.report.latency_ms),
+        },
+        indexer: ServiceBottleneck {
+            queue_depth: None,
+            oldest_queue_age_secs: None,
+            latency_ms: observations
+                .indexer
+                .report
+                .configured
+                .then_some(observations.indexer.report.latency_ms),
+        },
+        scheduler: ServiceBottleneck {
+            queue_depth: db_metric(|snapshot| snapshot.leases_issued),
+            oldest_queue_age_secs: db_metric(|snapshot| snapshot.oldest_issued_lease_age_secs),
+            latency_ms: observations
+                .scheduler
+                .report
+                .configured
+                .then_some(observations.scheduler.report.latency_ms),
+        },
+        submitter: ServiceBottleneck {
+            queue_depth: db
+                .map(|snapshot| snapshot.submissions_queued + snapshot.submissions_retryable),
+            oldest_queue_age_secs: db_metric(|snapshot| snapshot.oldest_queued_submission_age_secs),
+            latency_ms: observations
+                .submitter
+                .report
+                .configured
+                .then_some(observations.submitter.report.latency_ms),
+        },
+        verifier: ServiceBottleneck {
+            queue_depth: db_metric(|snapshot| snapshot.candidates_pending),
+            oldest_queue_age_secs: db_metric(|snapshot| snapshot.oldest_pending_candidate_age_secs),
+            latency_ms: None,
+        },
+        database: ServiceBottleneck {
+            queue_depth: None,
+            oldest_queue_age_secs: None,
+            latency_ms: Some(observations.inventory_latency_ms),
+        },
+        submission_rate_per_minute: submitted_per_minute,
+        rejection_rate_per_minute: rejected_per_minute,
+        verifier_in_flight: db_metric(|snapshot| snapshot.candidates_pending),
+        oldest_candidate_age_secs: db.map(|snapshot| {
+            snapshot
+                .oldest_pending_candidate_age_secs
+                .max(snapshot.oldest_accepted_unsubmitted_age_secs)
+        }),
+        accepted_unsubmitted: db_metric(|snapshot| snapshot.candidates_accepted_unsubmitted),
+        oldest_accepted_unsubmitted_age_secs: db_metric(|snapshot| {
+            snapshot.oldest_accepted_unsubmitted_age_secs
+        }),
+        provider_receipt_lag_secs: db_metric(|snapshot| {
+            snapshot.oldest_inflight_submission_age_secs
+        }),
+        workers_idle: db_metric(|snapshot| snapshot.workers_idle),
+        worker_idle_seconds: db_metric(|snapshot| snapshot.worker_idle_secs),
+        submitted_last_window: db_metric(|snapshot| snapshot.submissions_submitted_recent),
+        zero_submit,
     };
 
     let mut recommendations = Vec::new();
@@ -634,6 +768,13 @@ fn assess(observations: Observations) -> Assessment {
             "the submitter circuit breaker is open and provider submissions are paused",
         );
     }
+    if zero_submit {
+        recommend(
+            "critical",
+            "zero_submit",
+            "no provider submission was attempted inside the zero-submit window while verified or queued candidates were waiting",
+        );
+    }
     if db.is_some_and(|snapshot| snapshot.expired_open > 0) {
         recommend(
             "warning",
@@ -696,6 +837,7 @@ fn assess(observations: Observations) -> Assessment {
             workers,
             leases,
             submissions,
+            bottlenecks,
             sources,
             recommendations,
             actions: ActionsView {
@@ -713,30 +855,33 @@ fn rates(
     now: DateTime<Utc>,
     previous: Option<&RateBaseline>,
     current: Option<&SubmissionCounts>,
-) -> (Option<f64>, Option<f64>, Option<RateBaseline>) {
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<RateBaseline>) {
     let Some(current) = current else {
-        return (None, None, None);
+        return (None, None, None, None);
     };
     let next = RateBaseline {
         observed_at: now,
+        total: current.total,
         accepted: current.accepted,
         rejected: current.rejected,
     };
     let Some(previous) = previous else {
-        return (None, None, Some(next));
+        return (None, None, None, Some(next));
     };
     let minutes = (now - previous.observed_at).num_milliseconds() as f64 / 60_000.0;
     if minutes <= 0.0 {
-        return (None, None, Some(next));
+        return (None, None, None, Some(next));
     }
+    let submitted = current.total - previous.total;
     let accepted = current.accepted - previous.accepted;
     let rejected = current.rejected - previous.rejected;
-    if accepted < 0 || rejected < 0 {
+    if submitted < 0 || accepted < 0 || rejected < 0 {
         // The submitter counters were reset; start a new baseline instead of
         // publishing a negative rate.
-        return (None, None, Some(next));
+        return (None, None, None, Some(next));
     }
     (
+        Some(submitted as f64 / minutes),
         Some(accepted as f64 / minutes),
         Some(rejected as f64 / minutes),
         Some(next),
@@ -779,7 +924,35 @@ struct Handles {
     submissions_pending: Gauge,
     submissions_accepted_per_minute: Gauge,
     submissions_rejected_per_minute: Gauge,
+    submissions_submitted_per_minute: Gauge,
     submission_reject_ratio_x1000: Gauge,
+    gateway_queue_depth: Gauge,
+    gateway_queue_age_seconds: Gauge,
+    gateway_latency_ms: Gauge,
+    indexer_queue_depth: Gauge,
+    indexer_queue_age_seconds: Gauge,
+    indexer_latency_ms: Gauge,
+    scheduler_queue_depth: Gauge,
+    scheduler_queue_age_seconds: Gauge,
+    scheduler_latency_ms: Gauge,
+    submitter_queue_depth: Gauge,
+    submitter_queue_age_seconds: Gauge,
+    submitter_latency_ms: Gauge,
+    verifier_queue_depth: Gauge,
+    verifier_queue_age_seconds: Gauge,
+    verifier_latency_ms: Gauge,
+    database_queue_depth: Gauge,
+    database_queue_age_seconds: Gauge,
+    database_latency_ms: Gauge,
+    verifier_in_flight: Gauge,
+    oldest_candidate_age_seconds: Gauge,
+    accepted_unsubmitted: Gauge,
+    oldest_accepted_unsubmitted_age_seconds: Gauge,
+    provider_receipt_lag_seconds: Gauge,
+    workers_idle: Gauge,
+    worker_idle_seconds: Gauge,
+    submissions_submitted_last_window: Gauge,
+    zero_submit: Gauge,
 }
 
 impl Handles {
@@ -816,8 +989,39 @@ impl Handles {
                 .gauge("coordinator_submissions_accepted_per_minute"),
             submissions_rejected_per_minute: metrics
                 .gauge("coordinator_submissions_rejected_per_minute"),
+            submissions_submitted_per_minute: metrics
+                .gauge("coordinator_submissions_submitted_per_minute"),
             submission_reject_ratio_x1000: metrics
                 .gauge("coordinator_submission_reject_ratio_x1000"),
+            gateway_queue_depth: metrics.gauge("coordinator_gateway_queue_depth"),
+            gateway_queue_age_seconds: metrics.gauge("coordinator_gateway_queue_age_seconds"),
+            gateway_latency_ms: metrics.gauge("coordinator_gateway_latency_ms"),
+            indexer_queue_depth: metrics.gauge("coordinator_indexer_queue_depth"),
+            indexer_queue_age_seconds: metrics.gauge("coordinator_indexer_queue_age_seconds"),
+            indexer_latency_ms: metrics.gauge("coordinator_indexer_latency_ms"),
+            scheduler_queue_depth: metrics.gauge("coordinator_scheduler_queue_depth"),
+            scheduler_queue_age_seconds: metrics.gauge("coordinator_scheduler_queue_age_seconds"),
+            scheduler_latency_ms: metrics.gauge("coordinator_scheduler_latency_ms"),
+            submitter_queue_depth: metrics.gauge("coordinator_submitter_queue_depth"),
+            submitter_queue_age_seconds: metrics.gauge("coordinator_submitter_queue_age_seconds"),
+            submitter_latency_ms: metrics.gauge("coordinator_submitter_latency_ms"),
+            verifier_queue_depth: metrics.gauge("coordinator_verifier_queue_depth"),
+            verifier_queue_age_seconds: metrics.gauge("coordinator_verifier_queue_age_seconds"),
+            verifier_latency_ms: metrics.gauge("coordinator_verifier_latency_ms"),
+            database_queue_depth: metrics.gauge("coordinator_database_queue_depth"),
+            database_queue_age_seconds: metrics.gauge("coordinator_database_queue_age_seconds"),
+            database_latency_ms: metrics.gauge("coordinator_database_latency_ms"),
+            verifier_in_flight: metrics.gauge("coordinator_verifier_in_flight"),
+            oldest_candidate_age_seconds: metrics.gauge("coordinator_oldest_candidate_age_seconds"),
+            accepted_unsubmitted: metrics.gauge("coordinator_accepted_unsubmitted"),
+            oldest_accepted_unsubmitted_age_seconds: metrics
+                .gauge("coordinator_oldest_accepted_unsubmitted_age_seconds"),
+            provider_receipt_lag_seconds: metrics.gauge("coordinator_provider_receipt_lag_seconds"),
+            workers_idle: metrics.gauge("coordinator_workers_idle"),
+            worker_idle_seconds: metrics.gauge("coordinator_worker_idle_seconds"),
+            submissions_submitted_last_window: metrics
+                .gauge("coordinator_submissions_submitted_last_window"),
+            zero_submit: metrics.gauge("coordinator_zero_submit"),
         }
     }
 
@@ -892,9 +1096,68 @@ impl Handles {
             .set(f64_gauge(status.submissions.accepted_per_minute));
         self.submissions_rejected_per_minute
             .set(f64_gauge(status.submissions.rejected_per_minute));
+        self.submissions_submitted_per_minute
+            .set(f64_gauge(status.submissions.submitted_per_minute));
         self.submission_reject_ratio_x1000.set(f64_gauge(
             status.submissions.reject_ratio.map(|ratio| ratio * 1000.0),
         ));
+
+        let bottlenecks = &status.bottlenecks;
+        self.gateway_queue_depth
+            .set(option_gauge(bottlenecks.gateway.queue_depth));
+        self.gateway_queue_age_seconds
+            .set(option_gauge(bottlenecks.gateway.oldest_queue_age_secs));
+        self.gateway_latency_ms
+            .set(bottlenecks.gateway.latency_ms.unwrap_or(0));
+        self.indexer_queue_depth
+            .set(option_gauge(bottlenecks.indexer.queue_depth));
+        self.indexer_queue_age_seconds
+            .set(option_gauge(bottlenecks.indexer.oldest_queue_age_secs));
+        self.indexer_latency_ms
+            .set(bottlenecks.indexer.latency_ms.unwrap_or(0));
+        self.scheduler_queue_depth
+            .set(option_gauge(bottlenecks.scheduler.queue_depth));
+        self.scheduler_queue_age_seconds
+            .set(option_gauge(bottlenecks.scheduler.oldest_queue_age_secs));
+        self.scheduler_latency_ms
+            .set(bottlenecks.scheduler.latency_ms.unwrap_or(0));
+        self.submitter_queue_depth
+            .set(option_gauge(bottlenecks.submitter.queue_depth));
+        self.submitter_queue_age_seconds
+            .set(option_gauge(bottlenecks.submitter.oldest_queue_age_secs));
+        self.submitter_latency_ms
+            .set(bottlenecks.submitter.latency_ms.unwrap_or(0));
+        self.verifier_queue_depth
+            .set(option_gauge(bottlenecks.verifier.queue_depth));
+        self.verifier_queue_age_seconds
+            .set(option_gauge(bottlenecks.verifier.oldest_queue_age_secs));
+        self.verifier_latency_ms
+            .set(bottlenecks.verifier.latency_ms.unwrap_or(0));
+        self.database_queue_depth
+            .set(option_gauge(bottlenecks.database.queue_depth));
+        self.database_queue_age_seconds
+            .set(option_gauge(bottlenecks.database.oldest_queue_age_secs));
+        self.database_latency_ms
+            .set(bottlenecks.database.latency_ms.unwrap_or(0));
+        self.verifier_in_flight
+            .set(option_gauge(bottlenecks.verifier_in_flight));
+        self.oldest_candidate_age_seconds
+            .set(option_gauge(bottlenecks.oldest_candidate_age_secs));
+        self.accepted_unsubmitted
+            .set(option_gauge(bottlenecks.accepted_unsubmitted));
+        self.oldest_accepted_unsubmitted_age_seconds
+            .set(option_gauge(
+                bottlenecks.oldest_accepted_unsubmitted_age_secs,
+            ));
+        self.provider_receipt_lag_seconds
+            .set(option_gauge(bottlenecks.provider_receipt_lag_secs));
+        self.workers_idle
+            .set(option_gauge(bottlenecks.workers_idle));
+        self.worker_idle_seconds
+            .set(option_gauge(bottlenecks.worker_idle_seconds));
+        self.submissions_submitted_last_window
+            .set(option_gauge(bottlenecks.submitted_last_window));
+        self.zero_submit.set(bool_gauge(bottlenecks.zero_submit));
     }
 }
 
@@ -1029,6 +1292,20 @@ mod tests {
             leases_active: 4,
             oldest_lease_age_secs: 42,
             expired_open: 0,
+            candidates_pending: 2,
+            oldest_pending_candidate_age_secs: 7,
+            candidates_accepted_unsubmitted: 3,
+            oldest_accepted_unsubmitted_age_secs: 30,
+            leases_issued: 1,
+            oldest_issued_lease_age_secs: 4,
+            submissions_queued: 1,
+            submissions_retryable: 0,
+            submissions_inflight: 2,
+            oldest_queued_submission_age_secs: 11,
+            oldest_inflight_submission_age_secs: 25,
+            workers_idle: 1,
+            worker_idle_secs: 60,
+            submissions_submitted_recent: 4,
         })
     }
 
@@ -1056,6 +1333,19 @@ mod tests {
         assert_eq!(assessment.status.free_identities, Some(136));
         assert_eq!(assessment.status.workers.active, Some(3));
         assert_eq!(assessment.status.leases.oldest_age_secs, Some(42));
+        assert_eq!(assessment.status.bottlenecks.verifier_in_flight, Some(2));
+        assert_eq!(
+            assessment.status.bottlenecks.oldest_candidate_age_secs,
+            Some(30)
+        );
+        assert_eq!(
+            assessment.status.bottlenecks.provider_receipt_lag_secs,
+            Some(25)
+        );
+        assert_eq!(assessment.status.bottlenecks.workers_idle, Some(1));
+        assert_eq!(assessment.status.bottlenecks.worker_idle_seconds, Some(60));
+        assert_eq!(assessment.status.bottlenecks.submitter.queue_depth, Some(1));
+        assert!(!assessment.status.bottlenecks.zero_submit);
         assert!(assessment.status.recommendations.is_empty());
         assert!(assessment.status.actions.applied.is_empty());
     }
@@ -1132,22 +1422,74 @@ mod tests {
     }
 
     #[test]
+    fn zero_submit_degrades_a_healthy_pool_with_waiting_work() {
+        let now = Utc::now();
+        let mut observations = observations(now);
+        if let Ok(snapshot) = observations.inventory.as_mut() {
+            snapshot.candidates_accepted_unsubmitted = 5;
+            snapshot.submissions_queued = 0;
+            snapshot.submissions_retryable = 0;
+            snapshot.submissions_submitted_recent = 0;
+        }
+        let assessment = assess(observations);
+        assert!(assessment.status.ready);
+        assert_eq!(assessment.status.status, "degraded");
+        assert!(assessment.status.bottlenecks.zero_submit);
+        assert_eq!(assessment.status.bottlenecks.submitted_last_window, Some(0));
+        assert!(assessment
+            .status
+            .recommendations
+            .iter()
+            .any(|recommendation| recommendation.code == "zero_submit"));
+    }
+
+    #[test]
+    fn zero_submit_is_suppressed_without_waiting_work() {
+        let now = Utc::now();
+        let mut observations = observations(now);
+        if let Ok(snapshot) = observations.inventory.as_mut() {
+            snapshot.candidates_accepted_unsubmitted = 0;
+            snapshot.submissions_queued = 0;
+            snapshot.submissions_retryable = 0;
+            snapshot.submissions_submitted_recent = 0;
+        }
+        let assessment = assess(observations);
+        assert_eq!(assessment.status.status, "ok");
+        assert!(!assessment.status.bottlenecks.zero_submit);
+        assert!(!assessment
+            .status
+            .recommendations
+            .iter()
+            .any(|recommendation| recommendation.code == "zero_submit"));
+    }
+
+    #[test]
     fn submission_rate_uses_the_previous_snapshot() {
         let now = Utc::now();
         let mut observations = observations(now);
         observations.rate_baseline = Some(RateBaseline {
             observed_at: now - chrono::Duration::seconds(60),
+            total: 12,
             accepted: 10,
             rejected: 4,
         });
         let assessment = assess(observations);
+        assert_eq!(
+            assessment.status.submissions.submitted_per_minute,
+            Some(18.0)
+        );
         assert_eq!(
             assessment.status.submissions.accepted_per_minute,
             Some(10.0)
         );
         assert_eq!(assessment.status.submissions.rejected_per_minute, Some(5.0));
         assert_eq!(assessment.status.submissions.reject_ratio, Some(9.0 / 29.0));
+        assert_eq!(
+            assessment.status.bottlenecks.submission_rate_per_minute,
+            Some(18.0)
+        );
         let baseline = assessment.baseline.expect("baseline is retained");
+        assert_eq!(baseline.total, 30);
         assert_eq!(baseline.accepted, 20);
         assert_eq!(baseline.rejected, 9);
     }

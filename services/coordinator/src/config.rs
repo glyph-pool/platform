@@ -10,6 +10,8 @@ pub const DEFAULT_STALENESS_SECS: u64 = 180;
 pub const DEFAULT_HTTP_TIMEOUT_SECS: u64 = 5;
 /// Default age after which an `active` worker is reported as stale.
 pub const DEFAULT_WORKER_STALE_SECS: u64 = 120;
+/// Default lookback for the zero-submit alert.
+pub const DEFAULT_ZERO_SUBMIT_SECS: u64 = 600;
 
 /// Read-only coordinator inputs and timing.
 #[derive(Debug, Clone)]
@@ -27,6 +29,8 @@ pub struct CoordinatorConfig {
     pub stale_after: Duration,
     pub http_timeout: Duration,
     pub worker_stale_after: Duration,
+    /// No provider submission attempt inside this window is a bottleneck.
+    pub zero_submit_window: Duration,
 }
 
 impl CoordinatorConfig {
@@ -43,6 +47,7 @@ impl CoordinatorConfig {
             stale_after: Duration::from_secs(DEFAULT_STALENESS_SECS),
             http_timeout: Duration::from_secs(DEFAULT_HTTP_TIMEOUT_SECS),
             worker_stale_after: Duration::from_secs(DEFAULT_WORKER_STALE_SECS),
+            zero_submit_window: Duration::from_secs(DEFAULT_ZERO_SUBMIT_SECS),
         }
     }
 
@@ -79,6 +84,11 @@ impl CoordinatorConfig {
         config.worker_stale_after = Duration::from_secs(
             env_u64("COORDINATOR_WORKER_STALE_SECS")?
                 .unwrap_or(DEFAULT_WORKER_STALE_SECS)
+                .max(1),
+        );
+        config.zero_submit_window = Duration::from_secs(
+            env_u64("COORDINATOR_ZERO_SUBMIT_SECS")?
+                .unwrap_or(DEFAULT_ZERO_SUBMIT_SECS)
                 .max(1),
         );
         Ok(config)

@@ -6,7 +6,9 @@ use axum::{
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use glyph_pool_common::Metrics;
-use glyph_pool_coordinator::{router, Coordinator, CoordinatorConfig, DbSnapshot, Inventory};
+use glyph_pool_coordinator::{
+    router, Coordinator, CoordinatorConfig, DbSnapshot, Inventory, InventoryWindow,
+};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -21,7 +23,7 @@ struct FixedInventory(DbSnapshot);
 impl Inventory for FixedInventory {
     fn load<'a>(
         &'a self,
-        _worker_stale_after: Duration,
+        _window: InventoryWindow,
     ) -> Pin<Box<dyn Future<Output = Result<DbSnapshot, String>> + Send + 'a>> {
         let snapshot = self.0.clone();
         Box::pin(async move { Ok(snapshot) })
@@ -44,6 +46,20 @@ fn snapshot() -> DbSnapshot {
         leases_active: 4,
         oldest_lease_age_secs: 42,
         expired_open: 0,
+        candidates_pending: 2,
+        oldest_pending_candidate_age_secs: 7,
+        candidates_accepted_unsubmitted: 3,
+        oldest_accepted_unsubmitted_age_secs: 30,
+        leases_issued: 1,
+        oldest_issued_lease_age_secs: 4,
+        submissions_queued: 1,
+        submissions_retryable: 0,
+        submissions_inflight: 2,
+        oldest_queued_submission_age_secs: 11,
+        oldest_inflight_submission_age_secs: 25,
+        workers_idle: 1,
+        worker_idle_secs: 60,
+        submissions_submitted_recent: 4,
     }
 }
 
@@ -178,13 +194,37 @@ async fn healthy_sources_report_ok() {
     assert_eq!(assessment.workers.active, Some(3));
     assert_eq!(assessment.leases.oldest_age_secs, Some(42));
     assert_eq!(assessment.sources.len(), 5);
+    assert!(!assessment.bottlenecks.zero_submit);
     assert!(coordinator.is_ready());
+    let rendered = metrics.render();
+    for metric in [
+        "glyph_pool_coordinator_verifier_in_flight 2",
+        "glyph_pool_coordinator_oldest_candidate_age_seconds 30",
+        "glyph_pool_coordinator_provider_receipt_lag_seconds 25",
+        "glyph_pool_coordinator_workers_idle 1",
+        "glyph_pool_coordinator_worker_idle_seconds 60",
+        "glyph_pool_coordinator_submitter_queue_depth 1",
+        "glyph_pool_coordinator_submissions_submitted_last_window 4",
+        "glyph_pool_coordinator_zero_submit 0",
+        "glyph_pool_coordinator_gateway_latency_ms",
+        "glyph_pool_coordinator_database_latency_ms",
+    ] {
+        assert!(rendered.contains(metric), "missing {metric}\n{rendered}");
+    }
 
     let (code, body) = get_status(coordinator).await;
     assert_eq!(code, StatusCode::OK);
     assert_eq!(body["status"], "ok");
     assert_eq!(body["ready"], true);
     assert_eq!(body["free_identities"], 136);
+    assert_eq!(body["bottlenecks"]["verifier_in_flight"], 2);
+    assert_eq!(body["bottlenecks"]["oldest_candidate_age_secs"], 30);
+    assert_eq!(body["bottlenecks"]["provider_receipt_lag_secs"], 25);
+    assert_eq!(body["bottlenecks"]["workers_idle"], 1);
+    assert_eq!(body["bottlenecks"]["worker_idle_seconds"], 60);
+    assert_eq!(body["bottlenecks"]["submitter"]["queue_depth"], 1);
+    assert_eq!(body["bottlenecks"]["verifier"]["queue_depth"], 2);
+    assert_eq!(body["bottlenecks"]["zero_submit"], false);
     assert_eq!(body["actions"]["mode"], "observe_only");
     assert_eq!(body["actions"]["applied"].as_array().unwrap().len(), 0);
 }
@@ -241,4 +281,39 @@ async fn unavailable_optional_source_degrades_without_stale_data() {
         .recommendations
         .iter()
         .any(|recommendation| recommendation.code == "submitter_unreachable"));
+}
+
+#[tokio::test]
+async fn zero_submit_is_alerted_with_waiting_candidates() {
+    let server = MockServer::start().await;
+    mount_healthy(&server).await;
+    let mut snapshot = snapshot();
+    snapshot.candidates_accepted_unsubmitted = 5;
+    snapshot.submissions_queued = 0;
+    snapshot.submissions_retryable = 0;
+    snapshot.submissions_submitted_recent = 0;
+    let metrics = Metrics::new("coordinator");
+    let coordinator = Coordinator::new(
+        config(&server),
+        Arc::new(FixedInventory(snapshot)),
+        metrics.clone(),
+    );
+
+    let assessment = coordinator.poll_once().await;
+    assert!(assessment.ready, "{assessment:?}");
+    assert_eq!(assessment.status, "degraded");
+    assert!(assessment.bottlenecks.zero_submit);
+    assert!(assessment
+        .recommendations
+        .iter()
+        .any(|recommendation| recommendation.code == "zero_submit"));
+    assert!(metrics
+        .render()
+        .contains("glyph_pool_coordinator_zero_submit 1"));
+
+    let (code, body) = get_status(coordinator).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["status"], "degraded");
+    assert_eq!(body["bottlenecks"]["zero_submit"], true);
+    assert_eq!(body["bottlenecks"]["accepted_unsubmitted"], 5);
 }
