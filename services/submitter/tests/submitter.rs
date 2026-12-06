@@ -600,6 +600,76 @@ mod database {
     }
 
     #[tokio::test]
+    async fn one_solution_per_identity_per_tick_selects_a_single_candidate() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed(
+            &pool,
+            json!({"status": "accepted", "admissible": true, "verdict": "accepted"}),
+        )
+        .await;
+        // A second accepted candidate for the same identity: only one may be
+        // claimed per pass, and no retry may race it.
+        sqlx::query(
+            "INSERT INTO leases
+                (lease_id, worker_id, identity, epoch, anchor_tick, nonce_start,
+                 nonce_count, task_hash, status, expires_at_tick)
+             SELECT 'l-2', worker_id, $1, epoch, anchor_tick, 0, 1000,
+                    'task', 'issued', expires_at_tick
+               FROM leases WHERE lease_id = 'l-1'",
+        )
+        .bind(identity('A'))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO candidates
+                (candidate_id, lease_id, worker_id, nonce, score, payload_hash,
+                 status, nonce_hex, admissible, verifier)
+             SELECT 'c-2', l.id, l.worker_id, 1, 5000, 'hash', 'accepted',
+                    $1, true, $2
+               FROM leases l WHERE l.lease_id = 'l-2'",
+        )
+        .bind("ff".to_owned() + &"00".repeat(31))
+        .bind(json!({"status": "accepted", "admissible": true, "verdict": "accepted"}))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let server = MockServer::start().await;
+        mount_submit(&server, verdict("accepted", "accepted", 0, "ant-1")).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/ant/solutions/ant-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(solution("ant-1", true, true)))
+            .mount(&server)
+            .await;
+
+        let state = with_providers(
+            state(config(SubmitterMode::Canary, &identity('A'))).with_database(pool.clone()),
+            &server,
+        );
+        state.initialize().await.unwrap();
+        let (status, body) = call(
+            router(state),
+            "POST",
+            "/v1/submitter/run",
+            Some("internal-token"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body.unwrap()["submitted"], 1);
+        assert_eq!(post_count(&server).await, 1);
+        let rows: i64 = sqlx::query("SELECT count(*) AS count FROM submissions")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("count");
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
     async fn status_reports_counts_and_reset_closes_a_manual_breaker() {
         let Some(pool) = test_pool().await else {
             eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");

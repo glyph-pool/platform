@@ -105,6 +105,12 @@ pub struct SubmitterConfig {
     pub canary: CanaryPolicy,
     /// Consecutive transient/409 failures that open the breaker in one run.
     pub breaker_threshold: u32,
+    /// Candidates claimed per pass. Bounds the durable attempt batch.
+    pub batch: usize,
+    /// Concurrent upstream POSTs. One permit per in-flight write.
+    pub max_inflight: usize,
+    /// Concurrent receipt GETs. Bounds provider read amplification.
+    pub poll_concurrency: usize,
 }
 
 impl fmt::Debug for SubmitterConfig {
@@ -114,6 +120,9 @@ impl fmt::Debug for SubmitterConfig {
             .field("token", &self.token)
             .field("canary", &self.canary)
             .field("breaker_threshold", &self.breaker_threshold)
+            .field("batch", &self.batch)
+            .field("max_inflight", &self.max_inflight)
+            .field("poll_concurrency", &self.poll_concurrency)
             .finish()
     }
 }
@@ -130,7 +139,24 @@ impl SubmitterConfig {
             token,
             canary,
             breaker_threshold: breaker_threshold.max(1),
+            batch: 50,
+            max_inflight: 8,
+            poll_concurrency: 8,
         }
+    }
+
+    /// Override the throughput/backpressure knobs. Values are clamped to at
+    /// least one so a zero can never stall a pass.
+    pub fn with_limits(
+        mut self,
+        batch: usize,
+        max_inflight: usize,
+        poll_concurrency: usize,
+    ) -> Self {
+        self.batch = batch.max(1);
+        self.max_inflight = max_inflight.max(1);
+        self.poll_concurrency = poll_concurrency.max(1);
+        self
     }
 
     /// Read the submitter's own knobs. Provider credentials are read by the
@@ -184,12 +210,30 @@ impl SubmitterConfig {
             _ => 3,
         };
 
+        let batch = env_limit("SUBMITTER_BATCH", 50)?;
+        let max_inflight = env_limit("SUBMITTER_MAX_INFLIGHT", 8)?;
+        let poll_concurrency = env_limit("SUBMITTER_POLL_CONCURRENCY", 8)?;
+
         Ok(Self {
             mode,
             token,
             canary,
             breaker_threshold: breaker_threshold.max(1),
+            batch,
+            max_inflight,
+            poll_concurrency,
         })
+    }
+}
+
+fn env_limit(name: &str, default: usize) -> Result<usize, ConfigError> {
+    match env::var(name) {
+        Ok(value) if !value.trim().is_empty() => value
+            .trim()
+            .parse::<usize>()
+            .map(|value| value.max(1))
+            .map_err(|_| ConfigError(format!("invalid {name} value {value:?}"))),
+        _ => Ok(default),
     }
 }
 
@@ -209,6 +253,25 @@ mod tests {
         );
         assert_eq!(SubmitterMode::parse("live").unwrap(), SubmitterMode::Live);
         assert!(SubmitterMode::parse("on").is_err());
+    }
+
+    #[test]
+    fn limits_are_clamped_to_a_stall_free_minimum() {
+        let config = SubmitterConfig::new(
+            SubmitterMode::Live,
+            None,
+            CanaryPolicy::from_csv("", 1).unwrap(),
+            3,
+        );
+        assert_eq!(
+            (config.batch, config.max_inflight, config.poll_concurrency),
+            (50, 8, 8)
+        );
+        let config = config.with_limits(0, 0, 0);
+        assert_eq!(
+            (config.batch, config.max_inflight, config.poll_concurrency),
+            (1, 1, 1)
+        );
     }
 
     #[test]

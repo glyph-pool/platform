@@ -113,15 +113,18 @@ pub async fn counts(pool: &PgPool) -> Result<SubmissionCounts, sqlx::Error> {
 pub async fn inflight_count(
     pool: &PgPool,
     identities: Option<&[String]>,
+    max_attempts: i64,
 ) -> Result<i64, sqlx::Error> {
     let filter = identities.map(<[String]>::to_vec);
     let row = sqlx::query(
         "SELECT count(*) AS count
            FROM submissions
-          WHERE status IN ('queued', 'submitted', 'pending', 'retryable')
+          WHERE (status IN ('queued', 'submitted', 'pending')
+                 OR (status = 'retryable' AND attempts < $2))
             AND ($1::text[] IS NULL OR identity = ANY($1))",
     )
     .bind(filter.as_deref())
+    .bind(max_attempts)
     .fetch_one(pool)
     .await?;
     row.try_get("count")
@@ -147,29 +150,60 @@ pub struct Candidate {
 pub async fn select_candidates(
     pool: &PgPool,
     identities: Option<&[String]>,
+    max_attempts: i64,
     limit: i64,
 ) -> Result<Vec<Candidate>, sqlx::Error> {
     let filter = identities.map(<[String]>::to_vec);
     let rows = sqlx::query(
-        "SELECT c.id, c.score, c.nonce_hex, c.verifier,
-                l.epoch, l.identity, l.anchor_tick, l.parent_tick, l.parent_index,
-                ctx.tick AS context_tick, ctx.freshness_window
-           FROM candidates c
-           JOIN leases l ON l.id = c.lease_id
-           JOIN epoch_contexts ctx ON ctx.epoch = l.epoch
-           JOIN indexer_state ist ON ist.epoch = l.epoch
-          WHERE c.status = 'accepted'
-            AND c.admissible IS TRUE
-            AND l.status NOT IN ('revoked', 'abandoned', 'expired')
-            AND l.expires_at_tick > ctx.tick
-            AND ist.last_success_at IS NOT NULL
-            AND ($1::text[] IS NULL OR l.identity = ANY($1))
-            AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.candidate_id = c.id)
-          ORDER BY c.created_at
+        "SELECT picked.id, picked.score, picked.nonce_hex, picked.verifier,
+                picked.epoch, picked.identity, picked.anchor_tick,
+                picked.parent_tick, picked.parent_index,
+                picked.context_tick, picked.freshness_window
+           FROM (
+                SELECT DISTINCT ON (l.identity)
+                       c.id, c.score, c.nonce_hex, c.verifier,
+                       l.epoch, l.identity, l.anchor_tick,
+                       l.parent_tick, l.parent_index, l.created_at,
+                       ctx.tick AS context_tick, ctx.freshness_window
+                  FROM candidates c
+                  JOIN leases l ON l.id = c.lease_id
+                  JOIN epoch_contexts ctx ON ctx.epoch = l.epoch
+                  JOIN indexer_state ist ON ist.epoch = l.epoch
+                 WHERE c.status = 'accepted'
+                   AND c.admissible IS TRUE
+                   AND l.status NOT IN ('revoked', 'abandoned', 'expired')
+                   AND l.expires_at_tick > ctx.tick
+                   AND ist.last_success_at IS NOT NULL
+                   AND ($1::text[] IS NULL OR l.identity = ANY($1))
+                   -- A permanently invalid candidate must never take a slot in
+                   -- the fixed-size window: filter it here instead of skipping
+                   -- it after selection on every pass.
+                   AND c.nonce_hex ~ '^[0-9A-Fa-f]{64}$'
+                   AND l.identity ~ '^[A-Za-z0-9_-]{60}$'
+                   AND c.score >= 0
+                   AND l.anchor_tick > 0
+                   AND l.anchor_tick <= ctx.tick
+                   AND ctx.tick - l.anchor_tick <= ctx.freshness_window
+                   AND (l.parent_tick IS NULL OR l.parent_tick BETWEEN 0 AND 4294967295)
+                   AND (l.parent_tick IS NULL OR l.parent_tick = 0
+                        OR (l.parent_index IS NOT NULL
+                            AND l.parent_index BETWEEN 0 AND 4294967295))
+                   -- One solution per identity per tick: never race a second
+                   -- attempt for an identity that still has an open receipt.
+                   AND NOT EXISTS (
+                        SELECT 1 FROM submissions s
+                         WHERE s.identity = l.identity
+                           AND (s.status IN ('queued', 'submitted', 'pending')
+                                OR (s.status = 'retryable' AND s.attempts < $3)))
+                   AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.candidate_id = c.id)
+                 ORDER BY l.identity, c.created_at, c.id
+           ) picked
+          ORDER BY picked.created_at, picked.id
           LIMIT $2",
     )
     .bind(filter.as_deref())
     .bind(limit)
+    .bind(max_attempts)
     .fetch_all(pool)
     .await?;
     rows.into_iter()
@@ -380,12 +414,20 @@ pub struct Pollable {
 }
 
 pub async fn select_pollable(pool: &PgPool, limit: i64) -> Result<Vec<Pollable>, sqlx::Error> {
+    // Terminal rows (`accepted`/`rejected`/`expired`/`retracted`) are done:
+    // polling them again only burns the fixed receipt budget. A receipt is
+    // only worth polling while its anchor is still inside the indexed
+    // freshness window, which also bounds rows the provider never finalizes.
     let rows = sqlx::query(
-        "SELECT id, dedup_id
-           FROM submissions
-          WHERE dedup_id IS NOT NULL
-            AND status IN ('queued', 'submitted', 'pending', 'retryable', 'retracted', 'expired')
-          ORDER BY updated_at
+        "SELECT s.id, s.dedup_id
+           FROM submissions s
+           JOIN epoch_contexts ctx ON ctx.epoch = s.epoch
+          WHERE s.dedup_id IS NOT NULL
+            AND s.status IN ('queued', 'submitted', 'pending', 'retryable')
+            AND s.anchor_tick > 0
+            AND s.anchor_tick <= ctx.tick
+            AND ctx.tick - s.anchor_tick <= ctx.freshness_window
+          ORDER BY s.updated_at, s.id
           LIMIT $1",
     )
     .bind(limit)
@@ -425,17 +467,30 @@ pub async fn select_retryable(
 ) -> Result<Vec<Retryable>, sqlx::Error> {
     let filter = identities.map(<[String]>::to_vec);
     let rows = sqlx::query(
-        "SELECT s.id, s.epoch, s.identity, s.parent_tick, s.parent_index, s.anchor_tick,
-                s.nonce, s.claimed_score
-           FROM submissions s
-           JOIN epoch_contexts ctx ON ctx.epoch = s.epoch
-          WHERE s.status IN ('queued', 'retryable', 'retracted', 'expired')
-            AND s.attempts < $1
-            AND s.anchor_tick > 0
-            AND s.anchor_tick <= ctx.tick
-            AND ctx.tick - s.anchor_tick <= ctx.freshness_window
-            AND ($2::text[] IS NULL OR s.identity = ANY($2))
-          ORDER BY s.updated_at
+        "SELECT picked.id, picked.epoch, picked.identity, picked.parent_tick,
+                picked.parent_index, picked.anchor_tick, picked.nonce, picked.claimed_score
+           FROM (
+                SELECT DISTINCT ON (s.identity)
+                       s.id, s.epoch, s.identity, s.parent_tick, s.parent_index,
+                       s.anchor_tick, s.nonce, s.claimed_score, s.updated_at
+                  FROM submissions s
+                  JOIN epoch_contexts ctx ON ctx.epoch = s.epoch
+                 WHERE s.status IN ('queued', 'retryable', 'retracted', 'expired')
+                   AND s.attempts < $1
+                   AND s.anchor_tick > 0
+                   AND s.anchor_tick <= ctx.tick
+                   AND ctx.tick - s.anchor_tick <= ctx.freshness_window
+                   AND ($2::text[] IS NULL OR s.identity = ANY($2))
+                   -- One solution per identity per tick: an open receipt for
+                   -- another candidate of the same identity wins.
+                   AND NOT EXISTS (
+                        SELECT 1 FROM submissions o
+                         WHERE o.identity = s.identity
+                           AND o.id <> s.id
+                           AND o.status IN ('submitted', 'pending'))
+                 ORDER BY s.identity, s.updated_at, s.id
+           ) picked
+          ORDER BY picked.updated_at, picked.id
           LIMIT $3",
     )
     .bind(max_attempts)

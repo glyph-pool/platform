@@ -1,6 +1,6 @@
 //! One submitter pass: drain receipts, then submit new or retryable work.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 use glyph_pool_provider::{ProviderClient, ProviderError, Solution};
 use glyph_pool_provider_write::{AntVerdictBody, ProviderWriter, SolutionSubmission, WriteError};
@@ -8,6 +8,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use thiserror::Error;
+use tokio::task::JoinSet;
 use tokio::time::sleep;
 use uuid::Uuid;
 
@@ -17,9 +18,7 @@ use crate::{
     SubmitterState,
 };
 
-const NEW_CANDIDATE_LIMIT: i64 = 10;
 const POLLABLE_LIMIT: i64 = 50;
-const RETRYABLE_LIMIT: i64 = 10;
 const MAX_ATTEMPTS: i64 = 3;
 const POLL_MAX_ATTEMPTS: usize = 3;
 const POLL_INTERVAL: Duration = Duration::from_millis(150);
@@ -34,6 +33,8 @@ pub enum RunError {
     ProviderNotConfigured,
     #[error("submitter database error: {0}")]
     Database(#[from] sqlx::Error),
+    #[error("submitter task failed: {0}")]
+    Task(#[from] tokio::task::JoinError),
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -59,20 +60,37 @@ pub async fn run(state: &SubmitterState) -> Result<RunOutcome, RunError> {
     let _guard = state.lock_run().await;
     let mut outcome = RunOutcome::default();
     let mut failures = FailureBudget::new(state.config().breaker_threshold);
+    let poll_concurrency = state.config().poll_concurrency.max(1);
+    let max_inflight = if mode == SubmitterMode::Canary {
+        1
+    } else {
+        state.config().max_inflight.max(1)
+    };
+    let batch = if mode == SubmitterMode::Canary {
+        state.config().canary.max_per_run().max(1)
+    } else {
+        state.config().batch.max(1)
+    };
 
-    // Drain in-flight receipts even if the breaker is open.
-    for item in db::select_pollable(pool, POLLABLE_LIMIT).await? {
-        let result = poll_until(pool, reader, item, &mut failures).await?;
-        outcome.polled += result.requests;
-        state.count_polled(result.requests as u64);
-        if let Some(reason) = result.breaker {
+    // Drain in-flight receipts even if the breaker is open. Terminal rows are
+    // never selected, so the fixed budget follows live work instead of old
+    // `expired`/`retracted` attempts.
+    let mut breaker_reason = poll_batch(
+        state,
+        pool,
+        reader,
+        db::select_pollable(pool, POLLABLE_LIMIT).await?,
+        poll_concurrency,
+        &mut failures,
+        &mut outcome,
+    )
+    .await?;
+
+    let breaker = db::load_state(pool).await?;
+    if breaker_reason.is_some() || breaker.open {
+        if let Some(reason) = breaker_reason {
             trip(state, pool, reason).await?;
-            break;
         }
-    }
-
-    let mut breaker = db::load_state(pool).await?;
-    if breaker.open {
         finish(pool, &mut outcome).await?;
         return Ok(outcome);
     }
@@ -84,7 +102,7 @@ pub async fn run(state: &SubmitterState) -> Result<RunOutcome, RunError> {
     };
     let canary_max = state.config().canary.max_per_run() as i64;
     let canary_full = if mode == SubmitterMode::Canary {
-        db::inflight_count(pool, identity_filter.as_deref()).await? >= canary_max
+        db::inflight_count(pool, identity_filter.as_deref(), MAX_ATTEMPTS).await? >= canary_max
     } else {
         false
     };
@@ -95,13 +113,14 @@ pub async fn run(state: &SubmitterState) -> Result<RunOutcome, RunError> {
             canary_max
         }
     } else {
-        NEW_CANDIDATE_LIMIT
+        batch as i64
     };
 
     // Fail closed before submitting anything if an accepted candidate lacks a
     // verifier agreement signal. A candidate insert is the idempotency gate,
     // so a second run cannot POST the same candidate.
-    let candidates = db::select_candidates(pool, identity_filter.as_deref(), limit).await?;
+    let candidates =
+        db::select_candidates(pool, identity_filter.as_deref(), MAX_ATTEMPTS, limit).await?;
     for candidate in &candidates {
         if let Some(reason) = verifier_problem(candidate.verifier.as_ref()) {
             trip(state, pool, reason).await?;
@@ -109,6 +128,11 @@ pub async fn run(state: &SubmitterState) -> Result<RunOutcome, RunError> {
             return Ok(outcome);
         }
     }
+
+    let mut jobs = Vec::with_capacity(candidates.len());
+    // Identities touched in this pass: a retry must never race a new attempt
+    // for the same identity (one solution per identity per tick).
+    let mut touched = HashSet::new();
     for candidate in candidates {
         if mode == SubmitterMode::Canary && !state.config().canary.allows(&candidate.identity) {
             outcome.skipped += 1;
@@ -152,110 +176,211 @@ pub async fn run(state: &SubmitterState) -> Result<RunOutcome, RunError> {
             outcome.skipped += 1;
             continue;
         };
+        touched.insert(candidate.identity.clone());
+        jobs.push(SubmissionJob {
+            id,
+            body: submission,
+        });
+    }
 
-        let effect =
-            submit_one(state, pool, writer, reader, id, &submission, &mut failures).await?;
-        outcome.submitted += 1;
-        outcome.polled += effect.polled;
-        if let Some(reason) = effect.breaker {
-            trip(state, pool, reason).await?;
-            finish(pool, &mut outcome).await?;
-            return Ok(outcome);
-        }
-        breaker = db::load_state(pool).await?;
-        if breaker.open {
-            finish(pool, &mut outcome).await?;
-            return Ok(outcome);
-        }
+    let mut receipts = Vec::new();
+    if !jobs.is_empty() {
+        let effect = submit_jobs(state, pool, writer, jobs, max_inflight, &mut failures).await?;
+        outcome.submitted += effect.posted;
+        receipts = effect.receipts;
+        breaker_reason = effect.breaker;
     }
 
     // Retries are existing attempts (identical body), so they are allowed even
     // when the canary's concurrent-new-submission cap is full.
-    let retry_limit = if mode == SubmitterMode::Canary {
-        canary_max
-    } else {
-        RETRYABLE_LIMIT
-    };
-    if retry_limit > 0 {
-        for retry in
-            db::select_retryable(pool, identity_filter.as_deref(), MAX_ATTEMPTS, retry_limit)
-                .await?
-        {
-            if mode == SubmitterMode::Canary && !state.config().canary.allows(&retry.identity) {
-                outcome.skipped += 1;
-                continue;
+    if breaker_reason.is_none() {
+        let retry_limit = if mode == SubmitterMode::Canary {
+            // Half-open keeps exactly one attempt in flight: a pending
+            // receipt blocks another identity's retry as well.
+            if canary_full {
+                0
+            } else {
+                canary_max
             }
-            let submission = retry_body(&retry);
-            let effect = submit_one(
-                state,
-                pool,
-                writer,
-                reader,
-                retry.id,
-                &submission,
-                &mut failures,
-            )
-            .await?;
-            outcome.retried += 1;
-            outcome.polled += effect.polled;
-            if let Some(reason) = effect.breaker {
-                trip(state, pool, reason).await?;
-                break;
+        } else {
+            batch as i64
+        };
+        if retry_limit > 0 {
+            let retries =
+                db::select_retryable(pool, identity_filter.as_deref(), MAX_ATTEMPTS, retry_limit)
+                    .await?;
+            let mut retry_jobs = Vec::with_capacity(retries.len());
+            for retry in retries {
+                if touched.contains(&retry.identity) {
+                    outcome.skipped += 1;
+                    continue;
+                }
+                if mode == SubmitterMode::Canary && !state.config().canary.allows(&retry.identity) {
+                    outcome.skipped += 1;
+                    continue;
+                }
+                touched.insert(retry.identity.clone());
+                retry_jobs.push(SubmissionJob {
+                    id: retry.id,
+                    body: retry_body(&retry),
+                });
             }
-            if db::load_state(pool).await?.open {
-                break;
+            if !retry_jobs.is_empty() {
+                let effect =
+                    submit_jobs(state, pool, writer, retry_jobs, max_inflight, &mut failures)
+                        .await?;
+                outcome.retried += effect.posted;
+                receipts.extend(effect.receipts);
+                breaker_reason = effect.breaker;
             }
         }
     }
 
+    // Receipts are drained even after a write breaker trips: nothing new is
+    // posted, but already-accepted work still lands.
+    if let Some(reason) = poll_batch(
+        state,
+        pool,
+        reader,
+        receipts,
+        poll_concurrency,
+        &mut failures,
+        &mut outcome,
+    )
+    .await?
+    {
+        if breaker_reason.is_none() {
+            breaker_reason = Some(reason);
+        }
+    }
+
+    if let Some(reason) = breaker_reason {
+        trip(state, pool, reason).await?;
+    }
     finish(pool, &mut outcome).await?;
     Ok(outcome)
 }
 
-struct SubmitEffect {
-    polled: usize,
-    breaker: Option<&'static str>,
+struct SubmissionJob {
+    id: Uuid,
+    body: SolutionSubmission,
 }
 
-async fn submit_one(
+struct SubmitBatch {
+    posted: usize,
+    breaker: Option<&'static str>,
+    receipts: Vec<Pollable>,
+}
+
+/// POST a bounded batch of already-claimed attempts. At most `max_inflight`
+/// writes are open at once; after a breaker reason appears no new write is
+/// started, but in-flight writes are drained so their replies are recorded.
+async fn submit_jobs(
     state: &SubmitterState,
     pool: &PgPool,
     writer: &ProviderWriter,
-    reader: &ProviderClient,
-    id: Uuid,
-    submission: &SolutionSubmission,
+    jobs: Vec<SubmissionJob>,
+    max_inflight: usize,
     failures: &mut FailureBudget,
-) -> Result<SubmitEffect, sqlx::Error> {
-    state.count_submitted(1);
-    match writer.submit(submission).await {
-        Ok(verdict) => {
-            let (applied, breaker) = map_verdict(&verdict);
-            db::record_submit_result(pool, id, &applied).await?;
-            let mut polled = 0;
-            if !matches!(verdict.status.as_str(), "rejected" | "expired")
-                && !applied.dedup_id.as_deref().unwrap_or_default().is_empty()
-                && applied.status != "retracted"
-            {
-                let item = Pollable {
-                    id,
-                    dedup_id: applied.dedup_id.clone().unwrap_or_default(),
-                };
-                let poll = poll_until(pool, reader, item, failures).await?;
-                polled = poll.requests;
-                state.count_polled(polled as u64);
-                return Ok(SubmitEffect {
-                    polled,
-                    breaker: breaker.or(poll.breaker),
-                });
+) -> Result<SubmitBatch, RunError> {
+    let mut effect = SubmitBatch {
+        posted: 0,
+        breaker: None,
+        receipts: Vec::new(),
+    };
+    let mut jobs = jobs.into_iter();
+    let mut set = JoinSet::new();
+    let mut stop_launch = false;
+    loop {
+        if !stop_launch {
+            while set.len() < max_inflight.max(1) {
+                let Some(job) = jobs.next() else { break };
+                let writer = writer.clone();
+                set.spawn(async move { (job.id, writer.submit(&job.body).await) });
             }
-            Ok(SubmitEffect { polled, breaker })
         }
-        Err(error) => {
-            let (status, breaker) = classify_write_error(&error, failures);
-            db::record_submit_error(pool, id, status, &error.to_string()).await?;
-            Ok(SubmitEffect { polled: 0, breaker })
+        let Some(joined) = set.join_next().await else {
+            break;
+        };
+        let (id, result) = joined?;
+        effect.posted += 1;
+        state.count_submitted(1);
+        match result {
+            Ok(verdict) => {
+                let (applied, breaker) = map_verdict(&verdict);
+                db::record_submit_result(pool, id, &applied).await?;
+                if breaker.is_some() && effect.breaker.is_none() {
+                    effect.breaker = breaker;
+                }
+                let dedup = applied.dedup_id.clone().unwrap_or_default();
+                let needs_poll = !matches!(verdict.status.as_str(), "rejected" | "expired")
+                    && !dedup.is_empty()
+                    && applied.status != "retracted";
+                if needs_poll {
+                    effect.receipts.push(Pollable {
+                        id,
+                        dedup_id: dedup,
+                    });
+                }
+            }
+            Err(error) => {
+                let (status, breaker) = classify_write_error(&error, failures);
+                db::record_submit_error(pool, id, status, &error.to_string()).await?;
+                if breaker.is_some() && effect.breaker.is_none() {
+                    effect.breaker = breaker;
+                }
+            }
+        }
+        if effect.breaker.is_some() {
+            stop_launch = true;
         }
     }
+    Ok(effect)
+}
+
+struct PollBatchResult {
+    requests: usize,
+    breaker: Option<&'static str>,
+    transient: bool,
+}
+
+/// Poll receipts with bounded concurrency and merge the breaker signal into
+/// the run-wide failure budget in completion order.
+async fn poll_batch(
+    state: &SubmitterState,
+    pool: &PgPool,
+    reader: &ProviderClient,
+    items: Vec<Pollable>,
+    concurrency: usize,
+    failures: &mut FailureBudget,
+    outcome: &mut RunOutcome,
+) -> Result<Option<&'static str>, RunError> {
+    let concurrency = concurrency.max(1);
+    let mut items = items.into_iter();
+    let mut set = JoinSet::new();
+    let mut breaker = None;
+    loop {
+        while set.len() < concurrency {
+            let Some(item) = items.next() else { break };
+            let pool = pool.clone();
+            let reader = reader.clone();
+            set.spawn(async move { poll_until(&pool, &reader, item).await });
+        }
+        let Some(joined) = set.join_next().await else {
+            break;
+        };
+        let result = joined??;
+        outcome.polled += result.requests;
+        state.count_polled(result.requests as u64);
+        if let Some(reason) = result.breaker {
+            if breaker.is_none() {
+                breaker = Some(reason);
+            }
+        } else if result.transient && breaker.is_none() && failures.transient() {
+            breaker = Some("upstream_5xx");
+        }
+    }
+    Ok(breaker)
 }
 
 fn classify_write_error(
@@ -297,18 +422,12 @@ fn classify_write_error(
     }
 }
 
-struct PollResult {
-    requests: usize,
-    breaker: Option<&'static str>,
-}
-
 async fn poll_until(
     pool: &PgPool,
     reader: &ProviderClient,
     item: Pollable,
-    failures: &mut FailureBudget,
-) -> Result<PollResult, sqlx::Error> {
-    // Bounded per run; a later run continues polling the same dedup id.
+) -> Result<PollBatchResult, sqlx::Error> {
+    // Bounded per pass; a later pass continues polling the same dedup id.
     let mut requests = 0;
     for attempt in 0..POLL_MAX_ATTEMPTS {
         if attempt > 0 {
@@ -320,36 +439,41 @@ async fn poll_until(
                 let (applied, breaker) = map_solution(&fetched.value);
                 db::record_poll_result(pool, item.id, &applied).await?;
                 if let Some(reason) = breaker {
-                    return Ok(PollResult {
+                    return Ok(PollBatchResult {
                         requests,
                         breaker: Some(reason),
+                        transient: false,
                     });
                 }
                 if is_poll_terminal(&applied.status) {
-                    break;
+                    return Ok(PollBatchResult {
+                        requests,
+                        breaker: None,
+                        transient: false,
+                    });
                 }
             }
             Err(error) => {
                 if error.is_unauthorized() || matches!(error, ProviderError::Forbidden(_)) {
-                    return Ok(PollResult {
+                    return Ok(PollBatchResult {
                         requests,
                         breaker: Some("auth_failed"),
+                        transient: false,
                     });
                 }
                 db::record_poll_error(pool, item.id, &error.to_string()).await?;
-                if error.is_transient() && failures.transient() {
-                    return Ok(PollResult {
-                        requests,
-                        breaker: Some("upstream_5xx"),
-                    });
-                }
-                break;
+                return Ok(PollBatchResult {
+                    requests,
+                    breaker: None,
+                    transient: error.is_transient(),
+                });
             }
         }
     }
-    Ok(PollResult {
+    Ok(PollBatchResult {
         requests,
         breaker: None,
+        transient: false,
     })
 }
 

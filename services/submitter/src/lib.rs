@@ -288,6 +288,10 @@ async fn run_handler(State(state): State<SubmitterState>, headers: HeaderMap) ->
             warn!(%error, "submitter run failed");
             api_error(StatusCode::INTERNAL_SERVER_ERROR, "database_error")
         }
+        Err(RunError::Task(error)) => {
+            warn!(%error, "submitter task failed");
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "submitter_task_failed")
+        }
     }
 }
 
