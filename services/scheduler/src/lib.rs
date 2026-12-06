@@ -1190,9 +1190,11 @@ async fn select_lease(
         seed_nonce.as_ref(),
     );
     let parent_attempts = parent.as_ref().map_or(0, |node| node.attempts.max(0));
-    let ticks_since_improvement = parent
-        .as_ref()
-        .map(|node| context.tick.saturating_sub(node.last_improvement_tick.unwrap_or(node.tick)));
+    let ticks_since_improvement = parent.as_ref().map(|node| {
+        context
+            .tick
+            .saturating_sub(node.last_improvement_tick.unwrap_or(node.tick))
+    });
     let lease_nonce_count = if parent.is_some() {
         let full = state.parent_nonce_count;
         if state.successive_halving {

@@ -1407,20 +1407,7 @@ async fn a_higher_shift_child_counts_as_a_recent_improvement() {
     // even though its error is higher). That recent improvement must keep the
     // parent out of the no-improvement age bucket.
     seed_tree_node(&pool, &a, 500, 1, 400, 2, 1000, 1, 5000, 0, "aa").await;
-    seed_tree_node(
-        &pool,
-        &a,
-        92_900_000,
-        2,
-        500,
-        1,
-        1000,
-        2,
-        6000,
-        69,
-        "bb",
-    )
-    .await;
+    seed_tree_node(&pool, &a, 92_900_000, 2, 500, 1, 1000, 2, 6000, 69, "bb").await;
     seed_attempt_leases(&pool, &a, 500, 1, 2, "released").await;
 
     let app = app_with_focus_policy(pool, 10, 1, 64);
