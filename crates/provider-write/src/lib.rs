@@ -9,16 +9,25 @@
 //! implementations are redacted. Request/response headers are never logged,
 //! and error details are bounded, control-character-free excerpts.
 
-use std::{env, fmt, time::Duration};
+use std::{
+    env, fmt,
+    time::{Duration, Instant},
+};
 
-use reqwest::{StatusCode, Url};
+use reqwest::{
+    header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER},
+    StatusCode, Url,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 const SOLUTIONS_PATH: &str = "v1/ant/solutions";
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_RETRY_BUDGET: Duration = Duration::from_secs(20);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Bound on an error response body drained to keep the connection reusable.
+const MAX_DRAIN_BYTES: usize = 16 * 1024;
 const MAX_ERROR_DETAIL_CHARS: usize = 200;
 
 /// A bearer token that refuses to reveal itself.
@@ -71,6 +80,10 @@ pub struct WriteConfig {
     /// Re-POSTs of the identical, upstream-deduped body after transient
     /// failures. Non-retryable responses (401/403/409/4xx) never retry.
     pub max_retries: u32,
+    /// Hard ceiling on one `submit` call, covering every attempt and backoff.
+    /// A single attempt is never cut below [`Self::timeout`], so the effective
+    /// ceiling is `max(retry_budget, timeout)`.
+    pub retry_budget: Duration,
 }
 
 impl WriteConfig {
@@ -83,11 +96,12 @@ impl WriteConfig {
             timeout: DEFAULT_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             max_retries: 2,
+            retry_budget: DEFAULT_RETRY_BUDGET,
         })
     }
 
     /// Read `PROVIDER_BASE_URL`/`PROVIDER_TOKEN` plus the same optional
-    /// timeout and retry knobs the read-only provider uses.
+    /// timeout, retry and retry-budget knobs the read-only provider uses.
     pub fn from_env() -> Result<Self, WriteError> {
         let base_url = required_env("PROVIDER_BASE_URL")?;
         let token = required_env("PROVIDER_TOKEN")?;
@@ -97,6 +111,9 @@ impl WriteConfig {
         }
         if let Some(secs) = env_seconds("PROVIDER_CONNECT_TIMEOUT_SECS")? {
             config.connect_timeout = secs;
+        }
+        if let Some(secs) = env_seconds("PROVIDER_RETRY_BUDGET_SECS")? {
+            config.retry_budget = secs;
         }
         if let Ok(value) = env::var("PROVIDER_MAX_RETRIES") {
             let trimmed = value.trim();
@@ -116,6 +133,11 @@ impl WriteConfig {
 
     pub fn with_max_retries(mut self, max_retries: u32) -> Self {
         self.max_retries = max_retries;
+        self
+    }
+
+    pub fn with_retry_budget(mut self, retry_budget: Duration) -> Self {
+        self.retry_budget = retry_budget;
         self
     }
 }
@@ -242,9 +264,13 @@ impl WriteError {
 #[derive(Clone)]
 pub struct ProviderWriter {
     http: reqwest::Client,
+    endpoint: Url,
     base: Url,
     token: SecretToken,
+    headers: HeaderMap,
+    timeout: Duration,
     max_retries: u32,
+    retry_budget: Duration,
 }
 
 impl fmt::Debug for ProviderWriter {
@@ -253,6 +279,7 @@ impl fmt::Debug for ProviderWriter {
             .field("base", &self.base)
             .field("token", &self.token)
             .field("max_retries", &self.max_retries)
+            .field("retry_budget", &self.retry_budget)
             .finish()
     }
 }
@@ -265,34 +292,62 @@ impl ProviderWriter {
             .user_agent(concat!("glyph-pool-submitter/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|error| WriteError::Config(format!("HTTP client: {error}")))?;
+        let endpoint = config
+            .base_url
+            .join(SOLUTIONS_PATH)
+            .map_err(|error| WriteError::Config(format!("invalid endpoint path: {error}")))?;
+        let mut authorization = HeaderValue::from_str(&format!("Bearer {}", config.token.expose()))
+            .map_err(|_| {
+                WriteError::Config("PROVIDER_TOKEN is not a valid HTTP header value".to_owned())
+            })?;
+        authorization.set_sensitive(true);
+        let mut headers = HeaderMap::with_capacity(2);
+        headers.insert(AUTHORIZATION, authorization);
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         Ok(Self {
             http,
+            endpoint,
             base: config.base_url,
             token: config.token,
+            headers,
+            timeout: config.timeout,
             max_retries: config.max_retries,
+            retry_budget: config.retry_budget,
         })
     }
 
     /// `POST /v1/ant/solutions`. The body is serialized once and the identical
-    /// bytes are re-sent on a bounded transient retry.
+    /// bytes are re-sent on a bounded transient retry. Every attempt shares
+    /// one keep-alive pool, and the whole call is capped by the retry budget.
     pub async fn submit(
         &self,
         submission: &SolutionSubmission,
     ) -> Result<AntVerdictBody, WriteError> {
-        let url = self
-            .base
-            .join(SOLUTIONS_PATH)
-            .map_err(|error| WriteError::Config(format!("invalid endpoint path: {error}")))?;
         let body = submission.to_body()?;
+        // A single attempt is always allowed its full timeout; the budget only
+        // bounds what happens after an attempt completes or times out.
+        let deadline = Instant::now() + self.retry_budget.max(self.timeout);
+        let mut attempt = 0u32;
+        let mut last_error = None;
 
-        let mut attempt = 0;
         loop {
-            let request = self
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(last_error.unwrap_or_else(|| {
+                    WriteError::Transport("provider retry budget exhausted".to_owned())
+                }));
+            }
+            let attempt_timeout = remaining.min(self.timeout);
+            let mut request = self
                 .http
-                .post(url.clone())
-                .bearer_auth(self.token.expose())
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .post(self.endpoint.clone())
+                .headers(self.headers.clone())
                 .body(body.clone());
+            // The client-level timeout already covers the full attempt; only
+            // install a shorter per-request timer when the budget cuts it.
+            if attempt_timeout < self.timeout {
+                request = request.timeout(attempt_timeout);
+            }
 
             match request.send().await {
                 Ok(response) => {
@@ -303,35 +358,87 @@ impl ProviderWriter {
                     if status == StatusCode::FORBIDDEN {
                         return Err(WriteError::Forbidden);
                     }
-                    let retryable =
-                        status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
-                    if retryable && attempt < self.max_retries {
-                        attempt += 1;
-                        sleep_backoff(attempt).await;
-                        continue;
-                    }
-                    let body = response.bytes().await.map_err(transport_error)?.to_vec();
                     if status == StatusCode::CONFLICT {
+                        let bytes = response.bytes().await.map_err(transport_error)?;
                         return Err(WriteError::Conflict {
-                            detail: error_detail(&body),
+                            detail: error_detail(&bytes),
                         });
                     }
                     if !status.is_success() {
+                        if is_retryable_status(status) && attempt < self.max_retries {
+                            let delay = retry_delay(&response, attempt + 1);
+                            // Drain a bounded prefix of the error body so hyper
+                            // can return this keep-alive connection to the pool.
+                            let drained = drain_retry_body(response).await;
+                            attempt += 1;
+                            let error = WriteError::Status {
+                                status: status.as_u16(),
+                                detail: error_detail(&drained),
+                            };
+                            if delay >= deadline.saturating_duration_since(Instant::now()) {
+                                return Err(error);
+                            }
+                            last_error = Some(error);
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        let bytes = response.bytes().await.map_err(transport_error)?;
                         return Err(WriteError::Status {
                             status: status.as_u16(),
-                            detail: error_detail(&body),
+                            detail: error_detail(&bytes),
                         });
                     }
-                    return serde_json::from_slice(&body).map_err(WriteError::from);
+
+                    let bytes = match response.bytes().await {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            let retryable = is_retryable_transport(&error);
+                            let error = transport_error(error);
+                            if retryable && attempt < self.max_retries {
+                                let delay = backoff_delay(attempt + 1);
+                                attempt += 1;
+                                if delay >= deadline.saturating_duration_since(Instant::now()) {
+                                    return Err(error);
+                                }
+                                last_error = Some(error);
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                    };
+                    match serde_json::from_slice(&bytes) {
+                        Ok(verdict) => return Ok(verdict),
+                        Err(error) => {
+                            let error = WriteError::from(error);
+                            if attempt < self.max_retries {
+                                let delay = backoff_delay(attempt + 1);
+                                attempt += 1;
+                                if delay >= deadline.saturating_duration_since(Instant::now()) {
+                                    return Err(error);
+                                }
+                                last_error = Some(error);
+                                tokio::time::sleep(delay).await;
+                                continue;
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
                 Err(error) => {
-                    let retryable = error.is_timeout() || error.is_connect();
+                    let retryable = is_retryable_transport(&error);
+                    let error = transport_error(error);
                     if retryable && attempt < self.max_retries {
+                        let delay = backoff_delay(attempt + 1);
                         attempt += 1;
-                        sleep_backoff(attempt).await;
+                        if delay >= deadline.saturating_duration_since(Instant::now()) {
+                            return Err(error);
+                        }
+                        last_error = Some(error);
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
-                    return Err(transport_error(error));
+                    return Err(error);
                 }
             }
         }
@@ -342,12 +449,48 @@ fn transport_error(error: reqwest::Error) -> WriteError {
     WriteError::Transport(sanitize(&error.to_string()))
 }
 
-async fn sleep_backoff(attempt: u32) {
+/// A request whose response was lost is safe to repeat: the provider dedupes
+/// the identical body.
+fn is_retryable_transport(error: &reqwest::Error) -> bool {
+    error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn backoff_delay(attempt: u32) -> Duration {
     let base = Duration::from_millis(200);
-    let delay = base
-        .saturating_mul(1 << attempt.min(4))
-        .min(MAX_RETRY_DELAY);
-    tokio::time::sleep(delay).await;
+    base.saturating_mul(1 << attempt.min(4))
+        .min(MAX_RETRY_DELAY)
+}
+
+/// Honor a numeric `Retry-After` (clamped to the maximum backoff); fall back
+/// to exponential backoff when it is absent or an HTTP date.
+fn retry_delay(response: &reqwest::Response, attempt: u32) -> Duration {
+    response
+        .headers()
+        .get(RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(|seconds| Duration::from_secs(seconds).min(MAX_RETRY_DELAY))
+        .unwrap_or_else(|| backoff_delay(attempt))
+}
+
+/// Read a bounded prefix of a retryable error body. Reading it lets hyper
+/// reuse the connection; the cap stops a hostile body from stalling the retry.
+async fn drain_retry_body(mut response: reqwest::Response) -> Vec<u8> {
+    let mut drained = Vec::new();
+    while drained.len() < MAX_DRAIN_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = MAX_DRAIN_BYTES - drained.len();
+                drained.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            _ => break,
+        }
+    }
+    drained
 }
 
 fn error_detail(body: &[u8]) -> String {

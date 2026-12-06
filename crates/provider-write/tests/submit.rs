@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use glyph_pool_provider_write::{
     AntVerdictBody, ProviderWriter, SolutionSubmission, WriteConfig, WriteError,
@@ -8,6 +8,10 @@ use wiremock::{
     matchers::{body_json, header, method, path},
     Mock, MockServer, ResponseTemplate,
 };
+
+mod support;
+
+use support::{MockProvider, Mode};
 
 fn submission() -> SolutionSubmission {
     SolutionSubmission {
@@ -206,4 +210,127 @@ async fn no_claim_or_release_endpoint_is_ever_called() {
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].url.path(), "/v1/ant/solutions");
+}
+
+#[tokio::test]
+async fn retry_after_seconds_are_honored() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/ant/solutions"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("retry-after", "1")
+                .set_body_string("slow down"),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/ant/solutions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(verdict_body()))
+        .mount(&server)
+        .await;
+
+    let started = Instant::now();
+    writer(&server, 1).submit(&submission()).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(900),
+        "retry-after: 1 was ignored ({elapsed:?})"
+    );
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn malformed_success_is_retried_with_identical_bytes() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/ant/solutions"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("not json"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/ant/solutions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(verdict_body()))
+        .mount(&server)
+        .await;
+
+    let verdict = writer(&server, 1).submit(&submission()).await.unwrap();
+    assert_eq!(verdict.status, "accepted");
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body, requests[1].body);
+}
+
+#[tokio::test]
+async fn a_dropped_response_is_retried_with_identical_bytes() {
+    let server = MockProvider::start(Mode::DropThenOk);
+    let writer = ProviderWriter::new(
+        WriteConfig::new(server.base_url(), "secret-token")
+            .unwrap()
+            .with_timeout(Duration::from_secs(2))
+            .with_max_retries(1),
+    )
+    .unwrap();
+
+    writer.submit(&submission()).await.unwrap();
+    assert_eq!(server.requests(), 2);
+    let bodies = server.bodies();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0], bodies[1]);
+    assert_eq!(
+        server.accepted(),
+        2,
+        "the dropped connection is not reusable"
+    );
+}
+
+#[tokio::test]
+async fn retries_reuse_the_keep_alive_connection() {
+    let server = MockProvider::start(Mode::FailThenOk);
+    let writer = ProviderWriter::new(
+        WriteConfig::new(server.base_url(), "secret-token")
+            .unwrap()
+            .with_timeout(Duration::from_secs(2))
+            .with_max_retries(1),
+    )
+    .unwrap();
+
+    writer.submit(&submission()).await.unwrap();
+    writer.submit(&submission()).await.unwrap();
+
+    assert_eq!(server.requests(), 4);
+    assert_eq!(server.accepted(), 1, "the 503 body was not drained");
+    let bodies = server.bodies();
+    for pair in bodies.chunks(2) {
+        assert_eq!(pair[0], pair[1]);
+    }
+}
+
+#[tokio::test]
+async fn retry_budget_bounds_a_hung_provider() {
+    let server = MockProvider::start(Mode::Hang);
+    let writer = ProviderWriter::new(
+        WriteConfig::new(server.base_url(), "secret-token")
+            .unwrap()
+            .with_timeout(Duration::from_millis(200))
+            .with_max_retries(5)
+            .with_retry_budget(Duration::from_millis(500)),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let error = writer.submit(&submission()).await.unwrap_err();
+    let elapsed = started.elapsed();
+    assert!(matches!(error, WriteError::Transport(_)));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "retries exceeded the budget ({elapsed:?})"
+    );
+    assert_eq!(
+        server.requests(),
+        1,
+        "the first attempt consumed the whole budget"
+    );
 }
