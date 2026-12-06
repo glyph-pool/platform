@@ -84,6 +84,10 @@ pub struct LaneFacts {
     pub root_score: Option<i64>,
     /// Indexed balance in qus. `None` means the provider did not report one.
     pub balance: Option<i64>,
+    /// The identity is in the current focus shortlist. Focus ranks lanes first
+    /// but is not a hard filter: when every focus lane is already leased the
+    /// remaining lanes stay eligible instead of returning `no_eligible_identity`.
+    pub focus: bool,
 }
 
 /// Candidate usability facts. A missing root is a fallback, not a crash: the
@@ -178,6 +182,7 @@ fn bootstrap_order(lanes: &[SeatCandidate]) -> Vec<RankedLane> {
                 (3, "bootstrap_qualified")
             };
             let key = (
+                if candidate.lane.focus { 0 } else { 1 },
                 if candidate.lane.live { 0 } else { 1 },
                 if candidate.candidate.root_available {
                     0
@@ -222,6 +227,7 @@ fn incumbent_order(lanes: &[SeatCandidate]) -> Vec<RankedLane> {
                 (3, "incumbent_fallback")
             };
             let key = (
+                if candidate.lane.focus { 0 } else { 1 },
                 if candidate.lane.live { 0 } else { 1 },
                 if candidate.candidate.root_available {
                     0
@@ -621,8 +627,11 @@ pub fn parse_lk_arm(value: &str) -> Option<(u8, u8)> {
 
 /// Plateau detection for smart reroot.
 ///
-/// A parent is abandoned when it has been attempted `plateau_attempts` times,
-/// or when at least two attempts have not improved it for `plateau_ticks`.
+/// A parent is abandoned when it has been attempted `plateau_attempts` times.
+/// With no attempt budget configured, tick age is the escape: at least two
+/// attempts without an improvement for `plateau_ticks` reroots. Tick age never
+/// discards a lineage that still has attempts left under an explicit budget,
+/// so a stall ages a parent out only after it consumed its budget.
 /// Fresh parents (zero or one attempt) are never rerooted. The caller supplies
 /// `ticks_since_improvement`; a parent that never improved passes the age since
 /// its own acceptance tick, not `None`.
@@ -635,8 +644,8 @@ pub fn plateaued(
     if attempts < 2 {
         return false;
     }
-    if plateau_attempts > 0 && attempts >= plateau_attempts {
-        return true;
+    if plateau_attempts > 0 {
+        return attempts >= plateau_attempts;
     }
     matches!(
         ticks_since_improvement,
@@ -694,6 +703,7 @@ mod tests {
                 live: true,
                 root_score: None,
                 balance,
+                focus: false,
             },
             candidate: CandidateFacts {
                 root_available: root,
@@ -899,9 +909,31 @@ mod tests {
     fn plateau_needs_attempts_or_stale_improvement() {
         assert!(!plateaued(1, 2, None, 3_600));
         assert!(plateaued(2, 2, None, 3_600));
+        // An explicit attempt budget is the escape: tick age must not discard
+        // a lineage that still has attempts left.
         assert!(!plateaued(3, 6, Some(100), 3_600));
-        assert!(plateaued(3, 6, Some(4_000), 3_600));
-        assert!(!plateaued(3, 6, None, 0));
+        assert!(!plateaued(3, 6, Some(4_000), 3_600));
+        assert!(plateaued(6, 6, Some(100), 3_600));
+        // Without a budget, tick age still reroots a stalled lineage.
+        assert!(plateaued(3, 0, Some(4_000), 3_600));
+        assert!(!plateaued(3, 0, None, 0));
+    }
+
+    #[test]
+    fn focus_outranks_the_mode_class_and_falls_back_when_absent() {
+        let mut lanes = vec![
+            lane("A", true, Some(1), 900, 9, Some(100), true, true),
+            lane("B", false, None, 100, 0, None, true, true),
+        ];
+        // B is a poor incumbent candidate, but an available focus lane still
+        // ranks first.
+        lanes[1].lane.focus = true;
+        let order = rank_lanes(SeatMode::Incumbent, &lanes);
+        assert_eq!(identities(&order, &lanes), vec!["B", "A"]);
+        // Once no focus lane is present, the normal mode order decides.
+        lanes[1].lane.focus = false;
+        let order = rank_lanes(SeatMode::Incumbent, &lanes);
+        assert_eq!(identities(&order, &lanes), vec!["A", "B"]);
     }
 
     #[test]

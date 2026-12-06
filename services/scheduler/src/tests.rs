@@ -51,7 +51,7 @@ async fn test_pool() -> Option<PgPool> {
         .ok()?
         .options([("search_path", schema)]);
     let pool = PgPoolOptions::new()
-        .max_connections(2)
+        .max_connections(4)
         .connect_with(options)
         .await
         .ok()?;
@@ -1396,6 +1396,29 @@ async fn a_never_improved_parent_ages_out_and_reroots() {
 }
 
 #[tokio::test]
+async fn an_aged_parent_keeps_its_unused_attempt_budget() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    // Three attempts, no improving child, and an age far past the plateau tick
+    // window. The attempt budget is eight, so the best lineage must survive
+    // until the budget, not the tick age, retires it.
+    seed_tree_node(&pool, &a, 500, 1, 400, 2, 1000, 1, 5000, 0, "aa").await;
+    seed_attempt_leases(&pool, &a, 500, 1, 3, "released").await;
+
+    let app = app_with_focus_policy(pool, 8, 1, 64);
+    let (status, body) = grant(&app, Some(TOKEN), "w_budget").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 500);
+    assert_eq!(body["lease"]["parent_index"], 1);
+    assert_eq!(body["lease"]["parent_reason"], "best");
+    assert_eq!(body["lease"]["task"]["search_plan"]["attempts"], 3);
+}
+
+#[tokio::test]
 async fn a_higher_shift_child_counts_as_a_recent_improvement() {
     let Some(pool) = test_pool().await else {
         eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
@@ -1535,6 +1558,58 @@ async fn focus_excludes_an_identity_already_below_the_safe_line() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["lease"]["identity"], a);
     assert_ne!(body["lease"]["identity"], b);
+}
+
+#[tokio::test]
+async fn a_busy_focus_identity_does_not_starve_the_next_worker() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    for identity in ["B".repeat(60), "C".repeat(60)] {
+        seed_identity(&pool, 242, &identity, true).await;
+        seed_root(&pool, 242, &identity).await;
+    }
+
+    // Live focus-experiment shape: a one-identity shortlist and no operator
+    // allowlist. Focus ranks A first, but once A is leased the remaining live
+    // identities must stay eligible so a queued worker gets a lease instead of
+    // a 404.
+    let app = router(
+        SchedulerState::new(
+            pool,
+            TOKEN,
+            Duration::from_secs(180),
+            &Metrics::new("scheduler"),
+        )
+        .with_focus(None, 196, 1, 32, 0, 64, Vec::new(), 0.0, false, false)
+        .with_seat_policy(SeatMode::Incumbent, 0, 4),
+    );
+    let (first, second) = tokio::join!(
+        grant(&app, Some(TOKEN), "w_one"),
+        grant(&app, Some(TOKEN), "w_two"),
+    );
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(second.0, StatusCode::OK);
+    let first_identity = first.1["lease"]["identity"].as_str().unwrap();
+    let second_identity = second.1["lease"]["identity"].as_str().unwrap();
+    assert_ne!(first_identity, second_identity);
+    // One concurrent grant takes the focus identity; the other lands on the
+    // next live lane instead of the 404 a one-identity filter would return.
+    assert!(first_identity == a.as_str() || second_identity == a.as_str());
+
+    let (status, third) = grant(&app, Some(TOKEN), "w_three").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(third["lease"]["identity"], first.1["lease"]["identity"]);
+    assert_ne!(third["lease"]["identity"], second.1["lease"]["identity"]);
+
+    // Every live identity now holds an in-flight lease: that is real capacity
+    // exhaustion, not a focus filter miss.
+    let (status, body) = grant(&app, Some(TOKEN), "w_four").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "no_eligible_identity");
 }
 
 fn hex_decode(value: &str) -> Vec<u8> {

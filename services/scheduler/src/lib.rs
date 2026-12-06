@@ -1346,22 +1346,26 @@ async fn load_identity(
                    AND r.identity = a.identity
                    AND r.expires_at_tick > $2
             )
-            AND (cardinality($5::text[]) = 0 OR a.identity = ANY($5))
-          ORDER BY a.identity
+          ORDER BY (cardinality($6::text[]) = 0 OR a.identity = ANY($6)) DESC,
+                   a.identity
           LIMIT $4",
     )
     .bind(epoch)
     .bind(tick)
     .bind(freshness_window.max(0))
     .bind(SEAT_LANE_LIMIT)
-    .bind(if state.identity_allowlist.is_empty() {
-        focus.to_vec()
-    } else {
-        state.identity_allowlist.clone()
-    })
+    .bind(&state.identity_allowlist)
+    .bind(focus)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
+
+    // Focus is a ranking preference, never a hard filter: the lease predicates
+    // above already removed every identity another worker holds, so a focus
+    // lane that is busy simply disappears and the rest of the live lanes stay
+    // eligible. That keeps N workers fed without pinning the pool to one
+    // in-flight identity. An operator allowlist still binds hard.
+    let focus_identities: HashSet<&str> = focus.iter().map(String::as_str).collect();
 
     let mut lanes = Vec::with_capacity(rows.len());
     let mut public_keys = Vec::with_capacity(rows.len());
@@ -1394,6 +1398,7 @@ async fn load_identity(
             .try_get::<Option<String>, _>("balance_text")
             .map_err(db_error)?
             .and_then(|value| value.parse::<i64>().ok());
+        let focused = focus_identities.contains(identity.as_str());
         lanes.push(SeatCandidate {
             lane: LaneFacts {
                 identity,
@@ -1404,6 +1409,7 @@ async fn load_identity(
                 live: true,
                 root_score: row.try_get("root_score").map_err(db_error)?,
                 balance,
+                focus: focused,
             },
             candidate: CandidateFacts {
                 root_available: true,
@@ -1667,10 +1673,12 @@ async fn load_parent_node(
         });
     }
 
-    // Smart reroot: drop parents that have consumed their attempt budget or
-    // have not improved for the plateau tick window. A parent that has never
-    // produced an improving child ages from its own acceptance tick; otherwise
-    // `None` would make such a dead end immortal under the default policy.
+    // Smart reroot: drop parents that have consumed their attempt budget. With
+    // no budget configured, tick age is the escape: a parent that has never
+    // produced an improving child ages from its own acceptance tick. An
+    // explicit budget always wins over age, so a stalled best lineage is not
+    // discarded while it still has attempts left. Otherwise `None` would make
+    // such a dead end immortal under the default policy.
     let mut viable = Vec::with_capacity(nodes.len());
     for node in nodes {
         let since = tick.saturating_sub(node.last_improvement_tick.unwrap_or(node.tick));
