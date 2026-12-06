@@ -77,6 +77,8 @@ pub struct SchedulerConfig {
     pub root_attempts: i64,
     pub parent_attempts: i64,
     pub parent_score_band: i64,
+    pub parent_anchor_fresh_ticks: i64,
+    pub parent_anchor_max_ticks: i64,
     pub arms: Vec<(u8, u8)>,
     pub uct_c: f64,
     pub successive_halving: bool,
@@ -181,6 +183,15 @@ impl SchedulerConfig {
             .and_then(|value| value.parse::<i64>().ok())
             .unwrap_or(8760)
             .clamp(0, 8760);
+        // Live evidence: the top identity chains parent->child at adjacent
+        // ticks (max anchor lag 1,688), while stale grants sat ~9,000-10,000
+        // ticks behind and never produced a child. Prefer the closest-to-tip
+        // parents first, widen to the hard bound, then grant a virtual root.
+        let parent_anchor_fresh_ticks =
+            env_i64("SCHEDULER_PARENT_ANCHOR_FRESH_TICKS", 500, 0, 1_000_000);
+        let parent_anchor_max_ticks =
+            env_i64("SCHEDULER_PARENT_ANCHOR_MAX_TICKS", 1_688, 0, 1_000_000)
+                .max(parent_anchor_fresh_ticks);
         let identity_allowlist = env::var("SCHEDULER_IDENTITY_ALLOWLIST")
             .ok()
             .map(|value| {
@@ -290,6 +301,8 @@ impl SchedulerConfig {
             root_attempts,
             parent_attempts,
             parent_score_band,
+            parent_anchor_fresh_ticks,
+            parent_anchor_max_ticks,
             arms,
             uct_c,
             successive_halving,
@@ -358,6 +371,8 @@ pub struct SchedulerState {
     root_attempts: i64,
     parent_attempts: i64,
     parent_score_band: i64,
+    parent_anchor_fresh_ticks: i64,
+    parent_anchor_max_ticks: i64,
     arms: Vec<(u8, u8)>,
     uct_c: f64,
     successive_halving: bool,
@@ -401,6 +416,8 @@ impl SchedulerState {
             root_attempts: 0,
             parent_attempts: 0,
             parent_score_band: 8760,
+            parent_anchor_fresh_ticks: 500,
+            parent_anchor_max_ticks: 1_688,
             arms: Vec::new(),
             uct_c: 0.0,
             successive_halving: false,
@@ -477,6 +494,18 @@ impl SchedulerState {
         self.uct_c = uct_c.clamp(0.0, 10.0);
         self.successive_halving = successive_halving;
         self.seed_best_nonce = seed_best_nonce;
+        self
+    }
+
+    /// Set the parent-anchor freshness preference. `fresh_ticks` is the strong
+    /// first window; `max_ticks` is the hard bound used only when no viable
+    /// parent fits the first window. With both zero the preference is disabled;
+    /// when nothing fits the hard bound the lease becomes a virtual root.
+    pub fn with_parent_freshness(mut self, fresh_ticks: i64, max_ticks: i64) -> Self {
+        self.parent_anchor_fresh_ticks = fresh_ticks.clamp(0, 1_000_000);
+        self.parent_anchor_max_ticks = max_ticks
+            .clamp(0, 1_000_000)
+            .max(self.parent_anchor_fresh_ticks);
         self
     }
 
@@ -576,6 +605,8 @@ async fn status(State(state): State<SchedulerState>) -> Json<Value> {
         "root_attempts": state.root_attempts,
         "parent_attempts": state.parent_attempts,
         "parent_score_band": state.parent_score_band,
+        "parent_anchor_fresh_ticks": state.parent_anchor_fresh_ticks,
+        "parent_anchor_max_ticks": state.parent_anchor_max_ticks,
         "focus_size": state.focus_size,
         "allowlist_size": state.identity_allowlist.len(),
         "ant_colony": {
@@ -791,7 +822,7 @@ async fn grant(
                 "anchor_tick": lease.anchor_tick,
                 "parent_index": if matches!(
                     parent_reason,
-                    ParentReason::BootstrapRoot | ParentReason::Reroot
+                    ParentReason::BootstrapRoot | ParentReason::Reroot | ParentReason::StaleRoot
                 ) {
                     Value::Null
                 } else {
@@ -1521,6 +1552,13 @@ async fn load_identity(
         .iter()
         .map(|lane| lane.lane.identity.clone())
         .collect();
+    // Seat ranking should only prefer a lane whose parent is actually issuable
+    // under the same freshness bound `load_parent_node` enforces.
+    let parent_min_anchor = if state.parent_anchor_max_ticks > 0 {
+        tick.saturating_sub(state.parent_anchor_max_ticks)
+    } else {
+        min_anchor
+    };
     let parent_rows = sqlx::query(
         "SELECT DISTINCT n.identity
            FROM tree_nodes n
@@ -1554,7 +1592,7 @@ async fn load_identity(
     .bind(epoch)
     .bind(&identities)
     .bind(tick)
-    .bind(min_anchor)
+    .bind(parent_min_anchor)
     .bind(shift_limit)
     .bind(max_children)
     .fetch_all(&state.pool)
@@ -1790,6 +1828,25 @@ async fn load_parent_node(
         // A virtual root must scan its full range; carrying a plateau flag here
         // turns it into a one-nonce reroot probe.
         return Ok((None, ParentReason::Reroot, false));
+    }
+
+    // Strong parent-anchor freshness preference. Live top-identity chains run
+    // at adjacent ticks while stale grants sat ~9,000-10,000 ticks behind and
+    // never produced an improving child. Take the closest-to-tip viable
+    // lineage first, widen to the hard bound only when nothing is fresh, and
+    // grant a virtual root when the whole local frontier is stale: a stale
+    // parent is not re-anchored onto the newest task and left to burn scans on
+    // a dead local optimum.
+    let fresh_ticks = state.parent_anchor_fresh_ticks.max(0);
+    let max_ticks = state.parent_anchor_max_ticks.max(fresh_ticks);
+    if fresh_ticks > 0 || max_ticks > 0 {
+        let lag = |node: &ParentNode| tick.saturating_sub(node.anchor_tick);
+        let has_fresh = viable.iter().any(|node| lag(node) <= fresh_ticks);
+        if !has_fresh && !viable.iter().any(|node| lag(node) <= max_ticks) {
+            return Ok((None, ParentReason::StaleRoot, false));
+        }
+        let limit = if has_fresh { fresh_ticks } else { max_ticks };
+        viable.retain(|node| lag(node) <= limit);
     }
 
     // Quality-diversity shortlist: one best node per score/anchor/depth cell,

@@ -41,6 +41,10 @@ async fn main() -> anyhow::Result<()> {
             config.frontier_top_n,
         )
         .with_ant_colony(config.ant_colony)
+        .with_parent_freshness(
+            config.parent_anchor_fresh_ticks,
+            config.parent_anchor_max_ticks,
+        )
         .with_phase_arms(config.phase_arms, config.arm_phases);
     glyph_pool_common::serve_with_metrics(service, router(state), metrics).await
 }

@@ -322,6 +322,9 @@ pub enum ParentReason {
     Rescue,
     /// Every candidate parent plateaued; this lease is a fresh root child.
     Reroot,
+    /// Every viable parent sat outside the parent-anchor freshness window, so
+    /// the lease is a virtual-root child instead of a re-anchored stale parent.
+    StaleRoot,
 }
 
 impl ParentReason {
@@ -333,6 +336,7 @@ impl ParentReason {
             Self::BootstrapRoot => "bootstrap_root",
             Self::Rescue => "rescue",
             Self::Reroot => "reroot",
+            Self::StaleRoot => "stale_root",
         }
     }
 }

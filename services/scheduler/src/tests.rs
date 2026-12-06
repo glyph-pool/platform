@@ -236,6 +236,19 @@ fn app_with_phase_arms(pool: PgPool, arm_phases: PhaseArmConfig) -> Router {
     )
 }
 
+/// Router that prefers a fresh parent anchor and only widens to the hard bound.
+fn app_with_parent_freshness(pool: PgPool, fresh_ticks: i64, max_ticks: i64) -> Router {
+    router(
+        SchedulerState::new(
+            pool,
+            TOKEN,
+            Duration::from_secs(180),
+            &Metrics::new("scheduler"),
+        )
+        .with_parent_freshness(fresh_ticks, max_ticks),
+    )
+}
+
 /// Router configured like the live focus experiment: one allowlisted identity,
 /// one frontier slot, no exploration/UCT, a fixed L/K arm, and the live plateau
 /// knobs passed explicitly so tests can shrink them.
@@ -814,7 +827,7 @@ async fn grant_prefers_a_verified_parent_tree_node() {
 }
 
 #[tokio::test]
-async fn grant_reanchors_a_parent_from_an_old_anchor() {
+async fn an_old_parent_anchor_is_not_reanchored() {
     let Some(pool) = test_pool().await else {
         eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
         return;
@@ -850,9 +863,74 @@ async fn grant_reanchors_a_parent_from_an_old_anchor() {
     let app = app(pool);
     let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 0);
+    assert_eq!(body["lease"]["parent_reason"], "stale_root");
+    assert_eq!(body["lease"]["task"]["parent_ann"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_fresh_worse_parent_beats_a_stale_best_parent() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    // The lower-error parent sits ~10,000 ticks behind the current tick; the
+    // fresh sibling is 100 ticks old and one order worse. Freshness wins.
+    seed_parent_full(&pool, &a, 500, 1, 0, 4_000, 0, "aa", 92_890_000, 1).await;
+    seed_parent_full(&pool, &a, 501, 2, 0, 5_000, 0, "bb", 92_899_900, 1).await;
+
+    let app = app_with_parent_freshness(pool, 500, 1_688);
+    let (status, body) = grant(&app, Some(TOKEN), "w_fresh").await;
+    assert_eq!(status, StatusCode::OK);
+    let lease = &body["lease"];
+    assert_eq!(lease["parent_tick"], 501);
+    assert_eq!(lease["parent_index"], 2);
+    assert_eq!(lease["parent_reason"], "best");
+    assert_eq!(lease["task"]["parent_ann"], "bb");
+    assert_eq!(lease["task"]["parent_score"], 5_000);
+}
+
+#[tokio::test]
+async fn a_stale_only_parent_grants_a_virtual_root() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    // ~9,000 ticks old: inside the 15k epoch freshness window, but far past
+    // the parent-anchor bound. It must not be re-anchored and issued.
+    seed_parent_full(&pool, &a, 500, 1, 0, 4_000, 0, "aa", 92_891_000, 1).await;
+
+    let app = app_with_parent_freshness(pool, 500, 1_688);
+    let (status, body) = grant(&app, Some(TOKEN), "w_stale").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 0);
+    assert_eq!(body["lease"]["parent_reason"], "stale_root");
+    assert_eq!(body["lease"]["task"]["parent_ann"], Value::Null);
+    assert_eq!(body["lease"]["task"]["search_plan"]["phase"], "root");
+}
+
+#[tokio::test]
+async fn parent_freshness_widens_before_granting_a_root() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    // Nothing fits the strong 100-tick window, but this parent is inside the
+    // 1,688-tick hard bound, so it is used after widening.
+    seed_parent_full(&pool, &a, 500, 1, 0, 4_000, 0, "aa", 92_899_000, 1).await;
+
+    let app = app_with_parent_freshness(pool, 100, 1_688);
+    let (status, body) = grant(&app, Some(TOKEN), "w_widen").await;
+    assert_eq!(status, StatusCode::OK);
     assert_eq!(body["lease"]["parent_tick"], 500);
     assert_eq!(body["lease"]["parent_index"], 1);
-    assert_eq!(body["lease"]["task"]["parent_ann"], "deadbeef");
+    assert_eq!(body["lease"]["parent_reason"], "best");
 }
 
 #[tokio::test]
@@ -1423,7 +1501,7 @@ async fn an_exhausted_parent_cap_triggers_a_root_reroot() {
 }
 
 #[tokio::test]
-async fn live_shape_keeps_the_dead_end_parent_and_reanchors() {
+async fn live_shape_stale_parent_grants_a_virtual_root() {
     let Some(pool) = test_pool().await else {
         eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
         return;
@@ -1431,11 +1509,11 @@ async fn live_shape_keeps_the_dead_end_parent_and_reanchors() {
     seed_index(&pool, 242, "now()").await;
     let a = "A".repeat(60);
     // Mirror the live 4067 plateau: the best node was accepted 20k ticks ago on
-    // an anchor that has since left the 15k freshness window. A worse sibling
-    // in the same shift is present and excluded by the zero score band. The
-    // 175 historical leases produced no candidate, so the miner's strict
-    // improvement gate can never satisfy this parent.
-    let parent_anchor = 92_884_979; // 92_900_000 - 15_021, just stale
+    // an anchor far outside the parent-anchor freshness bound. A worse sibling
+    // in the same shift is excluded by the zero score band. Re-anchoring either
+    // one onto the newest task only kept scanners on a dead local optimum, so
+    // the grant must fall back to a virtual-root lease instead.
+    let parent_anchor = 92_884_979; // 92_900_000 - 15_021, far past 1,688
     seed_tree_node(
         &pool,
         &a,
@@ -1470,16 +1548,15 @@ async fn live_shape_keeps_the_dead_end_parent_and_reanchors() {
     let (status, body) = grant(&app, Some(TOKEN), "w_live").await;
     assert_eq!(status, StatusCode::OK);
     let lease = &body["lease"];
-    assert_eq!(lease["parent_tick"], 92_880_000);
-    assert_eq!(lease["parent_index"], 32);
-    assert_eq!(lease["task"]["parent_score"], 4067);
-    assert_eq!(lease["task"]["parent_shift"], 0);
+    assert_eq!(lease["parent_tick"], 0);
+    assert_eq!(lease["parent_reason"], "stale_root");
+    assert_eq!(lease["task"]["parent_ann"], Value::Null);
     let plan = &lease["task"]["search_plan"];
-    assert_eq!(plan["phase"], "tune");
-    assert_eq!(plan["attempts"], 175);
+    assert_eq!(plan["phase"], "root");
+    assert_eq!(plan["attempts"], 0);
     assert_eq!(plan["reroot"], false);
-    // The parent anchor is stale, so the child is re-anchored on the newest
-    // indexed task instead of reusing 92_884_979.
+    // A virtual root scans the newest indexed task; the stale parent anchor is
+    // never reused.
     assert_eq!(lease["anchor_tick"], 1000);
     let candidates: i64 = sqlx::query_scalar("SELECT count(*) FROM candidates")
         .fetch_one(&pool)
@@ -1491,9 +1568,12 @@ async fn live_shape_keeps_the_dead_end_parent_and_reanchors() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["parent_attempts"], 1000);
     assert_eq!(body["parent_score_band"], 0);
+    assert_eq!(body["parent_anchor_fresh_ticks"], 500);
+    assert_eq!(body["parent_anchor_max_ticks"], 1_688);
     assert_eq!(body["focus_size"], 1);
     assert_eq!(body["allowlist_size"], 1);
-    assert_eq!(body["last_selection"]["attempts"], 175);
+    assert_eq!(body["last_selection"]["parent_reason"], "stale_root");
+    assert_eq!(body["last_selection"]["attempts"], 0);
     assert_eq!(body["last_selection"]["anchor_tick"], 1000);
 }
 
@@ -1528,7 +1608,7 @@ async fn an_aged_parent_keeps_its_unused_attempt_budget() {
     // Three attempts, no improving child, and an age far past the plateau tick
     // window. The attempt budget is eight, so the best lineage must survive
     // until the budget, not the tick age, retires it.
-    seed_tree_node(&pool, &a, 500, 1, 400, 2, 1000, 1, 5000, 0, "aa").await;
+    seed_tree_node(&pool, &a, 500, 1, 400, 2, 92_899_000, 1, 5000, 0, "aa").await;
     seed_attempt_leases(&pool, &a, 500, 1, 3, "released").await;
 
     let app = app_with_focus_policy(pool, 8, 1, 64);
@@ -1551,7 +1631,7 @@ async fn a_higher_shift_child_counts_as_a_recent_improvement() {
     // The parent is old, but a child advanced one shift (a protocol improvement
     // even though its error is higher). That recent improvement must keep the
     // parent out of the no-improvement age bucket.
-    seed_tree_node(&pool, &a, 500, 1, 400, 2, 1000, 1, 5000, 0, "aa").await;
+    seed_tree_node(&pool, &a, 500, 1, 400, 2, 92_899_000, 1, 5000, 0, "aa").await;
     seed_tree_node(&pool, &a, 92_900_000, 2, 500, 1, 1000, 2, 6000, 69, "bb").await;
     seed_attempt_leases(&pool, &a, 500, 1, 2, "released").await;
 
