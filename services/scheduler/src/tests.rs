@@ -561,7 +561,7 @@ async fn grant_prefers_a_verified_parent_tree_node() {
 }
 
 #[tokio::test]
-async fn grant_ignores_a_parent_outside_anchor_freshness() {
+async fn grant_reanchors_a_parent_from_an_old_anchor() {
     let Some(pool) = test_pool().await else {
         eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
         return;
@@ -597,9 +597,9 @@ async fn grant_ignores_a_parent_outside_anchor_freshness() {
     let app = app(pool);
     let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["lease"]["parent_tick"], 0);
-    assert_eq!(body["lease"]["parent_index"], u32::MAX as u64);
-    assert!(body["lease"]["task"].get("parent_ann").is_none());
+    assert_eq!(body["lease"]["parent_tick"], 500);
+    assert_eq!(body["lease"]["parent_index"], 1);
+    assert_eq!(body["lease"]["task"]["parent_ann"], "deadbeef");
 }
 
 #[tokio::test]
