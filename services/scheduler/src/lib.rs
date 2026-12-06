@@ -925,7 +925,7 @@ async fn load_focus(
     safe_line: i64,
     tick: i64,
     freshness_window: i64,
-    root_attempts: i64,
+    _root_attempts: i64,
 ) -> Result<Vec<String>, GrantError> {
     if state.focus_size == 0 {
         return Ok(Vec::new());
@@ -958,14 +958,7 @@ async fn load_focus(
                           AND f.score IS NOT NULL
                           AND p.status = 'ok'
                           AND p.ann_hex IS NOT NULL
-                   ) AS fresh_parent,
-                   (
-                       SELECT count(*)
-                         FROM leases root_lease
-                        WHERE root_lease.epoch = a.epoch
-                          AND root_lease.identity = a.identity
-                          AND root_lease.parent_tick = 0
-                   ) AS root_attempts
+                   ) AS fresh_parent
               FROM pool_assignments a
               LEFT JOIN tree_nodes t
                 ON t.epoch = a.epoch
@@ -975,8 +968,7 @@ async fn load_focus(
                AND a.live
                AND a.should_mine_for
              GROUP BY a.identity, a.epoch
-            HAVING (MIN(t.score) IS NULL OR MIN(t.score) > $2)
-               AND ($6 = 0 OR fresh_parent OR root_attempts < $6)
+            HAVING MIN(t.score) IS NULL OR MIN(t.score) > $2
          ) frontier
          ORDER BY fresh_parent DESC,
                   best_score ASC NULLS LAST,
@@ -989,7 +981,6 @@ async fn load_focus(
     .bind(state.focus_size as i64)
     .bind(tick.saturating_sub(freshness_window.max(0)))
     .bind(tick)
-    .bind(root_attempts)
     .fetch_all(&state.pool)
     .await
     .map_err(db_error)?;
