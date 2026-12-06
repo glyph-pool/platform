@@ -1,0 +1,32 @@
+[package]
+name = "glyph-pool-coordinator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Glyph Pool coordinator: read-only control-plane health and inventory"
+
+[lib]
+name = "glyph_pool_coordinator"
+path = "src/lib.rs"
+
+[[bin]]
+name = "coordinator"
+path = "src/main.rs"
+
+[dependencies]
+glyph-pool-common.workspace = true
+glyph-pool-protocol.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
+wiremock.workspace = true
