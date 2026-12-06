@@ -362,7 +362,7 @@ impl SchedulerState {
             safe_line_margin: 196,
             focus_size: 0,
             identity_allowlist: Vec::new(),
-            root_attempts: 8,
+            root_attempts: 0,
             parent_attempts: 0,
             parent_score_band: 8760,
             arms: Vec::new(),
@@ -976,7 +976,7 @@ async fn load_focus(
                AND a.should_mine_for
              GROUP BY a.identity, a.epoch
             HAVING (MIN(t.score) IS NULL OR MIN(t.score) > $2)
-               AND (fresh_parent OR root_attempts < $6)
+               AND ($6 = 0 OR fresh_parent OR root_attempts < $6)
          ) frontier
          ORDER BY fresh_parent DESC,
                   best_score ASC NULLS LAST,
