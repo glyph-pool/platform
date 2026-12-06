@@ -1,7 +1,8 @@
 # Accounting service
 
 Evidence-frozen PPLNS close and append-only double-entry ledger. This service
-never pays or signs; it records a liability to each worker for a closed epoch.
+never pays; it records a liability to each worker for a closed epoch and
+publishes a frozen, optionally signed settlement report.
 
 ## What counts
 
@@ -99,7 +100,10 @@ is unchanged. A rate change after a close fails with
 - `reward_per_attempt_qu`: `distributable / attempts`;
 - `reward_per_accepted_qu`: `distributable / accepted`;
 - `cost_per_accepted_qu`: `operations / accepted`;
-- `accepted_per_attempt_ppm`: accepted per attempt, in parts per million.
+- `accepted_per_attempt_ppm`: accepted per attempt, in parts per million;
+- `reserve_opening_qu`, `reserve_topup_qu`, `reserve_used_qu`,
+  `reserve_closing_qu`: reserve equity movement for the epoch. The shadow
+  slice never draws, so `closing = opening + topup + dust`.
 
 All divisions floor to whole QU; dust stays in the reserve.
 
@@ -115,9 +119,30 @@ All divisions floor to whole QU; dust stays in the reserve.
 7. A closed cycle is immutable: a changed snapshot or policy returns
    `epoch_closed_snapshot_mismatch`.
 
+## Settlement reports
+
+Each close freezes canonical JSON with sorted keys and a fixed field set:
+`epoch`, `snapshot_sha256`, `gross_qu`, `provider_fee_qu`, `pool_fee_qu`,
+`distributable_qu`, `reserve_qu`, `total_weight`, `payout_root`, `payout_count`,
+`closed_at`. `payout_root` is a domain-separated Merkle root over the frozen
+positive allocations, one leaf per `(worker_id, amount_qu)`. The report body is
+immutable; only a missing signature may be backfilled. Signing is deterministic
+Ed25519 over `b"glyph.settlement.v1\0" || canonical_json`.
+
+- `GET /v1/settlement/epochs/{epoch}/report` returns the stored canonical bytes,
+  report hash, signature, signer key id and status.
+- `GET /v1/settlement/epochs/{epoch}/payout-proof/{worker_id}` returns the leaf,
+  index, sibling path and stored root.
+
+Both are public, cacheable and never recompute the report. A close with no
+signing key stores `signature_status = disabled` and still succeeds.
+
 ## Environment
 
 `ACCOUNTING_TOKEN` authorises `POST /v1/accounting/close` and revenue writes.
+`SETTLEMENT_SIGNING_KEY` (hex or base64 32-byte seed) and
+`SETTLEMENT_SIGNING_KEY_ID` enable settlement signing; absent or malformed keys
+leave reports unsigned.
 `DATABASE_URL` is required for any write; without it the service answers typed
 503s and the summary is unavailable.
 

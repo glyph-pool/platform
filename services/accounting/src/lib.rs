@@ -30,15 +30,17 @@ use std::{
 
 use axum::{
     body::Bytes,
-    extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
     Router,
 };
-use chrono::{DateTime, Utc};
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
+use chrono::{DateTime, SecondsFormat, Utc};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use uuid::Uuid;
@@ -73,6 +75,15 @@ const R_MINING_GROSS: &str = "R:MINING:GROSS";
 const R_POOL_FEE: &str = "R:POOL:FEE";
 const E_POOL_RESERVE: &str = "E:POOL:RESERVE";
 const L_MINER_UNPAID_PREFIX: &str = "L:MINER:UNPAID:";
+
+/// Domain separation for the signed settlement artifact.
+const SETTLEMENT_SIGN_DOMAIN: &[u8] = b"glyph.settlement.v1\0";
+/// Domain separation for a payout leaf: `(worker_id, amount_qu)`.
+const SETTLEMENT_LEAF_DOMAIN: &[u8] = b"glyph.settlement.leaf.v1\0";
+/// Domain separation for an internal Merkle node.
+const SETTLEMENT_NODE_DOMAIN: &[u8] = b"glyph.settlement.node.v1\0";
+/// Domain separation for the empty payout tree.
+const SETTLEMENT_ROOT_DOMAIN: &[u8] = b"glyph.settlement.root.v1\0";
 
 /// Weight policy that can change without a schema change.
 #[derive(Debug, Clone)]
@@ -179,11 +190,17 @@ impl ClosePolicy {
 pub struct Service {
     pub pool: Option<PgPool>,
     pub token: Option<String>,
+    /// Dedicated settlement signing key. `None` keeps reports unsigned.
+    pub settlement_signer: Option<SettlementSigner>,
 }
 
 impl Service {
     pub fn new(pool: Option<PgPool>, token: Option<String>) -> Self {
-        Self { pool, token }
+        Self {
+            pool,
+            token,
+            settlement_signer: None,
+        }
     }
 
     pub fn from_env(pool: Option<PgPool>) -> Self {
@@ -191,8 +208,103 @@ impl Service {
             .ok()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
-        Self { pool, token }
+        Self {
+            pool,
+            token,
+            settlement_signer: SettlementSigner::from_env(),
+        }
     }
+
+    pub fn with_settlement_signer(mut self, signer: Option<SettlementSigner>) -> Self {
+        self.settlement_signer = signer;
+        self
+    }
+}
+
+/// Ed25519 signer for settlement reports. Constructed from a dedicated env
+/// key, never from the accounting token.
+#[derive(Clone)]
+pub struct SettlementSigner {
+    key_id: String,
+    key: SigningKey,
+}
+
+impl SettlementSigner {
+    pub fn from_seed(key_id: impl Into<String>, seed: [u8; 32]) -> Self {
+        Self {
+            key_id: key_id.into(),
+            key: SigningKey::from_bytes(&seed),
+        }
+    }
+
+    /// Read `SETTLEMENT_SIGNING_KEY` (hex or base64, 32-byte seed) and
+    /// `SETTLEMENT_SIGNING_KEY_ID`. A missing key disables signing; a
+    /// malformed one is ignored rather than blocking a close.
+    pub fn from_env() -> Option<Self> {
+        let text = env_text("SETTLEMENT_SIGNING_KEY")?;
+        let seed = parse_signing_key(&text)?;
+        let key_id = env_text("SETTLEMENT_SIGNING_KEY_ID")
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                let public = hex(&SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+                format!("ed25519:{}", &public[..16])
+            });
+        Some(Self::from_seed(key_id, seed))
+    }
+
+    pub fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    pub fn public_key_hex(&self) -> String {
+        hex(&self.key.verifying_key().to_bytes())
+    }
+
+    pub fn sign_bytes(&self, canonical: &[u8]) -> String {
+        let mut message = Vec::with_capacity(SETTLEMENT_SIGN_DOMAIN.len() + canonical.len());
+        message.extend_from_slice(SETTLEMENT_SIGN_DOMAIN);
+        message.extend_from_slice(canonical);
+        hex(&self.key.sign(&message).to_bytes())
+    }
+
+    pub fn verify_bytes(&self, canonical: &[u8], signature_hex: &str) -> bool {
+        let Some(bytes) = parse_hex_bytes(signature_hex) else {
+            return false;
+        };
+        let Ok(bytes): Result<[u8; 64], _> = bytes.try_into() else {
+            return false;
+        };
+        let signature = Signature::from_bytes(&bytes);
+        let mut message = Vec::with_capacity(SETTLEMENT_SIGN_DOMAIN.len() + canonical.len());
+        message.extend_from_slice(SETTLEMENT_SIGN_DOMAIN);
+        message.extend_from_slice(canonical);
+        Verifier::verify(&self.key.verifying_key(), &message, &signature).is_ok()
+    }
+}
+
+fn parse_signing_key(text: &str) -> Option<[u8; 32]> {
+    let text = text.trim();
+    let bytes = if let Some(hex_text) = text.strip_prefix("0x") {
+        parse_hex_bytes(hex_text)?
+    } else if text.len() == 64 {
+        parse_hex_bytes(text)?
+    } else {
+        BASE64_STANDARD.decode(text).ok()?
+    };
+    bytes.try_into().ok()
+}
+
+fn parse_hex_bytes(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut output = Vec::with_capacity(text.len() / 2);
+    for chunk in text.as_bytes().as_chunks::<2>().0 {
+        let high = (chunk[0] as char).to_digit(16)?;
+        let low = (chunk[1] as char).to_digit(16)?;
+        output.push(((high << 4) | low) as u8);
+    }
+    Some(output)
 }
 
 /// Router for the accounting service. Tests mount the same routes.
@@ -203,6 +315,14 @@ pub fn app(state: Arc<Service>) -> Router {
         .route(
             "/v1/accounting/revenue",
             get(revenue_handler).post(record_revenue_handler),
+        )
+        .route(
+            "/v1/settlement/epochs/{epoch}/report",
+            get(settlement_report_handler),
+        )
+        .route(
+            "/v1/settlement/epochs/{epoch}/payout-proof/{worker_id}",
+            get(settlement_payout_proof_handler),
         )
         .with_state(state)
 }
@@ -366,6 +486,177 @@ async fn revenue_handler(
     }
 }
 
+#[derive(Debug)]
+struct StoredSettlementReport {
+    canonical: String,
+    report_sha256: String,
+    payout_root: String,
+    signature: Option<String>,
+    signer_key_id: Option<String>,
+    signature_status: String,
+    signed_at: Option<DateTime<Utc>>,
+}
+
+async fn settlement_report_handler(
+    State(service): State<Arc<Service>>,
+    Path(epoch): Path<i64>,
+) -> Response {
+    let Some(pool) = service.pool.as_ref() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+    };
+    if epoch <= 0 {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_epoch");
+    }
+    match load_settlement_report(pool, epoch).await {
+        Ok(Some(stored)) => {
+            let report: Value = match serde_json::from_str(&stored.canonical) {
+                Ok(value) => value,
+                Err(error) => {
+                    tracing::error!(%error, epoch, "stored settlement report is not JSON");
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "settlement_report_corrupt",
+                    );
+                }
+            };
+            immutable_json(json!({
+                "epoch": epoch,
+                "report": report,
+                "canonical_json": stored.canonical,
+                "report_sha256": stored.report_sha256,
+                "payout_root": stored.payout_root,
+                "signature_status": stored.signature_status,
+                "signature": stored.signature,
+                "signer_key_id": stored.signer_key_id,
+                "signed_at": stored.signed_at,
+            }))
+        }
+        Ok(None) => api_error(StatusCode::NOT_FOUND, "settlement_report_not_found"),
+        Err(error) => {
+            tracing::error!(error = ?error, epoch, "failed to read settlement report");
+            api_error(error.status_code(), error.code())
+        }
+    }
+}
+
+async fn settlement_payout_proof_handler(
+    State(service): State<Arc<Service>>,
+    Path(params): Path<(i64, String)>,
+) -> Response {
+    let (epoch, worker_id) = params;
+    let Some(pool) = service.pool.as_ref() else {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
+    };
+    if epoch <= 0 {
+        return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_epoch");
+    }
+    match payout_proof_for(pool, epoch, &worker_id).await {
+        Ok(Some(proof)) => immutable_json(json!(proof)),
+        Ok(None) => api_error(StatusCode::NOT_FOUND, "payout_proof_not_found"),
+        Err(error) => {
+            tracing::error!(error = ?error, epoch, worker_id, "failed to build payout proof");
+            api_error(error.status_code(), error.code())
+        }
+    }
+}
+
+fn immutable_json(value: Value) -> Response {
+    let mut response = Json(value).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    response
+}
+
+async fn load_settlement_report(
+    pool: &PgPool,
+    epoch: i64,
+) -> Result<Option<StoredSettlementReport>, CloseError> {
+    let row = sqlx::query(
+        "SELECT canonical_bytes, report_sha256, payout_root,
+                signature, signer_key_id, signature_status, signed_at
+           FROM settlement_reports WHERE epoch = $1",
+    )
+    .bind(epoch)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(StoredSettlementReport {
+        canonical: row.try_get("canonical_bytes")?,
+        report_sha256: row.try_get("report_sha256")?,
+        payout_root: row.try_get("payout_root")?,
+        signature: row.try_get("signature")?,
+        signer_key_id: row.try_get("signer_key_id")?,
+        signature_status: row.try_get("signature_status")?,
+        signed_at: row.try_get("signed_at")?,
+    }))
+}
+
+async fn payout_proof_for(
+    pool: &PgPool,
+    epoch: i64,
+    worker_id: &str,
+) -> Result<Option<PayoutProof>, CloseError> {
+    let root_row = sqlx::query("SELECT payout_root FROM settlement_reports WHERE epoch = $1")
+        .bind(epoch)
+        .fetch_optional(pool)
+        .await?;
+    let Some(root_row) = root_row else {
+        return Ok(None);
+    };
+    let payout_root: String = root_row.try_get("payout_root")?;
+
+    let rows = sqlx::query(
+        "SELECT leaf_index, worker_id, amount_qu::text AS amount_qu, leaf_hash
+           FROM settlement_report_allocations
+          WHERE epoch = $1
+          ORDER BY leaf_index",
+    )
+    .bind(epoch)
+    .fetch_all(pool)
+    .await?;
+    let mut leaves = Vec::with_capacity(rows.len());
+    let mut target = None;
+    for row in rows {
+        let stored_index: i64 = row.try_get("leaf_index")?;
+        if usize::try_from(stored_index).ok() != Some(leaves.len()) {
+            return Err(CloseError::Internal("settlement_leaf_index_gap".to_owned()));
+        }
+        let stored_worker: String = row.try_get("worker_id")?;
+        let amount_text: String = row.try_get("amount_qu")?;
+        let stored_leaf: String = row.try_get("leaf_hash")?;
+        let amount = parse_u128_numeric(&amount_text)
+            .ok_or_else(|| CloseError::Internal("settlement_amount_not_integer".to_owned()))?;
+        let leaf = settlement_leaf(&stored_worker, amount)?;
+        if hex(&leaf) != stored_leaf {
+            return Err(CloseError::Internal(
+                "settlement_leaf_hash_mismatch".to_owned(),
+            ));
+        }
+        if stored_worker == worker_id {
+            target = Some((leaves.len(), amount, leaf));
+        }
+        leaves.push(leaf);
+    }
+    let Some((index, amount, leaf)) = target else {
+        return Ok(None);
+    };
+    let layers = merkle_layers(&leaves);
+    let siblings = merkle_siblings(&layers, index);
+    Ok(Some(PayoutProof {
+        epoch,
+        worker_id: worker_id.to_owned(),
+        amount_qu: amount.to_string(),
+        leaf_hash: hex(&leaf),
+        index: u64::try_from(index).unwrap_or(u64::MAX),
+        siblings,
+        payout_root,
+    }))
+}
+
 #[derive(Debug, Deserialize)]
 struct CloseBody {
     epoch: i64,
@@ -398,7 +689,15 @@ async fn close_handler(
         return api_error(StatusCode::UNPROCESSABLE_ENTITY, "invalid_epoch");
     }
     let policy = ClosePolicy::from_env();
-    match close_epoch(pool, body.epoch, body.dry_run, &policy).await {
+    match close_epoch_with_signer(
+        pool,
+        body.epoch,
+        body.dry_run,
+        &policy,
+        service.settlement_signer.as_ref(),
+    )
+    .await
+    {
         Ok(report) => (StatusCode::OK, Json(report)).into_response(),
         Err(error) => {
             if matches!(error, CloseError::Database(_) | CloseError::Internal(_)) {
@@ -499,6 +798,14 @@ pub struct CloseReport {
     pub operations_fee_ppm: u64,
     pub distributable_qu: String,
     pub reserve_dust_qu: String,
+    /// Reserve balance entering the epoch, from prior ledger postings.
+    pub reserve_opening_qu: String,
+    /// Explicit owner injection into the reserve during this epoch.
+    pub reserve_topup_qu: String,
+    /// Reserve drawn during this epoch (shadow slice: always zero).
+    pub reserve_used_qu: String,
+    /// `opening + topup - used + dust`; never negative.
+    pub reserve_closing_qu: String,
     pub total_weight: String,
     pub eligible_candidates: usize,
     pub excluded_candidates: usize,
@@ -591,6 +898,364 @@ impl ShadowPps {
             Some(i64::try_from(self.rate_ppm).unwrap_or(i64::MAX))
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SettlementReport {
+    pub epoch: i64,
+    pub snapshot_sha256: String,
+    pub gross_qu: String,
+    pub provider_fee_qu: String,
+    pub pool_fee_qu: String,
+    pub distributable_qu: String,
+    pub reserve_qu: String,
+    pub total_weight: String,
+    pub payout_root: String,
+    pub payout_count: u64,
+    pub closed_at: String,
+}
+
+#[derive(Debug, Clone)]
+struct FrozenAllocation {
+    worker_id: String,
+    amount_qu: u128,
+}
+
+#[derive(Debug, Clone)]
+struct SettlementBundle {
+    report: SettlementReport,
+    allocations: Vec<FrozenAllocation>,
+    canonical: Vec<u8>,
+    report_sha256: String,
+    closed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PayoutProofSibling {
+    pub hash: String,
+    pub position: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PayoutProof {
+    pub epoch: i64,
+    pub worker_id: String,
+    pub amount_qu: String,
+    pub leaf_hash: String,
+    pub index: u64,
+    pub siblings: Vec<PayoutProofSibling>,
+    pub payout_root: String,
+}
+
+/// Sort object keys recursively so the same artifact serializes identically
+/// regardless of struct field order or map insertion order.
+fn canonicalize_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut output = Map::new();
+            for key in keys {
+                output.insert(key.clone(), canonicalize_value(&map[key]));
+            }
+            Value::Object(output)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn canonical_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, CloseError> {
+    let value = serde_json::to_value(value)
+        .map_err(|error| CloseError::Internal(format!("canonical_json: {error}")))?;
+    serde_json::to_vec(&canonicalize_value(&value))
+        .map_err(|error| CloseError::Internal(format!("canonical_json_encode: {error}")))
+}
+
+fn domain_hash(domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finalize().into()
+}
+
+fn settlement_leaf(worker_id: &str, amount_qu: u128) -> Result<[u8; 32], CloseError> {
+    let leaf = json!({
+        "amount_qu": amount_qu.to_string(),
+        "worker_id": worker_id,
+    });
+    let bytes = canonical_json_bytes(&leaf)?;
+    Ok(domain_hash(SETTLEMENT_LEAF_DOMAIN, &[&bytes]))
+}
+
+fn merkle_layers(leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
+    let mut levels = vec![leaves.to_vec()];
+    while levels.last().is_some_and(|level| level.len() > 1) {
+        let level = levels.last().expect("level exists");
+        let mut next = Vec::with_capacity(level.len().div_ceil(2));
+        let mut index = 0;
+        while index + 1 < level.len() {
+            next.push(domain_hash(
+                SETTLEMENT_NODE_DOMAIN,
+                &[&level[index], &level[index + 1]],
+            ));
+            index += 2;
+        }
+        if index < level.len() {
+            next.push(level[index]);
+        }
+        levels.push(next);
+    }
+    levels
+}
+
+fn merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
+    if leaves.is_empty() {
+        return domain_hash(SETTLEMENT_ROOT_DOMAIN, &[]);
+    }
+    merkle_layers(leaves)
+        .last()
+        .and_then(|level| level.first())
+        .copied()
+        .unwrap_or_else(|| domain_hash(SETTLEMENT_ROOT_DOMAIN, &[]))
+}
+
+fn merkle_siblings(levels: &[Vec<[u8; 32]>], mut index: usize) -> Vec<PayoutProofSibling> {
+    let mut siblings = Vec::new();
+    for level in levels.iter().take(levels.len().saturating_sub(1)) {
+        if index % 2 == 1 {
+            siblings.push(PayoutProofSibling {
+                hash: hex(&level[index - 1]),
+                position: "left".to_owned(),
+            });
+        } else if index + 1 < level.len() {
+            siblings.push(PayoutProofSibling {
+                hash: hex(&level[index + 1]),
+                position: "right".to_owned(),
+            });
+        }
+        index /= 2;
+    }
+    siblings
+}
+
+#[cfg(test)]
+fn verify_merkle_path(
+    leaf: [u8; 32],
+    _index: u64,
+    siblings: &[PayoutProofSibling],
+    root: [u8; 32],
+) -> bool {
+    let mut hash = leaf;
+    for sibling in siblings {
+        let Some(bytes) = parse_hex_bytes(&sibling.hash) else {
+            return false;
+        };
+        let Ok(sibling_hash): Result<[u8; 32], _> = bytes.try_into() else {
+            return false;
+        };
+        hash = match sibling_position(&sibling.position) {
+            Some(true) => domain_hash(SETTLEMENT_NODE_DOMAIN, &[&sibling_hash, &hash]),
+            Some(false) => domain_hash(SETTLEMENT_NODE_DOMAIN, &[&hash, &sibling_hash]),
+            None => return false,
+        };
+    }
+    hash == root
+}
+
+#[cfg(test)]
+fn sibling_position(position: &str) -> Option<bool> {
+    match position {
+        "left" => Some(true),
+        "right" => Some(false),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_settlement_bundle(
+    epoch: i64,
+    snapshot_sha256: &str,
+    gross_qu: &str,
+    provider_fee_qu: &str,
+    pool_fee_qu: &str,
+    distributable_qu: &str,
+    reserve_qu: &str,
+    total_weight: &str,
+    allocations: &[WorkerAllocation],
+    closed_at: DateTime<Utc>,
+) -> Result<SettlementBundle, CloseError> {
+    let frozen: Vec<FrozenAllocation> = allocations
+        .iter()
+        .filter_map(|allocation| {
+            let amount = parse_u128_numeric(&allocation.amount_qu)?;
+            (amount > 0).then(|| FrozenAllocation {
+                worker_id: allocation.worker_id.clone(),
+                amount_qu: amount,
+            })
+        })
+        .collect();
+    let mut leaves = Vec::with_capacity(frozen.len());
+    for allocation in &frozen {
+        leaves.push(settlement_leaf(
+            &allocation.worker_id,
+            allocation.amount_qu,
+        )?);
+    }
+    let report = SettlementReport {
+        epoch,
+        snapshot_sha256: snapshot_sha256.to_owned(),
+        gross_qu: gross_qu.to_owned(),
+        provider_fee_qu: provider_fee_qu.to_owned(),
+        pool_fee_qu: pool_fee_qu.to_owned(),
+        distributable_qu: distributable_qu.to_owned(),
+        reserve_qu: reserve_qu.to_owned(),
+        total_weight: total_weight.to_owned(),
+        payout_root: hex(&merkle_root(&leaves)),
+        payout_count: u64::try_from(frozen.len()).unwrap_or(u64::MAX),
+        closed_at: closed_at.to_rfc3339_opts(SecondsFormat::Micros, true),
+    };
+    let canonical = canonical_json_bytes(&report)?;
+    let report_sha256 = sha256_hex(&canonical);
+    Ok(SettlementBundle {
+        report,
+        allocations: frozen,
+        canonical,
+        report_sha256,
+        closed_at,
+    })
+}
+
+async fn ensure_settlement_report(
+    tx: &mut Transaction<'_, Postgres>,
+    bundle: &SettlementBundle,
+    signer: Option<&SettlementSigner>,
+) -> Result<(), CloseError> {
+    let (signature, key_id, status, signed_at) = match signer {
+        Some(signer) => (
+            Some(signer.sign_bytes(&bundle.canonical)),
+            Some(signer.key_id().to_owned()),
+            "signed",
+            Some(Utc::now()),
+        ),
+        None => (None, None, "disabled", None),
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO settlement_reports (
+            epoch, snapshot_sha256, canonical_bytes, report_sha256,
+            payout_root, payout_count, closed_at,
+            signature, signer_key_id, signature_status, signed_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+         ON CONFLICT (epoch) DO NOTHING",
+    )
+    .bind(bundle.report.epoch)
+    .bind(&bundle.report.snapshot_sha256)
+    .bind(String::from_utf8_lossy(&bundle.canonical).to_string())
+    .bind(&bundle.report_sha256)
+    .bind(&bundle.report.payout_root)
+    .bind(i64::try_from(bundle.report.payout_count).unwrap_or(i64::MAX))
+    .bind(bundle.closed_at)
+    .bind(&signature)
+    .bind(&key_id)
+    .bind(status)
+    .bind(signed_at)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected();
+
+    if inserted == 0 {
+        let row = sqlx::query(
+            "SELECT report_sha256, signature_status
+               FROM settlement_reports WHERE epoch = $1",
+        )
+        .bind(bundle.report.epoch)
+        .fetch_one(&mut **tx)
+        .await?;
+        let stored_sha: String = row.try_get("report_sha256")?;
+        let stored_status: String = row.try_get("signature_status")?;
+        if stored_sha != bundle.report_sha256 {
+            return Err(CloseError::Internal(
+                "settlement_report_mismatch".to_owned(),
+            ));
+        }
+        // Backfill a missing signature only; an existing signature is frozen.
+        if stored_status == "disabled" {
+            if let Some(signer) = signer {
+                sqlx::query(
+                    "UPDATE settlement_reports
+                        SET signature = $2,
+                            signer_key_id = $3,
+                            signature_status = 'signed',
+                            signed_at = now()
+                      WHERE epoch = $1 AND signature_status = 'disabled'",
+                )
+                .bind(bundle.report.epoch)
+                .bind(signer.sign_bytes(&bundle.canonical))
+                .bind(signer.key_id())
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+    }
+
+    for (index, allocation) in bundle.allocations.iter().enumerate() {
+        let leaf = settlement_leaf(&allocation.worker_id, allocation.amount_qu)?;
+        sqlx::query(
+            "INSERT INTO settlement_report_allocations (
+                epoch, leaf_index, worker_id, amount_qu, leaf_hash
+             ) VALUES ($1,$2,$3,$4::numeric,$5)
+             ON CONFLICT (epoch, leaf_index) DO NOTHING",
+        )
+        .bind(bundle.report.epoch)
+        .bind(i64::try_from(index).unwrap_or(i64::MAX))
+        .bind(&allocation.worker_id)
+        .bind(allocation.amount_qu.to_string())
+        .bind(hex(&leaf))
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn reserve_balance_before(
+    tx: &mut Transaction<'_, Postgres>,
+    epoch: i64,
+) -> Result<i128, CloseError> {
+    let sum: String = sqlx::query_scalar(
+        "SELECT COALESCE(sum(p.amount), 0)::text
+           FROM ledger_postings p
+           JOIN ledger_transactions t ON t.id = p.transaction_id
+          WHERE p.account = $1 AND t.epoch < $2",
+    )
+    .bind(E_POOL_RESERVE)
+    .bind(epoch)
+    .fetch_one(&mut **tx)
+    .await?;
+    let sum = parse_i128_numeric(&sum)
+        .ok_or_else(|| CloseError::Internal("reserve_balance_not_integer".to_owned()))?;
+    Ok(-sum)
+}
+
+async fn reserve_movement(
+    tx: &mut Transaction<'_, Postgres>,
+    epoch: i64,
+    kind: &str,
+) -> Result<i128, CloseError> {
+    let sum: String = sqlx::query_scalar(
+        "SELECT COALESCE(sum(p.amount), 0)::text
+           FROM ledger_postings p
+           JOIN ledger_transactions t ON t.id = p.transaction_id
+          WHERE p.account = $1 AND t.epoch = $2 AND t.kind = $3",
+    )
+    .bind(E_POOL_RESERVE)
+    .bind(epoch)
+    .bind(kind)
+    .fetch_one(&mut **tx)
+    .await?;
+    parse_i128_numeric(&sum)
+        .ok_or_else(|| CloseError::Internal("reserve_movement_not_integer".to_owned()))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -785,6 +1450,20 @@ pub async fn close_epoch(
     dry_run: bool,
     policy: &ClosePolicy,
 ) -> Result<CloseReport, CloseError> {
+    let signer = SettlementSigner::from_env();
+    close_epoch_with_signer(pool, epoch, dry_run, policy, signer.as_ref()).await
+}
+
+/// Close one epoch with an explicit settlement signer. Passing `None` writes
+/// an unsigned report (`signature_status = disabled`); the close still
+/// succeeds. The HTTP layer passes the signer loaded from the service env.
+pub async fn close_epoch_with_signer(
+    pool: &PgPool,
+    epoch: i64,
+    dry_run: bool,
+    policy: &ClosePolicy,
+    settlement_signer: Option<&SettlementSigner>,
+) -> Result<CloseReport, CloseError> {
     if epoch <= 0 {
         return Err(CloseError::InvalidRequest("invalid_epoch"));
     }
@@ -905,6 +1584,22 @@ pub async fn close_epoch(
         total_weight,
     )?;
 
+    // Reserve is pool equity: opening balance from prior closed postings, any
+    // explicit topup/draw recorded this epoch, plus this epoch's dust. The
+    // shadow slice never draws, so closing can only grow.
+    let reserve_opening = reserve_balance_before(&mut tx, epoch).await?;
+    let reserve_topup = (-reserve_movement(&mut tx, epoch, "reserve_topup").await?).max(0);
+    let reserve_used = reserve_movement(&mut tx, epoch, "reserve_draw")
+        .await?
+        .max(0);
+    let reserve_closing = reserve_opening
+        .saturating_add(reserve_topup)
+        .saturating_sub(reserve_used)
+        .saturating_add(to_i128(dust)?);
+    if reserve_closing < 0 {
+        return Err(CloseError::Internal("reserve_balance_negative".to_owned()));
+    }
+
     let reward_per_attempt = divide_floor(distributable, attempts.max(0) as u128);
     let reward_per_accepted = divide_floor(distributable, accepted.max(0) as u128);
     let cost_per_accepted = divide_floor(operations_fee, accepted.max(0) as u128);
@@ -955,6 +1650,10 @@ pub async fn close_epoch(
         operations_fee_ppm: u64::try_from(operations_fee_ppm).unwrap_or(u64::MAX),
         distributable_qu: distributable.to_string(),
         reserve_dust_qu: dust.to_string(),
+        reserve_opening_qu: reserve_opening.to_string(),
+        reserve_topup_qu: reserve_topup.to_string(),
+        reserve_used_qu: reserve_used.to_string(),
+        reserve_closing_qu: reserve_closing.to_string(),
         total_weight: micros_to_decimal(u64::try_from(total_weight).unwrap_or(u64::MAX)),
         eligible_candidates: evidence.len(),
         excluded_candidates,
@@ -1008,13 +1707,30 @@ pub async fn close_epoch(
                     .bind(epoch)
                     .fetch_one(&mut *tx)
                     .await?;
-            tx.rollback().await?;
             if same {
+                let closed_at = cycle.closed_at.ok_or_else(|| {
+                    CloseError::Internal("closed_cycle_missing_closed_at".to_owned())
+                })?;
+                let bundle = build_settlement_bundle(
+                    epoch,
+                    &snapshot_sha256,
+                    &report.gross_qu,
+                    &report.provider_fee_qu,
+                    &report.pool_fee_qu,
+                    &report.distributable_qu,
+                    &report.reserve_dust_qu,
+                    &report.total_weight,
+                    &report.workers,
+                    closed_at,
+                )?;
+                ensure_settlement_report(&mut tx, &bundle, settlement_signer).await?;
+                tx.commit().await?;
                 let mut report = report;
                 report.status = "idempotent".to_owned();
                 report.ledger_transactions = usize::try_from(existing_transactions).unwrap_or(0);
                 return Ok(report);
             }
+            tx.rollback().await?;
             return Err(CloseError::ClosedSnapshotMismatch);
         }
     }
@@ -1211,6 +1927,25 @@ pub async fn close_epoch(
     }
 
     verify_ledger_invariants(&mut tx, epoch, to_i128(allocated)?).await?;
+
+    let closed_at: DateTime<Utc> =
+        sqlx::query_scalar("SELECT closed_at FROM epoch_cycles WHERE epoch = $1")
+            .bind(epoch)
+            .fetch_one(&mut *tx)
+            .await?;
+    let bundle = build_settlement_bundle(
+        epoch,
+        &snapshot_sha256,
+        &report.gross_qu,
+        &report.provider_fee_qu,
+        &report.pool_fee_qu,
+        &report.distributable_qu,
+        &report.reserve_dust_qu,
+        &report.total_weight,
+        &report.workers,
+        closed_at,
+    )?;
+    ensure_settlement_report(&mut tx, &bundle, settlement_signer).await?;
     tx.commit().await?;
 
     let mut report = report;
@@ -2343,6 +3078,113 @@ mod tests {
         assert_eq!(parse_weight_text("0"), Some(0));
     }
 
+    #[test]
+    fn canonical_json_is_key_order_independent() {
+        let left = json!({
+            "b": 1,
+            "a": {"d": 2, "c": [1, 2]},
+        });
+        let right = json!({
+            "a": {"c": [1, 2], "d": 2},
+            "b": 1,
+        });
+        let left = canonical_json_bytes(&left).unwrap();
+        let right = canonical_json_bytes(&right).unwrap();
+        assert_eq!(left, right);
+        assert_eq!(
+            String::from_utf8(left).unwrap(),
+            r#"{"a":{"c":[1,2],"d":2},"b":1}"#
+        );
+    }
+
+    #[test]
+    fn settlement_report_has_the_frozen_field_set() {
+        let allocations = vec![
+            WorkerAllocation {
+                worker_id: "worker-a".to_owned(),
+                weight: "1.000000".to_owned(),
+                amount_qu: "10".to_owned(),
+            },
+            WorkerAllocation {
+                worker_id: "worker-b".to_owned(),
+                weight: "1.000000".to_owned(),
+                amount_qu: "0".to_owned(),
+            },
+        ];
+        let bundle = build_settlement_bundle(
+            242,
+            "snapshot",
+            "100",
+            "6",
+            "1",
+            "93",
+            "0",
+            "2.000000",
+            &allocations,
+            DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        )
+        .unwrap();
+        let report: Value = serde_json::from_slice(&bundle.canonical).unwrap();
+        let keys: Vec<&String> = report.as_object().unwrap().keys().collect();
+        assert_eq!(
+            keys,
+            vec![
+                "closed_at",
+                "distributable_qu",
+                "epoch",
+                "gross_qu",
+                "payout_count",
+                "payout_root",
+                "pool_fee_qu",
+                "provider_fee_qu",
+                "reserve_qu",
+                "snapshot_sha256",
+                "total_weight",
+            ]
+        );
+        // Zero allocations are not recipients, so they never enter the root.
+        assert_eq!(bundle.report.payout_count, 1);
+        assert_eq!(bundle.allocations.len(), 1);
+    }
+
+    #[test]
+    fn merkle_proof_verifies_and_rejects_a_tampered_leaf() {
+        let amounts = [("worker-a", 10u128), ("worker-b", 20), ("worker-c", 30)];
+        let leaves: Vec<[u8; 32]> = amounts
+            .iter()
+            .map(|(worker, amount)| settlement_leaf(worker, *amount).unwrap())
+            .collect();
+        let root = merkle_root(&leaves);
+        let levels = merkle_layers(&leaves);
+        for (index, leaf) in leaves.iter().enumerate() {
+            let siblings = merkle_siblings(&levels, index);
+            assert!(verify_merkle_path(*leaf, index as u64, &siblings, root));
+        }
+        let tampered = settlement_leaf("worker-b", 21).unwrap();
+        let siblings = merkle_siblings(&levels, 1);
+        assert!(!verify_merkle_path(tampered, 1, &siblings, root));
+        assert!(!verify_merkle_path(leaves[1], 1, &siblings[1..], root));
+        assert_ne!(
+            merkle_root(&[]),
+            merkle_root(&[settlement_leaf("worker-a", 10).unwrap()])
+        );
+    }
+
+    #[test]
+    fn settlement_signature_is_ed25519_and_tamper_evident() {
+        let signer = SettlementSigner::from_seed("settlement-key-1", [7u8; 32]);
+        let canonical = br#"{"epoch":242}"#;
+        let signature = signer.sign_bytes(canonical);
+        assert!(signer.verify_bytes(canonical, &signature));
+        assert!(!signer.verify_bytes(br#"{"epoch":243}"#, &signature));
+        assert!(!signer.verify_bytes(canonical, "not-hex"));
+        assert_eq!(signer.key_id(), "settlement-key-1");
+
+        let other = SettlementSigner::from_seed("settlement-key-2", [9u8; 32]);
+        assert!(!other.verify_bytes(canonical, &signature));
+        assert_ne!(signer.public_key_hex(), other.public_key_hex());
+    }
+
     fn test_row(
         candidate_id: &str,
         depth: i64,
@@ -2388,7 +3230,7 @@ mod db_tests {
         http::{Request, StatusCode},
     };
     use http_body_util::BodyExt;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use sqlx::postgres::PgPoolOptions;
     use tower::ServiceExt;
 
@@ -2437,6 +3279,7 @@ mod db_tests {
             include_str!("../../../migrations/0005_accounting.sql"),
             include_str!("../../../migrations/0012_accounting_metrics.sql"),
             include_str!("../../../migrations/0015_pps_shadow.sql"),
+            include_str!("../../../migrations/0016_settlement_reports.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.ok()?;
         }
@@ -2628,6 +3471,10 @@ mod db_tests {
         assert_eq!(first.reward_per_accepted_qu, "69600000");
         assert_eq!(first.cost_per_accepted_qu, "5400000");
         assert_eq!(first.accepted_per_attempt_ppm, 2_000_000);
+        assert_eq!(first.reserve_opening_qu, "0");
+        assert_eq!(first.reserve_topup_qu, "0");
+        assert_eq!(first.reserve_used_qu, "0");
+        assert_eq!(first.reserve_closing_qu, first.reserve_dust_qu);
         assert_eq!(first.pps_shadow_rate_ppm, 0);
         assert!(first.pps_shadow_target_qu.is_empty());
         assert_eq!(first.pps_shadow_target_total_qu, "0");
@@ -2767,6 +3614,234 @@ mod db_tests {
             parse_i128_numeric(&reserve),
             Some(-i128::try_from(dust).unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn shadow_pps_sufficient_target_has_no_shortfall() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch(&pool, "1.2").await;
+        seed_revenue(&pool, "150000000").await;
+        let seed = seed(&pool).await;
+        seed_candidate(&pool, &seed, "c1", "accepted", true, "scored", true, 1).await;
+        seed_candidate(&pool, &seed, "c2", "accepted", true, "scored", true, 2).await;
+
+        // 1 QU per weight unit promises 2 QU against a 139.2M QU PPLNS share.
+        let report = close_epoch(&pool, EPOCH, false, &shadow_policy(1_000_000))
+            .await
+            .unwrap();
+        assert_eq!(report.pps_shadow_rate_ppm, 1_000_000);
+        assert_eq!(report.pps_shadow_target_total_qu, "2");
+        assert_eq!(report.pps_shadow_shortfall_total_qu, "0");
+        assert_eq!(report.pps_shadow_epochs_observed, 1);
+        assert_eq!(report.reserve_opening_qu, "0");
+        assert_eq!(report.reserve_topup_qu, "0");
+        assert_eq!(report.reserve_used_qu, "0");
+        assert_eq!(report.reserve_closing_qu, report.reserve_dust_qu);
+        let stored_rate: Option<i64> =
+            sqlx::query_scalar("SELECT pps_shadow_rate_ppm FROM epoch_cycles WHERE epoch = $1")
+                .bind(EPOCH)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_rate, Some(1_000_000));
+    }
+
+    #[tokio::test]
+    async fn settlement_report_is_signed_idempotent_and_rotation_safe() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch(&pool, "1.2").await;
+        seed_revenue(&pool, "150000000").await;
+        let seed = seed(&pool).await;
+        seed_candidate(&pool, &seed, "c1", "accepted", true, "scored", true, 1).await;
+        seed_candidate(&pool, &seed, "c2", "accepted", true, "scored", true, 2).await;
+
+        let key_one = SettlementSigner::from_seed("settlement-key-1", [1u8; 32]);
+        let key_two = SettlementSigner::from_seed("settlement-key-2", [2u8; 32]);
+        let first = close_epoch_with_signer(&pool, EPOCH, false, &policy(), Some(&key_one))
+            .await
+            .unwrap();
+        assert_eq!(first.status, "closed");
+
+        let row = sqlx::query(
+            "SELECT canonical_bytes, report_sha256, signature, signer_key_id,
+                    signature_status, signed_at
+               FROM settlement_reports WHERE epoch = $1",
+        )
+        .bind(EPOCH)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let canonical: String = row.get("canonical_bytes");
+        let report_sha256: String = row.get("report_sha256");
+        let signature: String = row.get("signature");
+        assert_eq!(row.get::<String, _>("signer_key_id"), "settlement-key-1");
+        assert_eq!(row.get::<String, _>("signature_status"), "signed");
+        assert_eq!(sha256_hex(canonical.as_bytes()), report_sha256);
+        assert!(key_one.verify_bytes(canonical.as_bytes(), &signature));
+        assert!(!key_two.verify_bytes(canonical.as_bytes(), &signature));
+        let signed_at: DateTime<Utc> = row.get("signed_at");
+
+        let parsed: Value = serde_json::from_str(&canonical).unwrap();
+        assert_eq!(parsed["epoch"], EPOCH);
+        assert_eq!(parsed["payout_count"], 1);
+        assert_eq!(parsed["payout_root"].as_str().unwrap().len(), 64);
+        assert_eq!(parsed["closed_at"].as_str().unwrap().len(), 27);
+
+        // A re-close with a rotated key is idempotent: the frozen report and
+        // its original signature are not replaced.
+        let second = close_epoch_with_signer(&pool, EPOCH, false, &policy(), Some(&key_two))
+            .await
+            .unwrap();
+        assert_eq!(second.status, "idempotent");
+        let again = sqlx::query(
+            "SELECT canonical_bytes, signature, signer_key_id, signed_at
+               FROM settlement_reports WHERE epoch = $1",
+        )
+        .bind(EPOCH)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(again.get::<String, _>("canonical_bytes"), canonical);
+        assert_eq!(again.get::<String, _>("signature"), signature);
+        assert_eq!(again.get::<String, _>("signer_key_id"), "settlement-key-1");
+        assert_eq!(again.get::<DateTime<Utc>, _>("signed_at"), signed_at);
+
+        // The report body is immutable even through direct SQL.
+        let tamper =
+            sqlx::query("UPDATE settlement_reports SET canonical_bytes = '{}' WHERE epoch = $1")
+                .bind(EPOCH)
+                .execute(&pool)
+                .await;
+        assert!(tamper.is_err());
+    }
+
+    #[tokio::test]
+    async fn unsigned_settlement_can_be_backfilled() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch(&pool, "1.2").await;
+        seed_revenue(&pool, "150000000").await;
+        let seed = seed(&pool).await;
+        seed_candidate(&pool, &seed, "c1", "accepted", true, "scored", true, 1).await;
+
+        let first = close_epoch_with_signer(&pool, EPOCH, false, &policy(), None)
+            .await
+            .unwrap();
+        assert_eq!(first.status, "closed");
+        let row = sqlx::query(
+            "SELECT canonical_bytes, signature, signer_key_id, signature_status
+               FROM settlement_reports WHERE epoch = $1",
+        )
+        .bind(EPOCH)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let canonical: String = row.get("canonical_bytes");
+        assert_eq!(row.get::<String, _>("signature_status"), "disabled");
+        assert!(row.get::<Option<String>, _>("signature").is_none());
+        assert!(row.get::<Option<String>, _>("signer_key_id").is_none());
+
+        let key = SettlementSigner::from_seed("backfill-key", [3u8; 32]);
+        let second = close_epoch_with_signer(&pool, EPOCH, false, &policy(), Some(&key))
+            .await
+            .unwrap();
+        assert_eq!(second.status, "idempotent");
+        let backfilled = sqlx::query(
+            "SELECT canonical_bytes, signature, signer_key_id, signature_status
+               FROM settlement_reports WHERE epoch = $1",
+        )
+        .bind(EPOCH)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(backfilled.get::<String, _>("canonical_bytes"), canonical);
+        assert_eq!(backfilled.get::<String, _>("signature_status"), "signed");
+        assert_eq!(backfilled.get::<String, _>("signer_key_id"), "backfill-key");
+        let signature: String = backfilled.get("signature");
+        assert!(key.verify_bytes(canonical.as_bytes(), &signature));
+    }
+
+    #[tokio::test]
+    async fn public_settlement_endpoints_serve_stored_root_and_proof() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch(&pool, "1.2").await;
+        seed_revenue(&pool, "150000000").await;
+        let seed = seed(&pool).await;
+        seed_candidate(&pool, &seed, "c1", "accepted", true, "scored", true, 1).await;
+        seed_candidate(&pool, &seed, "c2", "accepted", true, "scored", true, 2).await;
+        let key = SettlementSigner::from_seed("public-test-key", [4u8; 32]);
+        let close = close_epoch_with_signer(&pool, EPOCH, false, &policy(), Some(&key))
+            .await
+            .unwrap();
+
+        let app = app(Arc::new(Service::new(Some(pool.clone()), None)));
+        let request = Request::builder()
+            .uri(format!("/v1/settlement/epochs/{EPOCH}/report"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("cache-control")
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let report_body: Value = serde_json::from_slice(&body).unwrap();
+        let canonical = report_body["canonical_json"].as_str().unwrap();
+        assert_eq!(
+            report_body["report_sha256"].as_str().unwrap(),
+            sha256_hex(canonical.as_bytes())
+        );
+        let signature = report_body["signature"].as_str().unwrap();
+        assert!(key.verify_bytes(canonical.as_bytes(), signature));
+
+        let request = Request::builder()
+            .uri(format!(
+                "/v1/settlement/epochs/{EPOCH}/payout-proof/worker-1"
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let proof: PayoutProof = serde_json::from_slice(&body).unwrap();
+        assert_eq!(proof.epoch, EPOCH);
+        assert_eq!(proof.amount_qu, close.workers[0].amount_qu);
+        let amount = parse_u128_numeric(&proof.amount_qu).unwrap();
+        let leaf = settlement_leaf(&proof.worker_id, amount).unwrap();
+        let root: [u8; 32] = parse_hex_bytes(&proof.payout_root)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(verify_merkle_path(leaf, proof.index, &proof.siblings, root));
+        assert_eq!(
+            proof.payout_root,
+            report_body["payout_root"].as_str().unwrap()
+        );
+        assert_eq!(proof.leaf_hash, hex(&leaf));
+
+        let request = Request::builder()
+            .uri(format!(
+                "/v1/settlement/epochs/{EPOCH}/payout-proof/unknown-worker"
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
