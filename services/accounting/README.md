@@ -60,10 +60,33 @@ records the flags.
 | `PPLNS_GAMMA` | `2` | Final-best coefficient |
 | `PPLNS_DELTA` | `0` | Reserved prediction coefficient |
 | `PPLNS_ETA` | `0` | Reserved qualification coefficient |
+| `SHARE_MODEL` | `pplns` | Only `pplns` is accepted; anything else fails the close closed |
+| `PPS_RATE_PPM` | `0` | Shadow PPS rate, ppm of QU per whole weight unit; never paid |
 
 Coefficients are non-negative decimals. Malformed or negative values fall back
 to the documented default. Changing a coefficient changes the snapshot hash, so
 re-closing a closed epoch fails closed instead of repricing it.
+
+## Shadow PPS
+
+PPLNS remains the only payout model. When `PPS_RATE_PPM` is non-zero the close
+also computes, but never posts or pays:
+
+```
+pps_target_w      = floor(PPS_RATE_PPM * W_w_micros / (1e6 * 1e6))
+pps_target_total  = sum_w pps_target_w
+pps_shortfall_w   = max(0, pps_target_w - PPLNS_w)
+pps_shortfall     = sum_w pps_shortfall_w
+```
+
+A worker surplus never offsets another worker's shortfall, and no reserve draw,
+ledger posting, or liability change is produced. The report adds
+`pps_shadow_rate_ppm`, `pps_shadow_target_qu` (per worker),
+`pps_shadow_target_total_qu`, `pps_shadow_shortfall_total_qu`, and
+`pps_shadow_epochs_observed` (closed epochs at the same rate, including this
+one). At the default rate these fields are omitted, so a zero-rate PPLNS close
+is unchanged. A rate change after a close fails with
+`epoch_closed_snapshot_mismatch`.
 
 ## Metrics
 

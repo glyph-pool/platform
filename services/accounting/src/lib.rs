@@ -116,12 +116,29 @@ impl WeightPolicy {
 }
 
 /// Inputs to a close beyond the candidate evidence.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ClosePolicy {
     /// Pool fee in parts per million. Used only when `epochs.pool_fee_percent`
     /// is absent. Example: 1.2% = 12_000.
     pub pool_fee_ppm: Option<u128>,
     pub weights: WeightPolicy,
+    /// Share model. Only `pplns` is accepted; PPS is shadow-only in this
+    /// slice and never pays. Anything else fails the close closed.
+    pub share_model: String,
+    /// Shadow PPS rate in parts per million of QU per whole weight unit. The
+    /// close computes targets from it but never posts or pays them.
+    pub pps_rate_ppm: u64,
+}
+
+impl Default for ClosePolicy {
+    fn default() -> Self {
+        Self {
+            pool_fee_ppm: None,
+            weights: WeightPolicy::default(),
+            share_model: "pplns".to_owned(),
+            pps_rate_ppm: 0,
+        }
+    }
 }
 
 impl ClosePolicy {
@@ -140,7 +157,19 @@ impl ClosePolicy {
                 delta_micros: WeightPolicy::knob("PPLNS_DELTA", DEFAULT_DELTA_MICROS),
                 eta_micros: WeightPolicy::knob("PPLNS_ETA", DEFAULT_ETA_MICROS),
             },
+            share_model: env_text("SHARE_MODEL").unwrap_or_else(|| "pplns".to_owned()),
+            pps_rate_ppm: env_text("PPS_RATE_PPM")
+                .and_then(|text| text.parse::<u64>().ok())
+                .unwrap_or(0),
         }
+    }
+
+    /// Validate the share-model policy and return the shadow PPS rate.
+    fn shadow_rate_ppm(&self) -> Result<u64, CloseError> {
+        if !self.share_model.trim().eq_ignore_ascii_case("pplns") {
+            return Err(CloseError::PolicyMissing("share_model_unsupported"));
+        }
+        Ok(self.pps_rate_ppm)
     }
 }
 
@@ -487,6 +516,80 @@ pub struct CloseReport {
     pub accepted_per_attempt_ppm: u64,
     pub workers: Vec<WorkerAllocation>,
     pub ledger_transactions: usize,
+    /// Shadow PPS target per worker. Empty when the shadow rate is zero.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pps_shadow_target_qu: BTreeMap<String, String>,
+    /// Shadow PPS rate in ppm of QU per whole weight unit. Never paid.
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub pps_shadow_rate_ppm: u64,
+    #[serde(skip_serializing_if = "is_zero_string")]
+    pub pps_shadow_target_total_qu: String,
+    #[serde(skip_serializing_if = "is_zero_string")]
+    pub pps_shadow_shortfall_total_qu: String,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub pps_shadow_epochs_observed: u64,
+}
+
+/// Computed shadow PPS targets. These are diagnostics only: nothing in this
+/// struct reaches the ledger, the reserve, or a payout.
+#[derive(Debug, Clone, Default)]
+struct ShadowPps {
+    rate_ppm: u64,
+    target_by_worker: BTreeMap<String, String>,
+    target_total_qu: u128,
+    shortfall_total_qu: u128,
+}
+
+impl ShadowPps {
+    /// `target_w = floor(rate_ppm * weight_micros / (WEIGHT_SCALE * PPM))`.
+    /// The shortfall is the per-worker excess over the current PPLNS
+    /// allocation, floored at zero; a surplus never reduces a PPLNS share.
+    fn compute(
+        worker_weights: &BTreeMap<String, u128>,
+        allocations: &[WorkerAllocation],
+        rate_ppm: u64,
+    ) -> Self {
+        let mut shadow = Self {
+            rate_ppm,
+            ..Self::default()
+        };
+        if rate_ppm == 0 {
+            return shadow;
+        }
+        let divisor = u128::from(WEIGHT_SCALE).saturating_mul(PPM);
+        for (worker_id, weight) in worker_weights {
+            let target = weight
+                .saturating_mul(u128::from(rate_ppm))
+                .checked_div(divisor)
+                .unwrap_or(0);
+            shadow.target_total_qu = shadow.target_total_qu.saturating_add(target);
+            shadow
+                .target_by_worker
+                .insert(worker_id.clone(), target.to_string());
+        }
+        for allocation in allocations {
+            let amount = parse_u128_numeric(&allocation.amount_qu).unwrap_or(0);
+            let target = shadow
+                .target_by_worker
+                .get(&allocation.worker_id)
+                .and_then(|target| target.parse::<u128>().ok())
+                .unwrap_or(0);
+            if target > amount {
+                shadow.shortfall_total_qu = shadow
+                    .shortfall_total_qu
+                    .saturating_add(target.saturating_sub(amount));
+            }
+        }
+        shadow
+    }
+
+    fn persisted_rate_ppm(&self) -> Option<i64> {
+        if self.rate_ppm == 0 {
+            None
+        } else {
+            Some(i64::try_from(self.rate_ppm).unwrap_or(i64::MAX))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -509,6 +612,14 @@ pub struct CycleSummary {
     pub reward_per_accepted_qu: String,
     pub cost_per_accepted_qu: String,
     pub accepted_per_attempt_ppm: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pps_shadow_rate_ppm: Option<i64>,
+    #[serde(skip_serializing_if = "is_zero_string")]
+    pub pps_shadow_target_total_qu: String,
+    #[serde(skip_serializing_if = "is_zero_string")]
+    pub pps_shadow_shortfall_total_qu: String,
+    #[serde(skip_serializing_if = "is_zero_i64")]
+    pub pps_shadow_epochs_observed: i64,
     pub closed_at: Option<DateTime<Utc>>,
     pub updated_at: Option<DateTime<Utc>>,
 }
@@ -676,6 +787,7 @@ pub async fn close_epoch(
     if epoch <= 0 {
         return Err(CloseError::InvalidRequest("invalid_epoch"));
     }
+    let shadow_rate_ppm = policy.shadow_rate_ppm()?;
 
     let mut tx = pool.begin().await?;
     // Serialize concurrent closes for the same epoch.
@@ -807,6 +919,29 @@ pub async fn close_epoch(
         0
     };
 
+    let shadow = ShadowPps::compute(&worker_weights, &allocations, shadow_rate_ppm);
+    // Count closed epochs already observed at this same shadow rate, then add
+    // this close. A rate change starts a fresh observation window. A re-close
+    // reuses the frozen count so later epochs cannot make it fail closed.
+    let existing_closed = existing.as_ref().filter(|cycle| cycle.status == "closed");
+    let pps_shadow_epochs_observed = if shadow.rate_ppm == 0 {
+        0u64
+    } else if let Some(cycle) = existing_closed {
+        u64::try_from(cycle.pps_shadow_epochs_observed.max(0)).unwrap_or(0)
+    } else {
+        let prior: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM epoch_cycles
+              WHERE status = 'closed'
+                AND pps_shadow_rate_ppm = $1
+                AND epoch <> $2",
+        )
+        .bind(shadow.persisted_rate_ppm())
+        .bind(epoch)
+        .fetch_one(&mut *tx)
+        .await?;
+        u64::try_from(prior.max(0)).unwrap_or(0).saturating_add(1)
+    };
+
     let report = CloseReport {
         status: "dry_run".to_owned(),
         epoch,
@@ -832,6 +967,11 @@ pub async fn close_epoch(
         accepted_per_attempt_ppm,
         workers: allocations.clone(),
         ledger_transactions: 0,
+        pps_shadow_target_qu: shadow.target_by_worker.clone(),
+        pps_shadow_rate_ppm: shadow.rate_ppm,
+        pps_shadow_target_total_qu: shadow.target_total_qu.to_string(),
+        pps_shadow_shortfall_total_qu: shadow.shortfall_total_qu.to_string(),
+        pps_shadow_epochs_observed,
     };
 
     if let Some(cycle) = existing.as_ref() {
@@ -854,7 +994,14 @@ pub async fn close_epoch(
                 && cycle.accepted_per_attempt_ppm
                     == i64::try_from(accepted_per_attempt_ppm).unwrap_or(i64::MAX)
                 && cycle.provider_fee_ppm == Some(PROVIDER_FEE_PPM as i64)
-                && cycle.pool_fee_ppm == Some(pool_fee_ppm as i64);
+                && cycle.pool_fee_ppm == Some(pool_fee_ppm as i64)
+                && cycle.pps_shadow_rate_ppm == shadow.persisted_rate_ppm()
+                && parse_u128_numeric(&cycle.pps_shadow_target_total_qu)
+                    == Some(shadow.target_total_qu)
+                && parse_u128_numeric(&cycle.pps_shadow_shortfall_total_qu)
+                    == Some(shadow.shortfall_total_qu)
+                && cycle.pps_shadow_epochs_observed
+                    == i64::try_from(pps_shadow_epochs_observed).unwrap_or(i64::MAX);
             let existing_transactions: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM ledger_transactions WHERE epoch = $1")
                     .bind(epoch)
@@ -907,11 +1054,14 @@ pub async fn close_epoch(
             provider_fee_ppm, pool_fee_ppm, reserve_qu, eligible_count, excluded_count,
             attempt_count, accepted_count, improved_count,
             reward_per_attempt_qu, reward_per_accepted_qu, cost_per_accepted_qu,
-            accepted_per_attempt_ppm
+            accepted_per_attempt_ppm, pps_shadow_rate_ppm,
+            pps_shadow_target_total_qu, pps_shadow_shortfall_total_qu,
+            pps_shadow_epochs_observed
          ) VALUES (
             $1, $1, 'closed', $2, $3::numeric, $4::numeric, $5::numeric, $6::numeric,
             $7, $8::numeric, now(), now(), $9, $10, $11::numeric, $12, $13,
-            $14, $15, $16, $17::numeric, $18::numeric, $19::numeric, $20
+            $14, $15, $16, $17::numeric, $18::numeric, $19::numeric, $20,
+            $21, $22::numeric, $23::numeric, $24
          )
          ON CONFLICT (epoch) DO UPDATE SET
             revenue_epoch = EXCLUDED.revenue_epoch,
@@ -936,7 +1086,11 @@ pub async fn close_epoch(
             reward_per_attempt_qu = EXCLUDED.reward_per_attempt_qu,
             reward_per_accepted_qu = EXCLUDED.reward_per_accepted_qu,
             cost_per_accepted_qu = EXCLUDED.cost_per_accepted_qu,
-            accepted_per_attempt_ppm = EXCLUDED.accepted_per_attempt_ppm",
+            accepted_per_attempt_ppm = EXCLUDED.accepted_per_attempt_ppm,
+            pps_shadow_rate_ppm = EXCLUDED.pps_shadow_rate_ppm,
+            pps_shadow_target_total_qu = EXCLUDED.pps_shadow_target_total_qu,
+            pps_shadow_shortfall_total_qu = EXCLUDED.pps_shadow_shortfall_total_qu,
+            pps_shadow_epochs_observed = EXCLUDED.pps_shadow_epochs_observed",
     )
     .bind(epoch)
     .bind(&snapshot_sha256)
@@ -958,6 +1112,10 @@ pub async fn close_epoch(
     .bind(reward_per_accepted.to_string())
     .bind(cost_per_accepted.to_string())
     .bind(i64::try_from(accepted_per_attempt_ppm).unwrap_or(i64::MAX))
+    .bind(shadow.persisted_rate_ppm())
+    .bind(shadow.target_total_qu.to_string())
+    .bind(shadow.shortfall_total_qu.to_string())
+    .bind(i64::try_from(pps_shadow_epochs_observed).unwrap_or(i64::MAX))
     .execute(&mut *tx)
     .await?;
 
@@ -1128,6 +1286,10 @@ struct CycleRow {
     reward_per_accepted_qu: String,
     cost_per_accepted_qu: String,
     accepted_per_attempt_ppm: i64,
+    pps_shadow_rate_ppm: Option<i64>,
+    pps_shadow_target_total_qu: String,
+    pps_shadow_shortfall_total_qu: String,
+    pps_shadow_epochs_observed: i64,
     provider_fee_ppm: Option<i64>,
     pool_fee_ppm: Option<i64>,
     closed_at: Option<DateTime<Utc>>,
@@ -1155,6 +1317,10 @@ impl CycleRow {
             reward_per_accepted_qu: self.reward_per_accepted_qu,
             cost_per_accepted_qu: self.cost_per_accepted_qu,
             accepted_per_attempt_ppm: self.accepted_per_attempt_ppm,
+            pps_shadow_rate_ppm: self.pps_shadow_rate_ppm,
+            pps_shadow_target_total_qu: self.pps_shadow_target_total_qu,
+            pps_shadow_shortfall_total_qu: self.pps_shadow_shortfall_total_qu,
+            pps_shadow_epochs_observed: self.pps_shadow_epochs_observed,
             closed_at: self.closed_at,
             updated_at: self.updated_at,
         }
@@ -1183,6 +1349,10 @@ const CYCLE_COLUMNS: &str = "status,
     reward_per_accepted_qu::text AS reward_per_accepted_qu,
     cost_per_accepted_qu::text AS cost_per_accepted_qu,
     accepted_per_attempt_ppm,
+    pps_shadow_rate_ppm,
+    pps_shadow_target_total_qu::text AS pps_shadow_target_total_qu,
+    pps_shadow_shortfall_total_qu::text AS pps_shadow_shortfall_total_qu,
+    pps_shadow_epochs_observed,
     provider_fee_ppm,
     pool_fee_ppm,
     closed_at,
@@ -1231,6 +1401,10 @@ fn decode_cycle_row(row: sqlx::postgres::PgRow) -> Result<CycleRow, CloseError> 
         reward_per_accepted_qu: row.try_get("reward_per_accepted_qu")?,
         cost_per_accepted_qu: row.try_get("cost_per_accepted_qu")?,
         accepted_per_attempt_ppm: row.try_get("accepted_per_attempt_ppm")?,
+        pps_shadow_rate_ppm: row.try_get("pps_shadow_rate_ppm")?,
+        pps_shadow_target_total_qu: row.try_get("pps_shadow_target_total_qu")?,
+        pps_shadow_shortfall_total_qu: row.try_get("pps_shadow_shortfall_total_qu")?,
+        pps_shadow_epochs_observed: row.try_get("pps_shadow_epochs_observed")?,
         provider_fee_ppm: row.try_get("provider_fee_ppm")?,
         pool_fee_ppm: row.try_get("pool_fee_ppm")?,
         closed_at: row.try_get("closed_at")?,
@@ -1648,6 +1822,18 @@ fn divide_floor(numerator: u128, denominator: u128) -> u128 {
     numerator.checked_div(denominator).unwrap_or(0)
 }
 
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
+}
+
+fn is_zero_string(value: &str) -> bool {
+    value == "0" || value.is_empty()
+}
+
 /// Fail closed when the close arithmetic cannot be represented by the ledger.
 ///
 /// Invariants:
@@ -2052,6 +2238,65 @@ mod tests {
     }
 
     #[test]
+    fn shadow_pps_target_and_shortfall_are_diagnostic() {
+        let mut weights = BTreeMap::new();
+        weights.insert("w1".to_owned(), 2_000_000u128);
+        weights.insert("w2".to_owned(), 1_000_000u128);
+        let allocations = vec![
+            WorkerAllocation {
+                worker_id: "w1".to_owned(),
+                weight: "2.000000".to_owned(),
+                amount_qu: "1".to_owned(),
+            },
+            WorkerAllocation {
+                worker_id: "w2".to_owned(),
+                weight: "1.000000".to_owned(),
+                amount_qu: "5".to_owned(),
+            },
+        ];
+        let shadow = ShadowPps::compute(&weights, &allocations, 1_000_000);
+        assert_eq!(shadow.rate_ppm, 1_000_000);
+        assert_eq!(
+            shadow.target_by_worker.get("w1").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            shadow.target_by_worker.get("w2").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(shadow.target_total_qu, 3);
+        // w1 is short by 1; w2's surplus never offsets another worker.
+        assert_eq!(shadow.shortfall_total_qu, 1);
+        assert_eq!(shadow.persisted_rate_ppm(), Some(1_000_000));
+    }
+
+    #[test]
+    fn zero_shadow_rate_is_inert_and_share_model_is_enforced() {
+        let mut weights = BTreeMap::new();
+        weights.insert("w1".to_owned(), 2_000_000u128);
+        let allocations = vec![WorkerAllocation {
+            worker_id: "w1".to_owned(),
+            weight: "2.000000".to_owned(),
+            amount_qu: "10".to_owned(),
+        }];
+        let shadow = ShadowPps::compute(&weights, &allocations, 0);
+        assert!(shadow.target_by_worker.is_empty());
+        assert_eq!(shadow.target_total_qu, 0);
+        assert_eq!(shadow.shortfall_total_qu, 0);
+        assert_eq!(shadow.persisted_rate_ppm(), None);
+
+        assert_eq!(ClosePolicy::default().shadow_rate_ppm().unwrap(), 0);
+        let unsupported = ClosePolicy {
+            share_model: "pps".to_owned(),
+            ..ClosePolicy::default()
+        };
+        assert_eq!(
+            unsupported.shadow_rate_ppm().unwrap_err().code(),
+            "share_model_unsupported"
+        );
+    }
+
+    #[test]
     fn floors_and_dust() {
         let distributable = 139_200_000u128;
         let weights = [50u128, 30, 20, 10];
@@ -2190,6 +2435,7 @@ mod db_tests {
             include_str!("../../../migrations/0004_control_plane.sql"),
             include_str!("../../../migrations/0005_accounting.sql"),
             include_str!("../../../migrations/0012_accounting_metrics.sql"),
+            include_str!("../../../migrations/0015_pps_shadow.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.ok()?;
         }
@@ -2342,9 +2588,13 @@ mod db_tests {
     }
 
     fn policy() -> ClosePolicy {
+        ClosePolicy::default()
+    }
+
+    fn shadow_policy(rate_ppm: u64) -> ClosePolicy {
         ClosePolicy {
-            pool_fee_ppm: None,
-            weights: WeightPolicy::default(),
+            pps_rate_ppm: rate_ppm,
+            ..ClosePolicy::default()
         }
     }
 
@@ -2377,6 +2627,17 @@ mod db_tests {
         assert_eq!(first.reward_per_accepted_qu, "69600000");
         assert_eq!(first.cost_per_accepted_qu, "5400000");
         assert_eq!(first.accepted_per_attempt_ppm, 2_000_000);
+        assert_eq!(first.pps_shadow_rate_ppm, 0);
+        assert!(first.pps_shadow_target_qu.is_empty());
+        assert_eq!(first.pps_shadow_target_total_qu, "0");
+        assert_eq!(first.pps_shadow_shortfall_total_qu, "0");
+        assert_eq!(first.pps_shadow_epochs_observed, 0);
+        let serialized = serde_json::to_value(&first).unwrap();
+        assert!(serialized.get("pps_shadow_rate_ppm").is_none());
+        assert!(serialized.get("pps_shadow_target_qu").is_none());
+        assert!(serialized.get("pps_shadow_target_total_qu").is_none());
+        assert!(serialized.get("pps_shadow_shortfall_total_qu").is_none());
+        assert!(serialized.get("pps_shadow_epochs_observed").is_none());
         let debug_snapshot = first.snapshot_sha256.clone();
 
         let second = close_epoch(&pool, EPOCH, false, &policy()).await.unwrap();
@@ -2411,6 +2672,125 @@ mod db_tests {
         .await
         .unwrap();
         assert_eq!(balanced, 0);
+    }
+
+    #[tokio::test]
+    async fn shadow_pps_is_measured_without_ledger_or_liability_change() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch(&pool, "1.2").await;
+        seed_revenue(&pool, "150000000").await;
+        let seed = seed(&pool).await;
+        seed_candidate(&pool, &seed, "c1", "accepted", true, "scored", true, 1).await;
+        seed_candidate(&pool, &seed, "c2", "accepted", true, "scored", true, 2).await;
+
+        // 1e14 ppm = 100,000,000 QU per whole weight unit. Two weight units
+        // promise 200,000,000 QU against 139,200,000 distributable.
+        let rate_ppm = 100_000_000_000_000u64;
+        let report = close_epoch(&pool, EPOCH, false, &shadow_policy(rate_ppm))
+            .await
+            .unwrap();
+        assert_eq!(report.status, "closed");
+        assert_eq!(report.pps_shadow_rate_ppm, rate_ppm);
+        assert_eq!(report.pps_shadow_target_total_qu, "200000000");
+        assert_eq!(report.pps_shadow_shortfall_total_qu, "60800000");
+        assert_eq!(report.pps_shadow_epochs_observed, 1);
+        let worker_id = report.workers[0].worker_id.clone();
+        assert_eq!(
+            report
+                .pps_shadow_target_qu
+                .get(&worker_id)
+                .map(String::as_str),
+            Some("200000000")
+        );
+
+        let row = sqlx::query(
+            "SELECT pps_shadow_rate_ppm,
+                    pps_shadow_target_total_qu::text AS target_total,
+                    pps_shadow_shortfall_total_qu::text AS shortfall_total,
+                    pps_shadow_epochs_observed
+               FROM epoch_cycles WHERE epoch = $1",
+        )
+        .bind(EPOCH)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            row.get::<Option<i64>, _>("pps_shadow_rate_ppm"),
+            Some(rate_ppm as i64)
+        );
+        assert_eq!(row.get::<String, _>("target_total"), "200000000");
+        assert_eq!(row.get::<String, _>("shortfall_total"), "60800000");
+        assert_eq!(row.get::<i64, _>("pps_shadow_epochs_observed"), 1);
+
+        // No shadow posting exists and the ledger still carries exactly the
+        // PPLNS liability plus dust.
+        let pps_transactions: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM ledger_transactions
+              WHERE kind ILIKE '%pps%' OR reference ILIKE '%pps%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pps_transactions, 0);
+
+        let allocated: u128 = report
+            .workers
+            .iter()
+            .map(|worker| parse_u128_numeric(&worker.amount_qu).unwrap())
+            .sum();
+        let liability: String = sqlx::query_scalar(
+            "SELECT COALESCE(sum(amount), 0)::text FROM ledger_postings
+              WHERE account LIKE 'L:MINER:UNPAID:%'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            parse_i128_numeric(&liability),
+            Some(-i128::try_from(allocated).unwrap())
+        );
+
+        let reserve: String = sqlx::query_scalar(
+            "SELECT COALESCE(sum(amount), 0)::text FROM ledger_postings
+              WHERE account = $1",
+        )
+        .bind(E_POOL_RESERVE)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let dust = parse_u128_numeric(&report.reserve_dust_qu).unwrap();
+        assert_eq!(
+            parse_i128_numeric(&reserve),
+            Some(-i128::try_from(dust).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_epoch_shadow_rate_change_fails_closed() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        seed_epoch(&pool, "1.2").await;
+        seed_revenue(&pool, "150000000").await;
+        let seed = seed(&pool).await;
+        seed_candidate(&pool, &seed, "c1", "accepted", true, "scored", true, 1).await;
+
+        close_epoch(&pool, EPOCH, false, &policy()).await.unwrap();
+        let error = close_epoch(&pool, EPOCH, false, &shadow_policy(1_000_000))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "epoch_closed_snapshot_mismatch");
+        let rate: Option<i64> =
+            sqlx::query_scalar("SELECT pps_shadow_rate_ppm FROM epoch_cycles WHERE epoch = $1")
+                .bind(EPOCH)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rate, None);
     }
 
     #[tokio::test]
