@@ -1442,7 +1442,11 @@ async fn load_identity(
                     AND p.observed_tick IS NOT NULL
                     AND p.observed_tick >= $2 - $3
                     AND p.observed_tick <= $2
-                ) AS prediction_fresh
+                ) AS prediction_fresh,
+                ll.lease_count,
+                ll.last_lease_at,
+                tn.tree_count,
+                COALESCE(imp.improving, false) AS improving
            FROM pool_assignments a
            JOIN provider_roots r
              ON r.epoch = a.epoch AND r.identity = a.identity
@@ -1460,6 +1464,38 @@ async fn load_identity(
                    AND n.identity = a.identity
                    AND n.score IS NOT NULL
            ) rf ON true
+           LEFT JOIN LATERAL (
+                SELECT count(*) AS lease_count, max(l.created_at) AS last_lease_at
+                  FROM leases l
+                 WHERE l.epoch = a.epoch
+                   AND l.identity = a.identity
+           ) ll ON true
+           LEFT JOIN LATERAL (
+                SELECT count(*) AS tree_count
+                  FROM tree_nodes n
+                 WHERE n.epoch = a.epoch
+                   AND n.identity = a.identity
+           ) tn ON true
+           LEFT JOIN LATERAL (
+                SELECT true AS improving
+                  FROM tree_nodes child
+                  JOIN tree_nodes parent
+                    ON parent.epoch = child.epoch
+                   AND parent.identity = child.identity
+                   AND parent.self_tick = child.parent_tick
+                   AND parent.self_index = child.parent_index
+                 WHERE child.epoch = a.epoch
+                   AND child.identity = a.identity
+                   AND child.score IS NOT NULL
+                   AND child.shift IS NOT NULL
+                   AND parent.score IS NOT NULL
+                   AND parent.shift IS NOT NULL
+                   AND (
+                       child.shift > parent.shift
+                       OR (child.shift = parent.shift AND child.score < parent.score)
+                   )
+                 LIMIT 1
+           ) imp ON true
           WHERE a.epoch = $1
             AND a.live
             AND a.should_mine_for
@@ -1531,6 +1567,13 @@ async fn load_identity(
             .try_get::<Option<String>, _>("balance_text")
             .map_err(db_error)?
             .and_then(|value| value.parse::<i64>().ok());
+        let lease_count: i64 = row.try_get("lease_count").map_err(db_error)?;
+        let last_lease_ms: Option<i64> = row
+            .try_get::<Option<DateTime<Utc>>, _>("last_lease_at")
+            .map_err(db_error)?
+            .map(|at| at.timestamp_millis());
+        let tree_count: i64 = row.try_get("tree_count").map_err(db_error)?;
+        let improving: bool = row.try_get("improving").map_err(db_error)?;
         let focused = focus_identities.contains(identity.as_str());
         lanes.push(SeatCandidate {
             lane: LaneFacts {
@@ -1543,6 +1586,10 @@ async fn load_identity(
                 root_score: row.try_get("root_score").map_err(db_error)?,
                 balance,
                 focus: focused,
+                lease_count,
+                last_lease_ms,
+                tree_count,
+                improving,
             },
             candidate: CandidateFacts {
                 root_available: true,

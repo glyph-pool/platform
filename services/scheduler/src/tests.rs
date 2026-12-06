@@ -578,6 +578,33 @@ async fn seed_attempt_leases(
     .unwrap();
 }
 
+/// Record a finished lease so the seat-fairness signals advance, mirroring the
+/// gateway/worker lifecycle after each pull.
+async fn seed_released_lease(pool: &PgPool, lease_id: &str, identity: &str, round: i64) {
+    sqlx::query(
+        "INSERT INTO workers (worker_id, name, version, token_hash)
+         VALUES ('w_fair', 'worker', '0.1.0', 'hash-fair')
+         ON CONFLICT (worker_id) DO NOTHING",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO leases (
+            lease_id, worker_id, identity, epoch, anchor_tick, nonce_start,
+            nonce_count, task_hash, status, expires_at_tick, created_at
+         ) SELECT $1, w.id, $2, 242, 1000, 0, 16, 'task', 'released', 1,
+                  now() + make_interval(secs => $3)
+             FROM workers w WHERE w.worker_id = 'w_fair'",
+    )
+    .bind(lease_id)
+    .bind(identity)
+    .bind(round)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 async fn seed_expired_lease(
     pool: &PgPool,
     lease_id: &str,
@@ -1901,6 +1928,50 @@ async fn a_busy_focus_identity_does_not_starve_the_next_worker() {
     let (status, body) = grant(&app, Some(TOKEN), "w_four").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["error"], "no_eligible_identity");
+}
+
+#[tokio::test]
+async fn sequential_grants_rotate_across_five_identities() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    for suffix in ["B", "C", "D", "E"] {
+        let identity = suffix.repeat(60);
+        seed_identity(&pool, 242, &identity, true).await;
+        seed_root(&pool, 242, &identity).await;
+    }
+
+    let app = app(pool.clone());
+    let mut granted = Vec::new();
+    for round in 0..10_i64 {
+        let (status, body) = grant(&app, Some(TOKEN), &format!("w_fair_{round}")).await;
+        assert_eq!(status, StatusCode::OK, "grant {round} failed: {body}");
+        let identity = body["lease"]["identity"].as_str().unwrap().to_owned();
+        // Finish the scan and free the identity, as the gateway does after the
+        // lease is persisted and the worker releases it.
+        seed_released_lease(&pool, &format!("l_fair_{round}"), &identity, round).await;
+        sqlx::query("DELETE FROM lease_reservations WHERE epoch = 242 AND identity = $1")
+            .bind(&identity)
+            .execute(&pool)
+            .await
+            .unwrap();
+        granted.push(identity);
+    }
+
+    let first_cycle: std::collections::HashSet<&str> =
+        granted[..5].iter().map(String::as_str).collect();
+    assert_eq!(
+        first_cycle.len(),
+        5,
+        "first five grants repeated a seat: {granted:?}"
+    );
+    assert_eq!(
+        &granted[..5],
+        &granted[5..],
+        "rotation should repeat in least-recently-leased order: {granted:?}"
+    );
 }
 
 fn hex_decode(value: &str) -> Vec<u8> {

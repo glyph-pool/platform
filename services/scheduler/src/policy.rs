@@ -88,6 +88,14 @@ pub struct LaneFacts {
     /// but is not a hard filter: when every focus lane is already leased the
     /// remaining lanes stay eligible instead of returning `no_eligible_identity`.
     pub focus: bool,
+    /// Leases recorded for this identity in the current epoch, any status.
+    pub lease_count: i64,
+    /// Creation time of the newest lease in epoch millis; `None` never leased.
+    pub last_lease_ms: Option<i64>,
+    /// Tree nodes recorded for this identity in the current epoch.
+    pub tree_count: i64,
+    /// The identity has an accepted child that improved on its parent.
+    pub improving: bool,
 }
 
 /// Candidate usability facts. A missing root is a fallback, not a crash: the
@@ -161,8 +169,41 @@ fn root_score_key(score: Option<i64>) -> i64 {
     score.filter(|value| *value >= 0).unwrap_or(i64::MAX)
 }
 
+/// Fairness scope: the focus shortlist when any lane is focused, otherwise
+/// every eligible lane. The minimum lease count anchors the bounded
+/// chain-continuation allowance.
+fn fairness_min_leases(lanes: &[SeatCandidate]) -> i64 {
+    let focus_any = lanes.iter().any(|candidate| candidate.lane.focus);
+    lanes
+        .iter()
+        .filter(|candidate| !focus_any || candidate.lane.focus)
+        .map(|candidate| candidate.lane.lease_count)
+        .min()
+        .unwrap_or(0)
+}
+
+/// Dynamic seat fairness keys, ordered:
+/// 1. identities with zero tree/root attempts,
+/// 2. a started chain that can continue through a fresh parent (bounded to one
+///    lease behind the least-leased focus lane so it cannot starve the pool),
+/// 3. fewest leases in the epoch,
+/// 4. least recently leased.
+fn fairness_key(candidate: &SeatCandidate, min_leases: i64) -> (i64, i64, i64, i64) {
+    let untouched = candidate.lane.tree_count <= 0 && candidate.lane.lease_count <= 0;
+    let chain_continuation = candidate.candidate.parent_available
+        && candidate.lane.improving
+        && candidate.lane.lease_count <= min_leases.saturating_add(1);
+    (
+        if untouched { 0 } else { 1 },
+        if chain_continuation { 0 } else { 1 },
+        candidate.lane.lease_count,
+        candidate.lane.last_lease_ms.unwrap_or(i64::MIN),
+    )
+}
+
 fn bootstrap_order(lanes: &[SeatCandidate]) -> Vec<RankedLane> {
     let cutoff = cutoff_position(lanes);
+    let min_leases = fairness_min_leases(lanes);
     let mut ranked: Vec<(_, RankedLane)> = lanes
         .iter()
         .enumerate()
@@ -189,6 +230,7 @@ fn bootstrap_order(lanes: &[SeatCandidate]) -> Vec<RankedLane> {
                 } else {
                     1
                 },
+                fairness_key(candidate, min_leases),
                 class,
                 if candidate.lane.qualified { 1 } else { 0 },
                 root_score_key(candidate.lane.root_score),
@@ -211,6 +253,7 @@ fn bootstrap_order(lanes: &[SeatCandidate]) -> Vec<RankedLane> {
 }
 
 fn incumbent_order(lanes: &[SeatCandidate]) -> Vec<RankedLane> {
+    let min_leases = fairness_min_leases(lanes);
     let mut ranked: Vec<(_, RankedLane)> = lanes
         .iter()
         .enumerate()
@@ -234,6 +277,7 @@ fn incumbent_order(lanes: &[SeatCandidate]) -> Vec<RankedLane> {
                 } else {
                     1
                 },
+                fairness_key(candidate, min_leases),
                 class,
                 root_score_key(candidate.lane.root_score),
                 position_key(candidate.lane.next_epoch_position),
@@ -792,6 +836,10 @@ mod tests {
                 root_score: None,
                 balance,
                 focus: false,
+                lease_count: 0,
+                last_lease_ms: None,
+                tree_count: 0,
+                improving: false,
             },
             candidate: CandidateFacts {
                 root_available: root,
@@ -1022,6 +1070,45 @@ mod tests {
         lanes[1].lane.focus = false;
         let order = rank_lanes(SeatMode::Incumbent, &lanes);
         assert_eq!(identities(&order, &lanes), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn seat_fairness_prefers_untouched_then_idle_then_a_live_chain() {
+        let mut lanes = vec![
+            lane("A", true, Some(1), 100, 1, None, true, true),
+            lane("B", true, Some(2), 100, 1, None, true, true),
+            lane("C", true, Some(3), 100, 1, None, true, true),
+            lane("D", true, Some(4), 100, 1, None, true, true),
+        ];
+        for candidate in &mut lanes {
+            candidate.lane.focus = true;
+        }
+        // B and C each hold one lease; C was leased most recently.
+        lanes[1].lane.lease_count = 1;
+        lanes[1].lane.tree_count = 1;
+        lanes[1].lane.last_lease_ms = Some(1_000);
+        lanes[2].lane.lease_count = 1;
+        lanes[2].lane.tree_count = 1;
+        lanes[2].lane.last_lease_ms = Some(2_000);
+        // D has two leases but an improving chain on a fresh parent; it stays
+        // within one lease of the minimum, so the chain gets the next turn.
+        lanes[3].lane.lease_count = 2;
+        lanes[3].lane.tree_count = 1;
+        lanes[3].lane.last_lease_ms = Some(3_000);
+        lanes[3].lane.improving = true;
+        lanes[3].candidate.parent_available = true;
+
+        // A is untouched and must get the next probe before anything else.
+        let order = rank_lanes(SeatMode::Incumbent, &lanes);
+        assert_eq!(identities(&order, &lanes), vec!["A", "B", "C", "D"]);
+
+        // Once every lane is at least touched, the improving chain can take
+        // one turn ahead of plain least-recently-leased rotation.
+        lanes[0].lane.lease_count = 1;
+        lanes[0].lane.tree_count = 1;
+        lanes[0].lane.last_lease_ms = Some(500);
+        let order = rank_lanes(SeatMode::Incumbent, &lanes);
+        assert_eq!(identities(&order, &lanes), vec!["D", "A", "B", "C"]);
     }
 
     #[test]
