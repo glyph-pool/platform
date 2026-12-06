@@ -1,3 +1,4 @@
+// Deployment marker: binary protobuf /v1/stream transport.
 // Deployment marker: parent-score lease field and verified ANN hand-off.
 //! Gateway service for the Glyph Pool control plane.
 //!

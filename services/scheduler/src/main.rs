@@ -1,3 +1,4 @@
+// Deployment marker: re-anchored parents, focus fixes, and shift-aware band.
 use std::time::Duration;
 
 use glyph_pool_common::{service_name, Metrics};

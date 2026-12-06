@@ -1,3 +1,4 @@
+// Deployment marker: shadow PPS reporting.
 //! Glyph Pool accounting: an evidence-frozen PPLNS close and an append-only
 //! double-entry ledger.
 //!
