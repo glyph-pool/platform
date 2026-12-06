@@ -8,10 +8,29 @@ use serde::{Deserialize, Serialize};
 pub mod proto;
 
 /// Request body for `POST /v1/workers/register`.
+///
+/// Capability fields are optional so older clients that only send `name` and
+/// `version` keep working. A worker that does report them must send
+/// `device_mode` together with a consistent thread and GPU count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerRegisterRequest {
     pub name: String,
     pub version: String,
+    /// Effective mining device: `cpu`, `gpu` or `both`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_mode: Option<String>,
+    /// CPU mining threads. Zero for a GPU-only worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_threads: Option<u32>,
+    /// CUDA devices the worker will use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_count: Option<u32>,
+    /// Scorer engine name, for example `bpp9000`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    /// Engine variant, for example `scalar`, `avx2` or `cuda`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
 }
 
 /// Successful response for `POST /v1/workers/register`.
@@ -254,6 +273,25 @@ mod tests {
             serde_json::to_value(&request).unwrap(),
             json!({"name": "rig-1", "version": "0.1.0"})
         );
+    }
+
+    #[test]
+    fn register_request_carries_optional_capabilities() {
+        let request: WorkerRegisterRequest = serde_json::from_value(json!({
+            "name": "rig-cpu",
+            "version": "0.1.0",
+            "device_mode": "cpu",
+            "cpu_threads": 8,
+            "gpu_count": 0,
+            "engine": "bpp9000",
+            "variant": "avx2"
+        }))
+        .unwrap();
+        assert_eq!(request.device_mode.as_deref(), Some("cpu"));
+        assert_eq!(request.cpu_threads, Some(8));
+        assert_eq!(request.gpu_count, Some(0));
+        assert_eq!(request.engine.as_deref(), Some("bpp9000"));
+        assert_eq!(request.variant.as_deref(), Some("avx2"));
     }
 
     #[test]

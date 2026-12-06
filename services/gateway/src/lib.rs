@@ -54,6 +54,11 @@ const LEASE_NONCE_COUNT: u64 = 1_000;
 const LEASE_TTL_TICKS: u64 = 120;
 const NONCE_STRIDE: u64 = 1_000_000;
 const MAX_NAME_CHARS: usize = 128;
+/// Bound on the descriptive `engine`/`variant` registration labels.
+const MAX_CAPABILITY_LABEL_CHARS: usize = 64;
+/// A worker cannot report more CPU mining threads or GPUs than this.
+const MAX_CPU_THREADS: u32 = 1024;
+const MAX_WORKER_GPUS: u32 = 64;
 /// A verifier replay is bounded at 60 s and runs in its own task, so a client
 /// disconnect no longer abandons it. A candidate still pending after three
 /// minutes was abandoned by a crashed gateway or a lost database round trip.
@@ -1098,6 +1103,105 @@ fn default_backend_code(status: reqwest::StatusCode) -> &'static str {
     }
 }
 
+/// Validated worker capability. A legacy registration (name/version only) is
+/// stored as `gpu` so the scheduler keeps its historical large lease budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerCapability {
+    device_mode: &'static str,
+    cpu_threads: u32,
+    gpu_count: u32,
+    engine: Option<String>,
+    variant: Option<String>,
+}
+
+impl WorkerCapability {
+    fn legacy() -> Self {
+        Self {
+            device_mode: "gpu",
+            cpu_threads: 0,
+            gpu_count: 0,
+            engine: None,
+            variant: None,
+        }
+    }
+}
+
+fn capability_label(
+    value: Option<&str>,
+    error: &'static str,
+) -> Result<Option<String>, &'static str> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let label = raw.trim();
+    if label.is_empty()
+        || label.chars().count() > MAX_CAPABILITY_LABEL_CHARS
+        || !label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
+    {
+        return Err(error);
+    }
+    Ok(Some(label.to_owned()))
+}
+
+/// Validate the optional capability block. The device mode and both counts are
+/// one contract: a CPU worker must not claim GPUs and a GPU-only worker must
+/// not claim CPU mining threads. Absent capability fields are a legacy client.
+fn parse_worker_capability(
+    payload: &WorkerRegisterRequest,
+) -> Result<WorkerCapability, &'static str> {
+    let has_capability = payload.cpu_threads.is_some()
+        || payload.gpu_count.is_some()
+        || payload.engine.is_some()
+        || payload.variant.is_some();
+    let Some(raw_mode) = payload.device_mode.as_deref() else {
+        if has_capability {
+            return Err("invalid_device_mode");
+        }
+        return Ok(WorkerCapability::legacy());
+    };
+    let mode = raw_mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "cpu" | "gpu" | "both") {
+        return Err("invalid_device_mode");
+    }
+    let cpu_threads = match mode.as_str() {
+        "gpu" => {
+            if payload.cpu_threads.unwrap_or(0) != 0 {
+                return Err("invalid_cpu_threads");
+            }
+            0
+        }
+        _ => match payload.cpu_threads {
+            Some(threads) if (1..=MAX_CPU_THREADS).contains(&threads) => threads,
+            _ => return Err("invalid_cpu_threads"),
+        },
+    };
+    let gpu_count = match mode.as_str() {
+        "cpu" => {
+            if payload.gpu_count.unwrap_or(0) != 0 {
+                return Err("invalid_gpu_count");
+            }
+            0
+        }
+        _ => match payload.gpu_count {
+            Some(count) if (1..=MAX_WORKER_GPUS).contains(&count) => count,
+            _ => return Err("invalid_gpu_count"),
+        },
+    };
+    Ok(WorkerCapability {
+        device_mode: match mode.as_str() {
+            "cpu" => "cpu",
+            "both" => "both",
+            _ => "gpu",
+        },
+        cpu_threads,
+        gpu_count,
+        engine: capability_label(payload.engine.as_deref(), "invalid_engine")?,
+        variant: capability_label(payload.variant.as_deref(), "invalid_variant")?,
+    })
+}
+
 async fn register_worker(
     State(state): State<GatewayState>,
     Json(payload): Json<WorkerRegisterRequest>,
@@ -1110,19 +1214,30 @@ async fn register_worker(
     if version.chars().count() > MAX_NAME_CHARS {
         return api_error(StatusCode::BAD_REQUEST, "invalid_version");
     }
+    let capability = match parse_worker_capability(&payload) {
+        Ok(capability) => capability,
+        Err(code) => return api_error(StatusCode::BAD_REQUEST, code),
+    };
 
     if let Some(database) = state.database.as_ref() {
         let token = format!("wk_{}", Uuid::new_v4().simple());
         let token_hash = sha256_hex(&token);
         let worker_id = format!("w_{}", Uuid::new_v4().simple());
         if let Err(error) = sqlx::query(
-            "INSERT INTO workers (worker_id, name, version, token_hash)
-             VALUES ($1, $2, $3, $4)",
+            "INSERT INTO workers (
+                worker_id, name, version, token_hash, device_mode, cpu_threads,
+                gpu_count, engine, variant
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(&worker_id)
         .bind(name)
         .bind(version)
         .bind(&token_hash)
+        .bind(capability.device_mode)
+        .bind(capability.cpu_threads as i32)
+        .bind(capability.gpu_count as i32)
+        .bind(capability.engine.as_deref())
+        .bind(capability.variant.as_deref())
         .execute(&database.pool)
         .await
         {
@@ -1130,7 +1245,15 @@ async fn register_worker(
             return api_error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable");
         }
         state.workers_registered.inc();
-        tracing::info!(%worker_id, %name, %version, "worker registered in database");
+        tracing::info!(
+            %worker_id,
+            %name,
+            %version,
+            device_mode = capability.device_mode,
+            cpu_threads = capability.cpu_threads,
+            gpu_count = capability.gpu_count,
+            "worker registered in database"
+        );
         return (
             StatusCode::OK,
             Json(WorkerRegisterResponse { worker_id, token }),
@@ -1148,7 +1271,15 @@ async fn register_worker(
         worker_id
     };
     state.workers_registered.inc();
-    tracing::info!(%worker_id, %name, %version, "worker registered in memory");
+    tracing::info!(
+        %worker_id,
+        %name,
+        %version,
+        device_mode = capability.device_mode,
+        cpu_threads = capability.cpu_threads,
+        gpu_count = capability.gpu_count,
+        "worker registered in memory"
+    );
 
     (
         StatusCode::OK,

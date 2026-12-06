@@ -58,6 +58,13 @@ pub const SEAT_LANE_LIMIT: i64 = 64;
 const PARENT_ROW_LIMIT: i64 = 32;
 /// Prediction desk row cap.
 const PREDICTION_DESK_LIMIT: i64 = 500;
+/// Default nonce range for a CPU-only worker. A single CPU walk is roughly
+/// three orders of magnitude slower than a GPU batch, so a CPU worker never
+/// inherits the GPU budget.
+pub const DEFAULT_CPU_NONCE_COUNT: u64 = 16;
+/// Hard ceiling on the CPU-only lease range. This is the contract that keeps a
+/// misconfigured `LEASE_CPU_NONCE_COUNT` from handing a CPU worker a GPU sweep.
+pub const MAX_CPU_NONCE_COUNT: u64 = 32;
 
 /// Scheduler configuration read from the environment.
 #[derive(Debug, Clone)]
@@ -67,6 +74,8 @@ pub struct SchedulerConfig {
     pub staleness: Duration,
     pub nonce_count: u64,
     pub parent_nonce_count: u64,
+    /// Nonce range for a CPU-only worker, capped by [`MAX_CPU_NONCE_COUNT`].
+    pub cpu_nonce_count: u64,
     pub nonce_l: Option<u8>,
     pub nonce_k: Option<u8>,
     pub randomize_nonce: bool,
@@ -127,6 +136,13 @@ impl SchedulerConfig {
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(512)
             .clamp(1, 8192);
+        let cpu_nonce_count = env::var("LEASE_CPU_NONCE_COUNT")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_CPU_NONCE_COUNT)
+            .clamp(1, MAX_CPU_NONCE_COUNT);
         let nonce_l = env::var("SCHEDULER_NONCE_L")
             .ok()
             .map(|value| value.trim().to_owned())
@@ -291,6 +307,7 @@ impl SchedulerConfig {
             staleness,
             nonce_count,
             parent_nonce_count,
+            cpu_nonce_count,
             nonce_l,
             nonce_k,
             randomize_nonce,
@@ -361,6 +378,7 @@ pub struct SchedulerState {
     staleness: Duration,
     nonce_count: u64,
     parent_nonce_count: u64,
+    cpu_nonce_count: u64,
     nonce_l: Option<u8>,
     nonce_k: Option<u8>,
     randomize_nonce: bool,
@@ -406,6 +424,7 @@ impl SchedulerState {
             staleness,
             nonce_count: 1,
             parent_nonce_count: 1,
+            cpu_nonce_count: DEFAULT_CPU_NONCE_COUNT,
             nonce_l: None,
             nonce_k: None,
             randomize_nonce: false,
@@ -455,6 +474,13 @@ impl SchedulerState {
     pub fn with_nonce_count(mut self, nonce_count: u64) -> Self {
         self.nonce_count = nonce_count.clamp(1, 8192);
         self.parent_nonce_count = self.nonce_count;
+        self
+    }
+
+    /// Set the nonce range granted to a CPU-only worker. Never exceeds
+    /// [`MAX_CPU_NONCE_COUNT`].
+    pub fn with_cpu_nonce_count(mut self, cpu_nonce_count: u64) -> Self {
+        self.cpu_nonce_count = cpu_nonce_count.clamp(1, MAX_CPU_NONCE_COUNT);
         self
     }
 
@@ -598,6 +624,11 @@ async fn status(State(state): State<SchedulerState>) -> Json<Value> {
         "service": "scheduler",
         "draining": state.draining,
         "nonce_count": state.nonce_count,
+        "capability_budgets": {
+            "cpu_nonce_count": state.cpu_nonce_count,
+            "gpu_nonce_count": state.nonce_count,
+            "gpu_parent_nonce_count": state.parent_nonce_count,
+        },
         "lease_ttl_ticks": state.lease_ttl_ticks,
         "seat_mode": state.seat_mode.as_str(),
         "explore_percent": state.explore_percent,
@@ -810,6 +841,7 @@ async fn grant(
             parent_reason,
             seat_reason,
             arm_phase,
+            worker,
         }) => {
             state.granted.inc();
             let search_plan = lease
@@ -817,6 +849,11 @@ async fn grant(
                 .as_ref()
                 .and_then(|task| task.search_plan.as_ref());
             let record = json!({
+                "worker_id": worker_id,
+                "device_mode": worker.device_mode,
+                "cpu_threads": worker.cpu_threads,
+                "gpu_count": worker.gpu_count,
+                "nonce_count": lease.nonce_count,
                 "identity": lease.identity,
                 "parent_tick": lease.parent_tick,
                 "anchor_tick": lease.anchor_tick,
@@ -929,11 +966,96 @@ struct ParentNode {
     last_improvement_tick: Option<i64>,
 }
 
+/// Worker capability relevant to lease sizing. Missing rows and rows without
+/// a valid mode are `unknown` and keep the configured GPU budgets, so a worker
+/// registered before capability reporting existed behaves exactly as before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkerCapability {
+    device_mode: &'static str,
+    cpu_threads: i64,
+    gpu_count: i64,
+}
+
+impl WorkerCapability {
+    fn unknown() -> Self {
+        Self {
+            device_mode: "unknown",
+            cpu_threads: 0,
+            gpu_count: 0,
+        }
+    }
+
+    fn from_row(device_mode: &str, cpu_threads: i64, gpu_count: i64) -> Self {
+        let mode = match device_mode.trim().to_ascii_lowercase().as_str() {
+            "cpu" => "cpu",
+            "gpu" => "gpu",
+            "both" => "both",
+            _ => "unknown",
+        };
+        Self {
+            device_mode: mode,
+            cpu_threads: cpu_threads.max(0),
+            gpu_count: gpu_count.max(0),
+        }
+    }
+
+    fn cpu_only(&self) -> bool {
+        self.device_mode == "cpu"
+    }
+
+    /// Root and parent nonce ranges for this worker. A CPU-only worker gets
+    /// the small CPU budget for both; every other class keeps the configured
+    /// GPU budgets.
+    fn budgets(&self, state: &SchedulerState) -> (u64, u64) {
+        if self.cpu_only() {
+            (state.cpu_nonce_count, state.cpu_nonce_count)
+        } else {
+            (state.nonce_count, state.parent_nonce_count)
+        }
+    }
+}
+
+/// Read the capability the gateway persisted at registration. A missing row, a
+/// pre-migration schema, or an unreadable row all fall back to `unknown`; lease
+/// sizing must never fail a grant.
+async fn load_worker_capability(state: &SchedulerState, worker_id: &str) -> WorkerCapability {
+    let row = sqlx::query(
+        "SELECT device_mode, cpu_threads, gpu_count
+           FROM workers
+          WHERE worker_id = $1",
+    )
+    .bind(worker_id)
+    .fetch_optional(&state.pool)
+    .await;
+    match row {
+        Ok(Some(row)) => {
+            let device_mode: Option<String> = row.try_get("device_mode").ok();
+            let cpu_threads: Option<i32> = row.try_get("cpu_threads").ok();
+            let gpu_count: Option<i32> = row.try_get("gpu_count").ok();
+            WorkerCapability::from_row(
+                device_mode.as_deref().unwrap_or_default(),
+                cpu_threads.unwrap_or(0) as i64,
+                gpu_count.unwrap_or(0) as i64,
+            )
+        }
+        Ok(None) => WorkerCapability::unknown(),
+        Err(error) => {
+            tracing::debug!(
+                %error,
+                %worker_id,
+                "worker capability unavailable; using GPU lease budgets"
+            );
+            WorkerCapability::unknown()
+        }
+    }
+}
+
 struct SelectedLease {
     lease: Lease,
     parent_reason: ParentReason,
     seat_reason: &'static str,
     arm_phase: ArmPhase,
+    worker: WorkerCapability,
 }
 
 struct SeatSelection {
@@ -978,7 +1100,8 @@ async fn reserve_and_select(
         .await
         .map_err(db_error)?;
 
-    let selected = select_lease(state, worker_id).await?;
+    let worker = load_worker_capability(state, worker_id).await;
+    let selected = select_lease(state, worker_id, &worker).await?;
     let parent_tick =
         (selected.lease.parent_tick != 0).then_some(selected.lease.parent_tick as i64);
     let parent_index = parent_tick.map(|_| selected.lease.parent_index as i64);
@@ -1094,6 +1217,7 @@ async fn load_focus(
 async fn select_lease(
     state: &SchedulerState,
     worker_id: &str,
+    worker: &WorkerCapability,
 ) -> Result<SelectedLease, GrantError> {
     let context = load_context(state).await?;
     // One monotonic counter drives both the exploration share, the nonce
@@ -1327,8 +1451,9 @@ async fn select_lease(
             .tick
             .saturating_sub(node.last_improvement_tick.unwrap_or(node.tick))
     });
+    let (root_nonce_budget, parent_nonce_budget) = worker.budgets(state);
     let lease_nonce_count = if parent.is_some() {
-        let full = state.parent_nonce_count;
+        let full = parent_nonce_budget;
         if state.successive_halving {
             // ASHA-style promotion: small probes first, then the full range
             // as attempts or stalled ticks raise the fidelity rung.
@@ -1342,7 +1467,7 @@ async fn select_lease(
             full
         }
     } else {
-        state.nonce_count
+        root_nonce_budget
     };
     let targets = hex(&target_bytes);
     let task_hash = sha256_hex(&target_bytes);
@@ -1408,6 +1533,7 @@ async fn select_lease(
         parent_reason,
         seat_reason: seat.reason,
         arm_phase,
+        worker: worker.clone(),
     })
 }
 

@@ -450,6 +450,12 @@ mod database {
         .execute(&pool)
         .await
         .ok()?;
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/0018_worker_capabilities.sql"
+        ))
+        .execute(&pool)
+        .await
+        .ok()?;
         admin.close().await;
         Some(pool)
     }
@@ -2350,6 +2356,108 @@ mod database {
         .await
         .unwrap();
         assert_eq!(fresh_status, "pending");
+    }
+
+    async fn register_with(pool: &PgPool, body: Value) -> (StatusCode, Option<Value>) {
+        let app = router(
+            GatewayState::new(Metrics::new("gateway"))
+                .with_database(pool.clone(), Duration::from_secs(180)),
+        );
+        call(&app, "POST", "/v1/workers/register", None, Some(body)).await
+    }
+
+    #[tokio::test]
+    async fn registration_persists_cpu_capability() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        let (status, body) = register_with(
+            &pool,
+            json!({
+                "name": "rig-cpu",
+                "version": "0.1.0",
+                "device_mode": "cpu",
+                "cpu_threads": 8,
+                "gpu_count": 0,
+                "engine": "bpp9000",
+                "variant": "avx2"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let worker_id = body.unwrap()["worker_id"].as_str().unwrap().to_owned();
+        let row = sqlx::query(
+            "SELECT device_mode, cpu_threads, gpu_count, engine, variant
+               FROM workers WHERE worker_id = $1",
+        )
+        .bind(&worker_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("device_mode"), "cpu");
+        assert_eq!(row.get::<i32, _>("cpu_threads"), 8);
+        assert_eq!(row.get::<i32, _>("gpu_count"), 0);
+        assert_eq!(
+            row.get::<Option<String>, _>("engine").as_deref(),
+            Some("bpp9000")
+        );
+        assert_eq!(
+            row.get::<Option<String>, _>("variant").as_deref(),
+            Some("avx2")
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_registration_persists_gpu_defaults() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        let (status, body) =
+            register_with(&pool, json!({"name": "rig-legacy", "version": "0.1.0"})).await;
+        assert_eq!(status, StatusCode::OK);
+        let worker_id = body.unwrap()["worker_id"].as_str().unwrap().to_owned();
+        let row = sqlx::query(
+            "SELECT device_mode, cpu_threads, gpu_count, engine, variant
+               FROM workers WHERE worker_id = $1",
+        )
+        .bind(&worker_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("device_mode"), "gpu");
+        assert_eq!(row.get::<i32, _>("cpu_threads"), 0);
+        assert_eq!(row.get::<i32, _>("gpu_count"), 0);
+        assert!(row.get::<Option<String>, _>("engine").is_none());
+        assert!(row.get::<Option<String>, _>("variant").is_none());
+    }
+
+    #[tokio::test]
+    async fn registration_rejects_inconsistent_capabilities() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        for body in [
+            json!({"name": "rig", "version": "0.1.0", "device_mode": "quantum"}),
+            json!({"name": "rig", "version": "0.1.0", "device_mode": "auto"}),
+            json!({"name": "rig", "version": "0.1.0", "cpu_threads": 4}),
+            json!({"name": "rig", "version": "0.1.0", "device_mode": "cpu", "cpu_threads": 4, "gpu_count": 1}),
+            json!({"name": "rig", "version": "0.1.0", "device_mode": "gpu", "cpu_threads": 4, "gpu_count": 1}),
+            json!({"name": "rig", "version": "0.1.0", "device_mode": "gpu", "cpu_threads": 0, "gpu_count": 0}),
+            json!({"name": "rig", "version": "0.1.0", "device_mode": "cpu", "cpu_threads": 0}),
+            json!({"name": "rig", "version": "0.1.0", "device_mode": "cpu", "cpu_threads": 2, "engine": "bpp 9000"}),
+        ] {
+            let (status, response) = register_with(&pool, body.clone()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+            assert!(response.unwrap()["error"].is_string());
+        }
+        let workers: i64 = sqlx::query_scalar("SELECT count(*) FROM workers")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(workers, 0);
     }
 }
 

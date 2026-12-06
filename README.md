@@ -272,7 +272,10 @@ live `shift_limit` of 68), each mapped to one 0/1 target byte. `task_hash` is th
 target bytes. The nonce is canonical and deterministic:
 `byte0 = 1`, `byte1 = L | (2 << 4)` with `L` from the epoch nonce rules,
 `byte2 = 0` (K, root-child), and `bytes3..31 = SHA-256(worker_id|lease_id|counter|epoch)[..29]`.
-`nonce_count` is 1.
+`nonce_count` comes from the configured lease budget: `LEASE_NONCE_COUNT` for
+a root lease, `LEASE_PARENT_NONCE_COUNT` for a parent lease, and
+`LEASE_CPU_NONCE_COUNT` (capped at 32) for a CPU-only worker. A worker
+registered before capability reporting existed keeps the GPU budgets.
 
 Missing or stale indexed data is a typed scheduler error: `503 no_fresh_epoch`,
 `503 nonce_rules_unavailable`, `404 no_eligible_identity`, `404 no_task_data`,

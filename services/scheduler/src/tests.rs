@@ -63,6 +63,7 @@ async fn test_pool() -> Option<PgPool> {
         include_str!("../../../migrations/0004_control_plane.sql"),
         include_str!("../../../migrations/0010_lease_singleton.sql"),
         include_str!("../../../migrations/0014_scheduler_ant_colony.sql"),
+        include_str!("../../../migrations/0018_worker_capabilities.sql"),
     ] {
         sqlx::raw_sql(migration).execute(&pool).await.ok()?;
     }
@@ -288,6 +289,44 @@ fn app_with_focus_policy(
     )
 }
 
+/// Router with explicit GPU root/parent budgets and a CPU-only budget.
+fn app_with_budgets(pool: PgPool, gpu_root: u64, gpu_parent: u64, cpu: u64) -> Router {
+    router(
+        SchedulerState::new(
+            pool,
+            TOKEN,
+            Duration::from_secs(180),
+            &Metrics::new("scheduler"),
+        )
+        .with_nonce_count(gpu_root)
+        .with_parent_nonce_count(gpu_parent)
+        .with_cpu_nonce_count(cpu),
+    )
+}
+
+async fn seed_worker(
+    pool: &PgPool,
+    worker_id: &str,
+    device_mode: &str,
+    cpu_threads: i64,
+    gpu_count: i64,
+) {
+    sqlx::query(
+        "INSERT INTO workers (
+            worker_id, name, version, token_hash, device_mode, cpu_threads,
+            gpu_count
+         ) VALUES ($1, $1, '0.1.0', $2, $3, $4, $5)",
+    )
+    .bind(worker_id)
+    .bind(format!("token-{worker_id}"))
+    .bind(device_mode)
+    .bind(cpu_threads as i32)
+    .bind(gpu_count as i32)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 async fn grant(app: &Router, token: Option<&str>, worker_id: &str) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method("POST")
@@ -430,6 +469,46 @@ async fn seed_task_anchor(pool: &PgPool, epoch: i64, anchor_tick: i64) {
     .bind(targets_bits(68))
     .bind(&digest)
     .bind(hex32("dd"))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Seed a task-bearing parent tree node that a child lease can descend from.
+async fn seed_verified_parent(pool: &PgPool) {
+    seed_task_anchor(pool, 242, 92_900_000).await;
+    // Ant children draw K from the epoch rules, so require a non-zero K.
+    sqlx::query(
+        "UPDATE epoch_contexts
+            SET nonce_rules = jsonb_set(nonce_rules, '{kMin}', '1')
+          WHERE epoch = 242",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let parent_ann = "deadbeef";
+    let parent_ann_sha = super::sha256_hex(&hex_decode(parent_ann));
+    sqlx::query(
+        "INSERT INTO parent_anns (
+            epoch, tick, index, status, ann_bytes, ann_sha256, ann_hex,
+            raw_sha256, raw_bytes, raw
+         ) VALUES (242, 500, 1, 'ok', 4, $1, $2, $1, '{}'::bytea, '{}'::jsonb)",
+    )
+    .bind(&parent_ann_sha)
+    .bind(parent_ann)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tree_nodes (
+            epoch, identity, self_tick, self_index, parent_tick, parent_index,
+            anchor_tick, depth, score, shift, child_count, nonce,
+            raw, raw_bytes, raw_sha256
+         ) VALUES (242, $1, 500, 1, 400, 2, 92900000, 1, 5000, 5, 0, 'aa',
+                   '{}'::jsonb, '{}'::bytea, $2)",
+    )
+    .bind("A".repeat(60))
+    .bind(hex32("ee"))
     .execute(pool)
     .await
     .unwrap();
@@ -709,6 +788,138 @@ async fn grant_returns_task_bearing_lease() {
 
     let public_key = task["public_key"].as_str().unwrap();
     assert_eq!(public_key, hex_encode(&[0x42u8; 32]));
+}
+
+#[tokio::test]
+async fn cpu_only_worker_gets_the_small_cpu_budget() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    seed_worker(&pool, "w_cpu", "cpu", 8, 0).await;
+    let app = app_with_budgets(pool.clone(), 512, 2048, 16);
+
+    let (status, body) = grant(&app, Some(TOKEN), "w_cpu").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["nonce_count"], 16);
+
+    let (status, body) = get(&app, "/v1/scheduler/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["capability_budgets"]["cpu_nonce_count"], 16);
+    assert_eq!(body["capability_budgets"]["gpu_nonce_count"], 512);
+    assert_eq!(body["capability_budgets"]["gpu_parent_nonce_count"], 2048);
+    assert_eq!(body["last_selection"]["device_mode"], "cpu");
+    assert_eq!(body["last_selection"]["cpu_threads"], 8);
+    assert_eq!(body["last_selection"]["gpu_count"], 0);
+    assert_eq!(body["last_selection"]["nonce_count"], 16);
+}
+
+#[tokio::test]
+async fn gpu_worker_gets_the_configured_root_budget() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    seed_worker(&pool, "w_gpu", "gpu", 0, 2).await;
+    let app = app_with_budgets(pool, 512, 2048, 16);
+
+    let (status, body) = grant(&app, Some(TOKEN), "w_gpu").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["nonce_count"], 512);
+}
+
+#[tokio::test]
+async fn both_worker_gets_the_configured_root_budget() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    seed_worker(&pool, "w_both", "both", 4, 1).await;
+    let app = app_with_budgets(pool, 512, 2048, 16);
+
+    let (status, body) = grant(&app, Some(TOKEN), "w_both").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["nonce_count"], 512);
+}
+
+#[tokio::test]
+async fn legacy_worker_without_a_capability_row_keeps_the_gpu_budget() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let app = app_with_budgets(pool, 512, 2048, 16);
+
+    let (status, body) = grant(&app, Some(TOKEN), "w_legacy").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["nonce_count"], 512);
+}
+
+#[tokio::test]
+async fn cpu_budget_is_capped_below_the_gpu_range() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    let app = app_with_budgets(pool, 512, 2048, 4096);
+    let (status, body) = get(&app, "/v1/scheduler/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["capability_budgets"]["cpu_nonce_count"], 32);
+}
+
+#[tokio::test]
+async fn cpu_only_worker_never_gets_the_gpu_parent_range() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    seed_verified_parent(&pool).await;
+    seed_worker(&pool, "w_cpu_parent", "cpu", 4, 0).await;
+
+    let app = app_with_budgets(pool, 512, 2048, 16);
+    let (status, body) = grant(&app, Some(TOKEN), "w_cpu_parent").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 500);
+    assert_eq!(body["lease"]["nonce_count"], 16);
+}
+
+#[tokio::test]
+async fn gpu_worker_gets_the_configured_parent_budget() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    seed_verified_parent(&pool).await;
+    seed_worker(&pool, "w_gpu_parent", "gpu", 0, 2).await;
+
+    let app = app_with_budgets(pool, 512, 2048, 16);
+    let (status, body) = grant(&app, Some(TOKEN), "w_gpu_parent").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 500);
+    assert_eq!(body["lease"]["nonce_count"], 2048);
+}
+
+#[tokio::test]
+async fn both_worker_gets_the_configured_parent_budget() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    seed_verified_parent(&pool).await;
+    seed_worker(&pool, "w_both_parent", "both", 4, 1).await;
+
+    let app = app_with_budgets(pool, 512, 2048, 16);
+    let (status, body) = grant(&app, Some(TOKEN), "w_both_parent").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 500);
+    assert_eq!(body["lease"]["nonce_count"], 2048);
 }
 
 #[tokio::test]

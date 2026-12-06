@@ -339,6 +339,34 @@ components:
           type: string
           maxLength: 128
           example: 0.1.0
+        device_mode:
+          type: string
+          enum: [cpu, gpu, both]
+          description: |
+            Effective mining device. Omit with all other capability fields for a
+            legacy registration; the worker is then treated as GPU-capable and
+            keeps the configured GPU lease budget.
+          example: cpu
+        cpu_threads:
+          type: integer
+          minimum: 0
+          maximum: 1024
+          description: CPU mining threads. Must be 0 for `gpu`, at least 1 for `cpu`/`both`.
+          example: 8
+        gpu_count:
+          type: integer
+          minimum: 0
+          maximum: 64
+          description: CUDA devices. Must be 0 for `cpu`, at least 1 for `gpu`/`both`.
+          example: 0
+        engine:
+          type: string
+          maxLength: 64
+          example: bpp9000
+        variant:
+          type: string
+          maxLength: 64
+          example: avx2
     WorkerRegisterResponse:
       type: object
       required: [worker_id, token]
