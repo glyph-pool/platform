@@ -1067,7 +1067,16 @@ async fn select_lease(
     // Anchor after parent: a child must never be anchored before its parent's
     // task. Root leases can rotate through older recent anchors; parent leases
     // take the newest eligible anchor.
-    let task = choose_task(state, context.epoch, ordinal, parent.as_ref(), &arm_stats).await?;
+    let task = choose_task(
+        state,
+        context.epoch,
+        context.tick,
+        context.freshness_window,
+        ordinal,
+        parent.as_ref(),
+        &arm_stats,
+    )
+    .await?;
     let anchor_tick = task.anchor_tick;
     let shift_limit = task.shift_limit;
     let target_bytes = targets_from_bits(&task.targets, shift_limit).map_err(|reason| {
@@ -1811,9 +1820,30 @@ async fn load_task(
     })
 }
 
+fn row_to_task(row: sqlx::postgres::PgRow) -> Result<TaskRow, GrantError> {
+    use sqlx::Row;
+    let anchor_tick: i64 = row.try_get("anchor_tick").map_err(db_error)?;
+    let shift_limit: i64 = row.try_get("shift_limit").map_err(db_error)?;
+    let targets: String = row.try_get("targets").map_err(db_error)?;
+    let digest: String = row.try_get("digest").map_err(db_error)?;
+    let anchor =
+        canonical_hex32(&digest).ok_or_else(|| miss(StatusCode::NOT_FOUND, "invalid_anchor"))?;
+    if shift_limit <= 0 || shift_limit > 100_000 {
+        return Err(miss(StatusCode::NOT_FOUND, "invalid_shift_limit"));
+    }
+    Ok(TaskRow {
+        anchor_tick,
+        shift_limit,
+        targets,
+        anchor,
+    })
+}
+
 async fn choose_task(
     state: &SchedulerState,
     epoch: i64,
+    tick: i64,
+    freshness_window: i64,
     _ordinal: u64,
     parent: Option<&ParentNode>,
     _arm_stats: &HashMap<(String, String), policy::ArmStat>,
@@ -1836,6 +1866,33 @@ async fn choose_task(
     .map_err(db_error)?;
     if rows.is_empty() {
         return Err(miss(StatusCode::NOT_FOUND, "no_task_data"));
+    }
+    // Reuse the parent's anchor while it is fresh. Rotating the anchor on every
+    // accepted edge forces each child onto a different graded frame and is the
+    // main divergence from the measured top lineages.
+    if let Some(node) = parent {
+        let newest: i64 = rows[0].try_get("anchor_tick").map_err(db_error)?;
+        let min_fresh = tick.saturating_sub(freshness_window.max(0));
+        if node.anchor_tick >= min_fresh && node.anchor_tick <= newest {
+            if let Some(row) = sqlx::query(
+                "SELECT t.anchor_tick, t.shift_limit, t.targets, a.digest
+                   FROM task_data t
+                   JOIN anchors a ON a.epoch = t.epoch AND a.tick = t.anchor_tick
+                  WHERE t.epoch = $1 AND t.anchor_tick = $2 AND t.valid
+                    AND t.shift_limit >= $3 AND t.targets IS NOT NULL
+                    AND a.digest IS NOT NULL
+                  LIMIT 1",
+            )
+            .bind(epoch)
+            .bind(node.anchor_tick)
+            .bind(node.shift as i64)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(db_error)?
+            {
+                return row_to_task(row);
+            }
+        }
     }
     let mut eligible: Vec<_> = rows
         .into_iter()
