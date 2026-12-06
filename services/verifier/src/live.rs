@@ -1022,15 +1022,6 @@ async fn replay(
             pool,
         )
         .map_err(ReplayFailure::Build)?;
-        let re_rated_parent = if input.parent_ann.len() == ann_bytes() {
-            Some(
-                scorer
-                    .parent_rating(&input.parent_ann, input.parent_shift, input.shift_limit)
-                    .map_err(ReplayFailure::Refused)?,
-            )
-        } else {
-            None
-        };
         let outcome = scorer
             .compute_from_parent(
                 &input.parent_ann,
@@ -1042,6 +1033,15 @@ async fn replay(
                 false,
             )
             .map_err(ReplayFailure::Refused)?;
+        let re_rated_parent = if input.parent_ann.len() == ann_bytes() {
+            Some(
+                scorer
+                    .parent_rating(&input.parent_ann, input.parent_shift, input.shift_limit)
+                    .map_err(ReplayFailure::Refused)?,
+            )
+        } else {
+            None
+        };
         Ok::<_, ReplayFailure>((outcome, re_rated_parent))
     })
     .await;
