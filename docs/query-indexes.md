@@ -37,21 +37,21 @@ were already fast were left alone and are listed at the end.
 
 | statement | source | before | after | speedup |
 |---|---|---:|---:|---:|
-| lease expiry sweep | `scheduler/src/lib.rs:935` | 3.269 ms | 3.174 ms | 1.03x |
-| reservation sweep | `scheduler/src/lib.rs:948` | 0.172 ms | 0.176 ms | 0.98x |
-| free identity (seat lanes) | `scheduler/src/lib.rs:1388` | 40.036 ms | 13.860 ms | 2.89x |
-| parent availability | `scheduler/src/lib.rs:1526` | 286.882 ms | 21.053 ms | 13.63x |
-| parent selection | `scheduler/src/lib.rs:1609` | 1263.332 ms | 2.777 ms | 454.93x |
-| focus ranking | `scheduler/src/lib.rs:1008` | 29.233 ms | 10.405 ms | 2.81x |
-| candidate claim | `submitter/src/db.rs:154` | 40.427 ms | 0.839 ms | 48.18x |
-| submission claim (`INSERT`) | `submitter/src/db.rs:205` | 0.146 ms | 0.130 ms | 1.12x |
-| receipt poll | `submitter/src/db.rs:384` | 8.327 ms | 0.106 ms | 78.56x |
-| retryable selection | `submitter/src/db.rs:428` | 0.147 ms | 0.163 ms | 0.90x |
-| open worker lease | `gateway/src/lib.rs:1661` | 0.388 ms | 0.137 ms | 2.83x |
-| coordinator inventory | `coordinator/src/inventory.rs:57` | 3.493 ms | 3.498 ms | 1.00x |
-| scheduler arm stats refresh | `scheduler/src/lib.rs:2164` | 1848.828 ms | 1665.687 ms | 1.11x |
-| scheduler pheromone refresh | `scheduler/src/lib.rs:2222` | 1005.065 ms | 1031.297 ms | 0.97x |
-| verifier tree-node read | `verifier/src/live.rs:1384` | 0.114 ms | 0.105 ms | 1.09x |
+| lease expiry sweep | `scheduler/src/lib.rs:966` | 3.269 ms | 3.174 ms | 1.03x |
+| reservation sweep | `scheduler/src/lib.rs:975` | 0.172 ms | 0.176 ms | 0.98x |
+| free identity (seat lanes) | `scheduler/src/lib.rs:1406` | 40.036 ms | 13.860 ms | 2.89x |
+| parent availability | `scheduler/src/lib.rs:1564` | 286.882 ms | 21.053 ms | 13.63x |
+| parent selection | `scheduler/src/lib.rs:1663` | 1263.332 ms | 2.777 ms | 454.93x |
+| focus ranking | `scheduler/src/lib.rs:1064` | 29.233 ms | 10.405 ms | 2.81x |
+| candidate claim | `submitter/src/db.rs:150` | 40.427 ms | 0.839 ms | 48.18x |
+| submission claim (`INSERT`) | `submitter/src/db.rs:230` | 0.146 ms | 0.130 ms | 1.12x |
+| receipt poll | `submitter/src/db.rs:416` | 8.327 ms | 0.106 ms | 78.56x |
+| retryable selection | `submitter/src/db.rs:462` | 0.147 ms | 0.163 ms | 0.90x |
+| open worker lease | `gateway/src/lib.rs:1934` | 0.388 ms | 0.137 ms | 2.83x |
+| coordinator inventory | `coordinator/src/inventory.rs:94` | 3.493 ms | 3.498 ms | 1.00x |
+| scheduler arm stats refresh | `scheduler/src/lib.rs:2222` | 1848.828 ms | 1665.687 ms | 1.11x |
+| scheduler pheromone refresh | `scheduler/src/lib.rs:2280` | 1005.065 ms | 1031.297 ms | 0.97x |
+| verifier tree-node read | `verifier/src/live.rs:1372` | 0.114 ms | 0.105 ms | 1.09x |
 
 Representative plan changes:
 
@@ -107,15 +107,15 @@ window instead of replaying this file.
 ## Query changes that belong to the service owners
 
 1. Scheduler and coordinator anti-joins spell the in-flight status set as
-   `IN ('issued','active','submitted','settled')` (`scheduler/src/lib.rs:1434`,
-   `:1550`, `:1658`; `coordinator/src/inventory.rs:89`). No service ever writes
+   `IN ('issued','active','submitted','settled')` (`scheduler/src/lib.rs:1462`,
+   `:1584`, `:1692`; `coordinator/src/inventory.rs:164`). No service ever writes
    `settled`, and the extra value prevents PostgreSQL from using the existing
    partial indexes `leases_one_inflight_identity`,
    `leases_one_inflight_parent` and `lease_reservations_one_identity`, whose
    predicates cover only the other three statuses. Dropping `settled` from the
    four statements would let those partial indexes serve the identity probes.
    The parent probes no longer depend on it after `leases_epoch_parent_idx`.
-2. `scheduler::refresh_search_stats` (`scheduler/src/lib.rs:2164` and `:2222`)
+2. `scheduler::refresh_search_stats` (`scheduler/src/lib.rs:2222` and `:2280`)
    joins every `candidates` row in the database, not just the requested epoch;
    it can only push `leases.epoch = $1` into the lease side, so the candidate
    table is fully hashed on every refresh. A covering
