@@ -1412,9 +1412,11 @@ fn parent_is_stale(
             value == tick
         }
     };
+    // Protocol freshness applies to the child's anchor, not to the age of the
+    // parent network. A shift-0 parent can be re-rated on current task data.
     !in_window(lease_anchor_tick)
-        || !in_window(parent_tick)
-        || parent_anchor_tick.is_none_or(|anchor| !in_window(anchor))
+        || parent_tick > lease_anchor_tick
+        || parent_anchor_tick.is_some_and(|anchor| anchor > lease_anchor_tick)
 }
 
 async fn load_root(pool: &PgPool, epoch: i64, identity: &str) -> Result<RootRow, Failure> {
@@ -1547,9 +1549,11 @@ mod tests {
         assert!(!strictly_better(2, 9001, 2, 9001));
         assert!(!strictly_better(1, 1, 2, 9000));
 
-        assert!(parent_is_stale(120, 15_000, 100, 101, Some(-20_000)));
-        assert!(parent_is_stale(120, 15_000, 100, 101, None));
+        assert!(!parent_is_stale(120, 15_000, 100, 101, Some(-20_000)));
+        assert!(!parent_is_stale(120, 15_000, 100, 101, None));
         assert!(!parent_is_stale(120, 15_000, 100, 101, Some(100)));
+        assert!(parent_is_stale(120, 15_000, 100, 121, Some(100)));
+        assert!(parent_is_stale(120, 15_000, 100, 101, Some(121)));
     }
 
     fn claim(score: u32, shift: Option<u32>, hash: &str) -> Claimed {

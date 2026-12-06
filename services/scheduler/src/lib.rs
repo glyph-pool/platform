@@ -1513,7 +1513,6 @@ async fn load_parent_node(
             AND NOT (n.self_tick = 0 AND n.self_index = 4294967295)
             AND n.self_tick <= $4
             AND n.anchor_tick IS NOT NULL
-            AND n.anchor_tick >= $3
             AND n.anchor_tick <= $4
             AND n.shift IS NOT NULL
             AND n.shift >= 0
