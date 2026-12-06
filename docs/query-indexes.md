@@ -32,6 +32,10 @@ were already fast were left alone and are listed at the end.
   move between runs; the interleaved pair is the comparison. PostgreSQL 18
   was the only server available locally; production runs the `postgres:16`
   image, and these index and plan shapes are version-independent.
+- `0017` was applied in a single transaction on a fresh database after
+  `0001`-`0016` (2.4 s at this volume), re-applied to confirm it is idempotent,
+  and the full data load then ran with the indexes in place. No production
+  database was contacted.
 
 ## Results
 
