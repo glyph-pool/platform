@@ -1684,30 +1684,29 @@ async fn load_parent_node(
         .map(|index| viable[index].clone())
         .collect();
 
-    let (index, reason) =
-        if nodes.len() > 1 && (state.uct_c > 0.0 || state.ant_colony.pheromone_weight > 0.0) {
-            // UCT over persisted tree visits, with the pheromone trace as a prior:
-            // exploit low-error nodes, but keep exploring parents that have
-            // received few attempts and reward paths that produced improvements.
-            let stats: Vec<policy::ParentStat> = nodes
-                .iter()
-                .map(|node| policy::ParentStat {
-                    score: node.score as i64,
-                    attempts: node.attempts,
-                    pheromone: node.pheromone,
-                })
-                .collect();
-            (
-                policy::uct_choose(&stats, state.uct_c, state.ant_colony.pheromone_weight),
-                ParentReason::Uct,
-            )
-        } else {
-            let (index, mut chosen) = policy::choose_parent(explore, ordinal, nodes.len());
-            if chosen == ParentReason::Best && skipped_before_choice {
-                chosen = ParentReason::Rescue;
-            }
-            (index, chosen)
-        };
+    let (index, reason) = if nodes.len() > 1 && state.uct_c > 0.0 {
+        // UCT over persisted tree visits, with the pheromone trace as a prior:
+        // exploit low-error nodes, but keep exploring parents that have
+        // received few attempts and reward paths that produced improvements.
+        let stats: Vec<policy::ParentStat> = nodes
+            .iter()
+            .map(|node| policy::ParentStat {
+                score: node.score as i64,
+                attempts: node.attempts,
+                pheromone: node.pheromone,
+            })
+            .collect();
+        (
+            policy::uct_choose(&stats, state.uct_c, state.ant_colony.pheromone_weight),
+            ParentReason::Uct,
+        )
+    } else {
+        let (index, mut chosen) = policy::choose_parent(explore, ordinal, nodes.len());
+        if chosen == ParentReason::Best && skipped_before_choice {
+            chosen = ParentReason::Rescue;
+        }
+        (index, chosen)
+    };
     // `viable` already excluded every plateaued candidate; the selected parent
     // is therefore fresh, and only an all-stale frontier is a reroot signal.
     Ok((Some(nodes.swap_remove(index)), reason, false))
