@@ -491,6 +491,16 @@ Rating Engine::advance_shift() {
     }
 }
 
+Rating Engine::rating_from_parent(const Ann& parent, uint32_t parent_shift, uint32_t limit) {
+    if (limit < 1 || limit > SHIFT_CAP || parent_shift > limit) {
+        return Rating::worst();
+    }
+    expand(parent);
+    shift = parent_shift;
+    shift_limit = limit;
+    return advance_shift();
+}
+
 Rating Engine::advance_shift_against(const Rating& rival) {
     for (;;) {
         const uint32_t frame_shift = static_cast<uint32_t>(shift);

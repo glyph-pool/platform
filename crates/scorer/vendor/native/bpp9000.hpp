@@ -153,6 +153,8 @@ public:
     Rating compute_score_from_parent(const Ann& parent, uint32_t parent_shift,
                                      const uint8_t pubkey[32], const uint8_t nonce[32],
                                      const uint8_t anchor[32], uint32_t limit, Ann* best_ann);
+    // Parent re-rated on this engine's current targets, from its recorded shift.
+    Rating rating_from_parent(const Ann& parent, uint32_t parent_shift, uint32_t limit);
 
     // Number of neuron ticks executed since construction (for benchmarks).
     uint64_t ticks() const { return ticks_; }

@@ -75,6 +75,14 @@ mod ffi {
             ann_cap: usize,
             result: *mut GpResult,
         ) -> u32;
+        pub fn gp_scorer_parent_rating(
+            handle: *mut GpScorer,
+            parent_ann: *const u8,
+            parent_len: usize,
+            parent_shift: u32,
+            limit: u32,
+            result: *mut GpResult,
+        ) -> u32;
         pub fn gp_scorer_root(
             handle: *mut GpScorer,
             pubkey: *const u8,
@@ -439,6 +447,29 @@ impl Scorer {
             anchor,
             include_ann,
         )
+    }
+
+    pub fn parent_rating(
+        &mut self,
+        parent_ann: &[u8],
+        parent_shift: u32,
+        limit: u32,
+    ) -> Result<(u32, u32), ScorerError> {
+        if parent_ann.len() != ann_bytes() {
+            return Err(ScorerError::InvalidParent);
+        }
+        let mut result: GpResult = unsafe { std::mem::zeroed() };
+        let code = unsafe {
+            ffi::gp_scorer_parent_rating(
+                self.handle.as_ptr(),
+                parent_ann.as_ptr(),
+                parent_ann.len(),
+                parent_shift,
+                limit,
+                &mut result,
+            )
+        };
+        ScorerError::from_status(code).map_or(Ok((result.shift, result.error)), Err)
     }
 
     #[allow(clippy::too_many_arguments)]

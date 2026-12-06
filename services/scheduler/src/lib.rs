@@ -958,7 +958,14 @@ async fn load_focus(
                           AND f.score IS NOT NULL
                           AND p.status = 'ok'
                           AND p.ann_hex IS NOT NULL
-                   ) AS fresh_parent
+                   ) AS fresh_parent,
+                   (
+                       SELECT count(*)
+                         FROM leases root_lease
+                        WHERE root_lease.epoch = a.epoch
+                          AND root_lease.identity = a.identity
+                          AND root_lease.parent_tick = 0
+                   ) AS root_attempts
               FROM pool_assignments a
               LEFT JOIN tree_nodes t
                 ON t.epoch = a.epoch
@@ -968,7 +975,8 @@ async fn load_focus(
                AND a.live
                AND a.should_mine_for
              GROUP BY a.identity, a.epoch
-            HAVING MIN(t.score) IS NULL OR MIN(t.score) > $2
+            HAVING (MIN(t.score) IS NULL OR MIN(t.score) > $2)
+               AND (fresh_parent OR root_attempts < $6)
          ) frontier
          ORDER BY fresh_parent DESC,
                   best_score ASC NULLS LAST,
@@ -1630,9 +1638,18 @@ async fn load_parent_node(
     // Exploit the best known frontier. Diversity across stale siblings burns
     // leases on parents that cannot produce the next improvement.
     if state.parent_score_band >= 0 {
-        let best = nodes.iter().map(|node| node.score).min().unwrap_or(0);
-        let ceiling = best.saturating_add(state.parent_score_band as u32);
-        nodes.retain(|node| node.score <= ceiling);
+        // Ratings are lexicographic: shift first, error only within a shift.
+        let best_shift = nodes.iter().map(|node| node.shift).max().unwrap_or(0);
+        let best_score = nodes
+            .iter()
+            .filter(|node| node.shift == best_shift)
+            .map(|node| node.score)
+            .min()
+            .unwrap_or(0);
+        let ceiling = best_score.saturating_add(state.parent_score_band as u32);
+        nodes.retain(|node| {
+            node.shift > best_shift || (node.shift == best_shift && node.score <= ceiling)
+        });
     }
 
     // Smart reroot: drop parents that have consumed their attempt budget or

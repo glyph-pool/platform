@@ -38,6 +38,8 @@ pub(crate) struct CachedOutcome {
     pub shift: u32,
     pub ann_digest: [u8; 32],
     pub ann: Option<Vec<u8>>,
+    /// Parent re-rated on the child's exact task data.
+    pub re_rated_parent: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1020,7 +1022,16 @@ async fn replay(
             pool,
         )
         .map_err(ReplayFailure::Build)?;
-        scorer
+        let re_rated_parent = if input.parent_ann.len() == ann_bytes() {
+            Some(
+                scorer
+                    .parent_rating(&input.parent_ann, input.parent_shift, input.shift_limit)
+                    .map_err(ReplayFailure::Refused)?,
+            )
+        } else {
+            None
+        };
+        let outcome = scorer
             .compute_from_parent(
                 &input.parent_ann,
                 input.parent_shift,
@@ -1030,18 +1041,20 @@ async fn replay(
                 &input.anchor,
                 false,
             )
-            .map_err(ReplayFailure::Refused)
+            .map_err(ReplayFailure::Refused)?;
+        Ok::<_, ReplayFailure>((outcome, re_rated_parent))
     })
     .await;
     service.metrics.record_replay(started.elapsed());
     match joined {
-        Ok(Ok(outcome)) => {
+        Ok(Ok((outcome, re_rated_parent))) => {
             let cached = CachedOutcome {
                 valid: outcome.valid,
                 error: outcome.error,
                 shift: outcome.shift,
                 ann_digest: outcome.ann_digest,
                 ann: outcome.ann,
+                re_rated_parent,
             };
             guard.finish(Some(cached.clone()));
             Ok(Some(cached))
@@ -1124,15 +1137,26 @@ fn judge_replay(
                 Some(threshold),
             );
         }
-        if !admissible_with(&recomputed, threshold) {
+    }
+    if let Some((parent_shift, parent_score)) = outcome.re_rated_parent {
+        if !strictly_better(outcome.shift, outcome.error, parent_shift, parent_score) {
             return Verdict::rejected_with_claim(
-                Reason::BelowFloor,
-                "child is below the frame-0 floor",
+                Reason::ParentNotBetter,
+                "recomputed child does not strictly beat its parent on this task data",
                 Some(recomputed),
                 claimed,
                 Some(threshold),
             );
         }
+    }
+    if !admissible_with(&recomputed, threshold) {
+        return Verdict::rejected_with_claim(
+            Reason::BelowFloor,
+            "child is below the frame-0 floor",
+            Some(recomputed),
+            claimed,
+            Some(threshold),
+        );
     }
 
     Verdict::accepted_live(recomputed, claimed, threshold)
@@ -1415,8 +1439,8 @@ fn parent_is_stale(
     // Protocol freshness applies to the child's anchor, not to the age of the
     // parent network. A shift-0 parent can be re-rated on current task data.
     !in_window(lease_anchor_tick)
-        || parent_tick > lease_anchor_tick
-        || parent_anchor_tick.is_some_and(|anchor| anchor > lease_anchor_tick)
+        || parent_tick >= tick
+        || parent_anchor_tick.is_some_and(|anchor| anchor > tick)
 }
 
 async fn load_root(pool: &PgPool, epoch: i64, identity: &str) -> Result<RootRow, Failure> {
@@ -1571,6 +1595,7 @@ mod tests {
             shift,
             ann_digest: [0xAB; 32],
             ann: None,
+            re_rated_parent: None,
         }
     }
 

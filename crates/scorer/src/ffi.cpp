@@ -298,4 +298,31 @@ uint32_t gp_scorer_score_from_parent(gp_scorer* handle, const uint8_t* parent_an
     return GP_STATUS_OK;
 }
 
+uint32_t gp_scorer_parent_rating(gp_scorer* handle, const uint8_t* parent_ann,
+                                     std::size_t parent_len, uint32_t parent_shift,
+                                     uint32_t limit, gp_result* result) {
+    if (handle == nullptr || parent_ann == nullptr || result == nullptr) {
+        return GP_STATUS_ARGUMENT;
+    }
+    std::memset(result, 0, sizeof(*result));
+    if (parent_len != gp::ANN_BYTES) {
+        result->status = GP_STATUS_PARENT;
+        result->reason = GP_STATUS_PARENT;
+        return GP_STATUS_PARENT;
+    }
+    if (limit > gp::SHIFT_CAP || parent_shift > limit) {
+        result->status = GP_STATUS_ARGUMENT;
+        result->reason = GP_STATUS_ARGUMENT;
+        return GP_STATUS_ARGUMENT;
+    }
+    gp::Ann parent;
+    std::memcpy(&parent, parent_ann, sizeof(parent));
+    const gp::Rating rating =
+        handle->engine->rating_from_parent(parent, parent_shift, limit);
+    result->error = rating.error;
+    result->shift = rating.shift;
+    result->valid = rating.valid() ? 1 : 0;
+    return rating.valid() ? GP_STATUS_OK : GP_STATUS_TIMEOUT;
+}
+
 }  // extern "C"
