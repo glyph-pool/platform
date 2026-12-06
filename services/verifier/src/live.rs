@@ -42,14 +42,7 @@ pub(crate) struct CachedOutcome {
     pub re_rated_parent: Option<(u32, u32)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    lease: String,
-    nonce: [u8; 32],
-}
-
 struct CacheEntry {
-    fingerprint: [u8; 32],
     seq: u64,
     outcome: CachedOutcome,
 }
@@ -59,9 +52,9 @@ type InFlight = Arc<watch::Sender<Option<Arc<CachedOutcome>>>>;
 
 #[derive(Default)]
 struct ReplayCache {
-    entries: HashMap<CacheKey, CacheEntry>,
-    order: VecDeque<(CacheKey, u64)>,
-    in_flight: HashMap<(CacheKey, [u8; 32]), InFlight>,
+    entries: HashMap<[u8; 32], CacheEntry>,
+    order: VecDeque<([u8; 32], u64)>,
+    in_flight: HashMap<[u8; 32], InFlight>,
     seq: u64,
 }
 
@@ -75,26 +68,24 @@ enum CacheLookup {
 }
 
 impl ReplayCache {
-    fn lookup(&mut self, key: &CacheKey, fingerprint: &[u8; 32]) -> CacheLookup {
-        if let Some(entry) = self.entries.get(key) {
-            if entry.fingerprint == *fingerprint {
-                return CacheLookup::Ready(entry.outcome.clone());
-            }
-            // Trusted inputs changed under the same lease+nonce: the cached
-            // replay is no longer evidence for this request.
-            self.entries.remove(key);
+    /// The fingerprint digests every input the walk consumes, so it is a
+    /// complete cache key on its own: two leases that resolve to identical
+    /// trusted inputs share one replay, and no field outside the digest can
+    /// alias the result.
+    fn lookup(&mut self, fingerprint: &[u8; 32]) -> CacheLookup {
+        if let Some(entry) = self.entries.get(fingerprint) {
+            return CacheLookup::Ready(entry.outcome.clone());
         }
-        if let Some(sender) = self.in_flight.get(&(key.clone(), *fingerprint)) {
+        if let Some(sender) = self.in_flight.get(fingerprint) {
             return CacheLookup::Wait(sender.subscribe());
         }
         let (sender, _receiver) = watch::channel(None);
-        self.in_flight
-            .insert((key.clone(), *fingerprint), Arc::new(sender));
+        self.in_flight.insert(*fingerprint, Arc::new(sender));
         CacheLookup::Lead
     }
 
-    fn publish(&mut self, key: &CacheKey, fingerprint: &[u8; 32], outcome: Option<CachedOutcome>) {
-        if let Some(sender) = self.in_flight.remove(&(key.clone(), *fingerprint)) {
+    fn publish(&mut self, fingerprint: &[u8; 32], outcome: Option<CachedOutcome>) {
+        if let Some(sender) = self.in_flight.remove(fingerprint) {
             let _ = sender.send(outcome.clone().map(Arc::new));
         }
         let Some(outcome) = outcome else {
@@ -102,15 +93,9 @@ impl ReplayCache {
         };
         self.seq += 1;
         let seq = self.seq;
-        self.entries.insert(
-            key.clone(),
-            CacheEntry {
-                fingerprint: *fingerprint,
-                seq,
-                outcome,
-            },
-        );
-        self.order.push_back((key.clone(), seq));
+        self.entries
+            .insert(*fingerprint, CacheEntry { seq, outcome });
+        self.order.push_back((*fingerprint, seq));
         while self.order.len() > MAX_CACHED_REPLAYS {
             let Some((old_key, old_seq)) = self.order.pop_front() else {
                 break;
@@ -129,6 +114,58 @@ impl ReplayCache {
 type PoolSlot = Option<([u8; 32], Arc<Vec<u8>>)>;
 type RootSlot = Option<([u8; 32], [u8; 32], Arc<Vec<u8>>)>;
 
+/// Replay slots for this process. One walk saturates a physical core, and two
+/// hyperthreads on the same core inflate each walk without raising aggregate
+/// throughput, so prefer the physical core count when the platform exposes
+/// SMT topology and still honor a smaller cgroup/CPU-set allowance.
+fn replay_permits() -> usize {
+    let logical = std::thread::available_parallelism()
+        .map(|value| value.get())
+        .unwrap_or(1)
+        .max(1);
+    physical_cores().map_or(logical, |physical| physical.min(logical))
+}
+
+fn physical_cores() -> Option<usize> {
+    use std::collections::BTreeSet;
+
+    let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let mut groups: BTreeSet<Vec<usize>> = BTreeSet::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix("cpu")) else {
+            continue;
+        };
+        if rest.is_empty() || !rest.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(list) = std::fs::read_to_string(entry.path().join("topology/thread_siblings_list"))
+        else {
+            continue;
+        };
+        let mut ids: Vec<usize> = Vec::new();
+        for token in list.trim().split(',') {
+            match token.split_once('-') {
+                Some((start, end)) => {
+                    if let (Ok(start), Ok(end)) = (start.parse::<usize>(), end.parse::<usize>()) {
+                        ids.extend(start..=end);
+                    }
+                }
+                None => {
+                    if let Ok(id) = token.parse() {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        ids.sort_unstable();
+        if !ids.is_empty() {
+            groups.insert(ids);
+        }
+    }
+    (!groups.is_empty()).then_some(groups.len())
+}
+
 /// Process-wide live state: the verified-replay cache, the epoch RNG pool
 /// cache (536 MB built once per seed, not once per request) and the replay
 /// concurrency limit. None of it can bypass trust checks: the cache key is
@@ -137,7 +174,7 @@ pub struct LiveState {
     cache: Mutex<ReplayCache>,
     pool: Mutex<PoolSlot>,
     root: Mutex<RootSlot>,
-    slots: Semaphore,
+    slots: Arc<Semaphore>,
 }
 
 impl Default for LiveState {
@@ -148,15 +185,12 @@ impl Default for LiveState {
 
 impl LiveState {
     pub fn new() -> Self {
-        let permits = std::thread::available_parallelism()
-            .map(|value| value.get())
-            .unwrap_or(1)
-            .max(1);
+        let permits = replay_permits();
         Self {
             cache: Mutex::new(ReplayCache::default()),
             pool: Mutex::new(None),
             root: Mutex::new(None),
-            slots: Semaphore::new(permits),
+            slots: Arc::new(Semaphore::new(permits)),
         }
     }
 
@@ -207,32 +241,36 @@ impl LiveState {
         Some(ann)
     }
 
-    fn guard<'a>(&'a self, key: &CacheKey, fingerprint: &[u8; 32]) -> PublishGuard<'a> {
+    /// Ownership guard: the in-flight marker moves into the blocking replay
+    /// with the guard, so a cancelled HTTP request does not discard a walk
+    /// another request is already waiting on.
+    fn guard(self: &Arc<Self>, fingerprint: [u8; 32]) -> PublishGuard {
         PublishGuard {
-            live: self,
-            key: key.clone(),
-            fingerprint: *fingerprint,
+            live: Arc::clone(self),
+            fingerprint,
             finished: false,
         }
     }
 
-    fn lookup(&self, key: &CacheKey, fingerprint: &[u8; 32]) -> CacheLookup {
+    fn lookup(&self, fingerprint: &[u8; 32]) -> CacheLookup {
         self.cache
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .lookup(key, fingerprint)
+            .lookup(fingerprint)
     }
 
-    fn publish(&self, key: &CacheKey, fingerprint: &[u8; 32], outcome: Option<CachedOutcome>) {
+    fn publish(&self, fingerprint: &[u8; 32], outcome: Option<CachedOutcome>) {
         self.cache
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
-            .publish(key, fingerprint, outcome);
+            .publish(fingerprint, outcome);
     }
 
-    async fn acquire(&self) -> tokio::sync::SemaphorePermit<'_> {
-        self.slots
-            .acquire()
+    /// The permit is owned by the replay, not the request future: a client
+    /// disconnect must not free a CPU slot while the walk still runs.
+    async fn acquire(&self) -> tokio::sync::OwnedSemaphorePermit {
+        Arc::clone(&self.slots)
+            .acquire_owned()
             .await
             .expect("replay semaphore is never closed")
     }
@@ -784,12 +822,7 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
         parent_rating,
         &ann_identity,
     );
-    let key = CacheKey {
-        lease: request.lease_id.clone(),
-        nonce,
-    };
-
-    let outcome = match service.live.lookup(&key, &fingerprint) {
+    let outcome = match service.live.lookup(&fingerprint) {
         CacheLookup::Ready(outcome) => {
             service.metrics.record_cache_hit();
             Some(outcome)
@@ -808,10 +841,9 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
                 }
                 None => {
                     service.metrics.record_cache_miss();
-                    let mut guard = service.live.guard(&key, &fingerprint);
                     replay(
                         service,
-                        &mut guard,
+                        service.live.guard(fingerprint),
                         ReplayInput {
                             seed,
                             targets,
@@ -831,10 +863,9 @@ pub async fn verify(service: &Service, request: &LiveRequest) -> Result<Verdict,
         }
         CacheLookup::Lead => {
             service.metrics.record_cache_miss();
-            let mut guard = service.live.guard(&key, &fingerprint);
             replay(
                 service,
-                &mut guard,
+                service.live.guard(fingerprint),
                 ReplayInput {
                     seed,
                     targets,
@@ -976,102 +1007,109 @@ enum ReplayFailure {
     Refused(glyph_pool_scorer::ScorerError),
 }
 
-/// Publishes a failure if the replay future is dropped (request cancelled)
-/// or panics, so waiters never block on an orphaned in-flight marker.
-struct PublishGuard<'a> {
-    live: &'a LiveState,
-    key: CacheKey,
+/// Publishes the replay outcome from inside the blocking task. Because the
+/// guard moves with the work, cancelling the HTTP request that asked for the
+/// walk neither removes the in-flight marker nor discards the finished
+/// result: a retry finds the same marker, waits, and reuses the walk.
+struct PublishGuard {
+    live: Arc<LiveState>,
     fingerprint: [u8; 32],
     finished: bool,
 }
 
-impl PublishGuard<'_> {
+impl PublishGuard {
     fn finish(&mut self, outcome: Option<CachedOutcome>) {
         self.finished = true;
-        self.live.publish(&self.key, &self.fingerprint, outcome);
+        self.live.publish(&self.fingerprint, outcome);
     }
 }
 
-impl Drop for PublishGuard<'_> {
+impl Drop for PublishGuard {
     fn drop(&mut self) {
         if !self.finished {
-            self.live.publish(&self.key, &self.fingerprint, None);
+            self.live.publish(&self.fingerprint, None);
         }
     }
+}
+
+fn run_replay(live: &LiveState, input: ReplayInput) -> Result<CachedOutcome, ReplayFailure> {
+    let pool = live.epoch_pool(&input.seed);
+    let mut scorer = Scorer::new_targets_with_pool(
+        &input.seed,
+        &input.targets[..input.required],
+        input.config,
+        Engine::Scalar,
+        pool,
+    )
+    .map_err(ReplayFailure::Build)?;
+    let outcome = scorer
+        .compute_from_parent(
+            &input.parent_ann,
+            input.parent_shift,
+            input.shift_limit,
+            &input.pubkey,
+            &input.nonce,
+            &input.anchor,
+            true,
+        )
+        .map_err(ReplayFailure::Refused)?;
+    let re_rated_parent = if input.parent_ann.len() == ann_bytes() {
+        Some(
+            scorer
+                .parent_rating(&input.parent_ann, input.parent_shift, input.shift_limit)
+                .map_err(ReplayFailure::Refused)?,
+        )
+    } else {
+        None
+    };
+    Ok(CachedOutcome {
+        valid: outcome.valid,
+        error: outcome.error,
+        shift: outcome.shift,
+        ann_digest: outcome.ann_digest,
+        ann: outcome.ann,
+        re_rated_parent,
+    })
 }
 
 /// Run one exact replay on the blocking pool. The scorer is neither `Send`
 /// nor `Sync`, so it is created and dropped inside the closure; only the
-/// replay inputs and the tiny result cross threads.
+/// replay inputs and the tiny result cross threads. The permit and the publish
+/// guard are owned by the closure, so a cancelled request cannot free a CPU
+/// slot while the walk still runs or throw the completed walk away.
 async fn replay(
     service: &Service,
-    guard: &mut PublishGuard<'_>,
+    guard: PublishGuard,
     input: ReplayInput,
 ) -> Result<Option<CachedOutcome>, Failure> {
-    let _permit = service.live.acquire().await;
-    let started = Instant::now();
-    let seed = input.seed;
+    let permit = service.live.acquire().await;
     let live = Arc::clone(&service.live);
+    let metrics = service.metrics.clone();
     let joined = tokio::task::spawn_blocking(move || {
-        let pool = live.epoch_pool(&seed);
-        let mut scorer = Scorer::new_targets_with_pool(
-            &seed,
-            &input.targets[..input.required],
-            input.config,
-            Engine::Scalar,
-            pool,
-        )
-        .map_err(ReplayFailure::Build)?;
-        let outcome = scorer
-            .compute_from_parent(
-                &input.parent_ann,
-                input.parent_shift,
-                input.shift_limit,
-                &input.pubkey,
-                &input.nonce,
-                &input.anchor,
-                true,
-            )
-            .map_err(ReplayFailure::Refused)?;
-        let re_rated_parent = if input.parent_ann.len() == ann_bytes() {
-            Some(
-                scorer
-                    .parent_rating(&input.parent_ann, input.parent_shift, input.shift_limit)
-                    .map_err(ReplayFailure::Refused)?,
-            )
-        } else {
-            None
-        };
-        Ok::<_, ReplayFailure>((outcome, re_rated_parent))
+        let _permit = permit;
+        let started = Instant::now();
+        let result = run_replay(&live, input);
+        metrics.record_replay(started.elapsed());
+        let mut guard = guard;
+        match &result {
+            Ok(cached) => guard.finish(Some(cached.clone())),
+            Err(_) => guard.finish(None),
+        }
+        result
     })
     .await;
-    service.metrics.record_replay(started.elapsed());
     match joined {
-        Ok(Ok((outcome, re_rated_parent))) => {
-            let cached = CachedOutcome {
-                valid: outcome.valid,
-                error: outcome.error,
-                shift: outcome.shift,
-                ann_digest: outcome.ann_digest,
-                ann: outcome.ann,
-                re_rated_parent,
-            };
-            guard.finish(Some(cached.clone()));
-            Ok(Some(cached))
-        }
+        Ok(Ok(cached)) => Ok(Some(cached)),
         Ok(Err(ReplayFailure::Build(error))) => {
             tracing::warn!(%error, "live replay could not start");
-            guard.finish(None);
             Err(Failure::NotConfigured)
         }
         Ok(Err(ReplayFailure::Refused(error))) => {
             tracing::debug!(%error, "live replay refused");
-            guard.finish(None);
             Ok(None)
         }
         Err(error) => {
             tracing::warn!(%error, "live replay task failed");
-            guard.finish(None);
             Err(Failure::Internal("replay task failed".to_owned()))
         }
     }
