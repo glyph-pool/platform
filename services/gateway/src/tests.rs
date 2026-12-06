@@ -2291,6 +2291,134 @@ mod stream {
         assert_eq!(verdict_frame["verdict"], verdict());
     }
 
+    async fn send_lease_request(socket: &mut Client, seq: u64) {
+        send_envelope(
+            socket,
+            proto::Envelope::new(
+                seq,
+                ProtoBody::LeaseRequest(proto::LeaseRequest {
+                    want: 1,
+                    max_cpu_ms: 0,
+                    epoch: 0,
+                }),
+            ),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn binary_no_eligible_identity_is_no_lease_and_polling_continues() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/leases:pull"))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_json(json!({"error": "no_eligible_identity"})),
+            )
+            .mount(&mock)
+            .await;
+        let app = router(GatewayState::new(Metrics::new("gateway")).with_loopback_url(mock.uri()));
+        let (_worker_id, token) = register(&app, "rig-stream").await;
+        let base = serve(app).await;
+
+        let (mut socket, _) = connect(&base, "/v1/stream", &token, Some(proto::SUBPROTOCOL)).await;
+        let _ = next_envelope(&mut socket).await;
+        for seq in 1..=2 {
+            send_lease_request(&mut socket, seq).await;
+            match next_envelope(&mut socket).await.body {
+                Some(ProtoBody::NoLease(_)) => {}
+                other => panic!("expected no lease, got {other:?}"),
+            }
+        }
+        let requests = mock.received_requests().await.expect("mock requests");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.url.path() == "/v1/leases:pull")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_no_eligible_identity_is_no_lease() {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/leases:pull"))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_json(json!({"error": "no_eligible_identity"})),
+            )
+            .mount(&mock)
+            .await;
+        let app = router(GatewayState::new(Metrics::new("gateway")).with_loopback_url(mock.uri()));
+        let (_worker_id, token) = register(&app, "rig-stream").await;
+        let base = serve(app).await;
+
+        let (mut socket, _) = connect(&base, "/ws/miner", &token, None).await;
+        let welcome = next_text(&mut socket).await;
+        assert_eq!(welcome["type"], "welcome");
+        for _ in 0..2 {
+            socket
+                .send(WsMessage::Text(
+                    json!({"type": "lease_request", "max_leases": 1})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            let reply = next_text(&mut socket).await;
+            assert_eq!(reply["type"], "no_lease");
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_backend_errors_keep_auth_and_status_codes_distinct() {
+        let cases = [
+            (
+                401u16,
+                json!({"error": "invalid_token"}),
+                ErrorCode::AuthFailed,
+                "invalid_token",
+            ),
+            (
+                400u16,
+                json!({"error": "worker_mismatch"}),
+                ErrorCode::Internal,
+                "worker_mismatch",
+            ),
+            (
+                503u16,
+                json!({"error": "scheduler_unavailable"}),
+                ErrorCode::UpstreamUnavailable,
+                "scheduler_unavailable",
+            ),
+        ];
+        for (status, body, expected_code, expected_message) in cases {
+            let mock = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/leases:pull"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .mount(&mock)
+                .await;
+            let app =
+                router(GatewayState::new(Metrics::new("gateway")).with_loopback_url(mock.uri()));
+            let (_worker_id, token) = register(&app, "rig-stream").await;
+            let base = serve(app).await;
+
+            let (mut socket, _) =
+                connect(&base, "/v1/stream", &token, Some(proto::SUBPROTOCOL)).await;
+            let _ = next_envelope(&mut socket).await;
+            send_lease_request(&mut socket, 1).await;
+            match next_envelope(&mut socket).await.body {
+                Some(ProtoBody::Error(error)) => {
+                    assert_eq!(error.code, expected_code as i32, "status {status}");
+                    assert_eq!(error.message, expected_message, "status {status}");
+                    assert!(!error.fatal);
+                }
+                other => panic!("status {status}: expected an error, got {other:?}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn binary_ping_gets_pong() {
         let (base, _worker_id, token, _mock) = setup().await;

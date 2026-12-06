@@ -547,13 +547,13 @@ async fn ws_binary_session(
                                 let _ = send_proto(&mut socket, reply).await;
                             }
                             Err(code) => {
-                                let code = proto_error_code(code);
+                                let mapped = proto_error_code(&code);
                                 let _ = send_ws_error(
                                     &mut socket,
                                     seq,
                                     &correlation,
-                                    code,
-                                    code.as_str(),
+                                    mapped,
+                                    &code,
                                     false,
                                 )
                                 .await;
@@ -603,13 +603,13 @@ async fn ws_binary_session(
                                 .await;
                             }
                             Err(code) => {
-                                let code = proto_error_code(code);
+                                let mapped = proto_error_code(&code);
                                 let _ = send_ws_error(
                                     &mut socket,
                                     seq,
                                     &correlation,
-                                    code,
-                                    code.as_str(),
+                                    mapped,
+                                    &code,
                                     false,
                                 )
                                 .await;
@@ -701,10 +701,16 @@ async fn fail_proto_session(
         .await;
 }
 
-fn proto_error_code(code: &'static str) -> ErrorCode {
+fn proto_error_code(code: &str) -> ErrorCode {
     match code {
-        "invalid_token" => ErrorCode::AuthFailed,
-        "backend_unavailable" => ErrorCode::UpstreamUnavailable,
+        "invalid_token" | "missing_bearer_token" => ErrorCode::AuthFailed,
+        "rate_limited" => ErrorCode::RateLimited,
+        "lease_unknown" => ErrorCode::LeaseUnknown,
+        "lease_expired" => ErrorCode::LeaseExpired,
+        "backend_unavailable"
+        | "scheduler_unavailable"
+        | "database_unavailable"
+        | "leases_not_configured" => ErrorCode::UpstreamUnavailable,
         _ => ErrorCode::Internal,
     }
 }
@@ -854,12 +860,12 @@ async fn ws_forward(
     token: &str,
     path: &str,
     body: serde_json::Value,
-) -> Result<Option<serde_json::Value>, &'static str> {
-    let body = serde_json::to_vec(&body).map_err(|_| "backend_malformed")?;
+) -> Result<Option<serde_json::Value>, String> {
+    let body = serde_json::to_vec(&body).map_err(|_| "backend_malformed".to_owned())?;
     let Some(bytes) = ws_post(state, token, path, body).await? else {
         return Ok(None);
     };
-    let value = serde_json::from_slice(&bytes).map_err(|_| "backend_malformed")?;
+    let value = serde_json::from_slice(&bytes).map_err(|_| "backend_malformed".to_owned())?;
     Ok(Some(value))
 }
 
@@ -871,7 +877,7 @@ async fn ws_forward_bytes(
     token: &str,
     path: &str,
     body: Vec<u8>,
-) -> Result<Option<Vec<u8>>, &'static str> {
+) -> Result<Option<Vec<u8>>, String> {
     ws_post(state, token, path, body).await
 }
 
@@ -880,7 +886,7 @@ async fn ws_post(
     token: &str,
     path: &str,
     body: Vec<u8>,
-) -> Result<Option<Vec<u8>>, &'static str> {
+) -> Result<Option<Vec<u8>>, String> {
     let base = state
         .loopback_url
         .clone()
@@ -895,7 +901,7 @@ async fn ws_post(
         .body(body)
         .send()
         .await
-        .map_err(|_| "backend_unavailable")?;
+        .map_err(|_| "backend_unavailable".to_owned())?;
     if response.status() == reqwest::StatusCode::NO_CONTENT {
         return Ok(None);
     }
@@ -903,20 +909,45 @@ async fn ws_post(
         let status = response.status();
         let bytes = response.bytes().await.unwrap_or_default();
         let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-        let code = value
+        let backend_code = value
             .as_ref()
             .and_then(|value| value.get("error"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("backend_error");
-        tracing::warn!(%status, code, "ws backend request failed");
-        return Err(if status == reqwest::StatusCode::UNAUTHORIZED {
+            .and_then(serde_json::Value::as_str);
+        // The scheduler has no free identity for this worker right now. That
+        // is normal back-pressure, not a transport failure: answer `no lease`
+        // so the miner waits for the next poll instead of erroring.
+        if path == "/v1/leases:pull"
+            && status == reqwest::StatusCode::NOT_FOUND
+            && backend_code == Some("no_eligible_identity")
+        {
+            tracing::debug!("scheduler has no eligible identity; returning no lease");
+            return Ok(None);
+        }
+        let code = if status == reqwest::StatusCode::UNAUTHORIZED {
             "invalid_token"
         } else {
-            "backend_error"
-        });
+            backend_code.unwrap_or_else(|| default_backend_code(status))
+        };
+        tracing::warn!(%status, code, "ws backend request failed");
+        return Err(code.to_owned());
     }
-    let bytes = response.bytes().await.map_err(|_| "backend_malformed")?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| "backend_malformed".to_owned())?;
     Ok(Some(bytes.to_vec()))
+}
+
+/// Stable gateway code for a backend status whose body carried no `error`.
+fn default_backend_code(status: reqwest::StatusCode) -> &'static str {
+    match status {
+        reqwest::StatusCode::BAD_REQUEST => "bad_request",
+        reqwest::StatusCode::FORBIDDEN => "forbidden",
+        reqwest::StatusCode::NOT_FOUND => "not_found",
+        reqwest::StatusCode::CONFLICT => "lease_conflict",
+        reqwest::StatusCode::TOO_MANY_REQUESTS => "rate_limited",
+        _ => "backend_error",
+    }
 }
 
 async fn register_worker(
