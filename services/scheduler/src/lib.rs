@@ -527,6 +527,11 @@ async fn status(State(state): State<SchedulerState>) -> Json<Value> {
         "seat_mode": state.seat_mode.as_str(),
         "explore_percent": state.explore_percent,
         "frontier_top_n": state.frontier_top_n,
+        "root_attempts": state.root_attempts,
+        "parent_attempts": state.parent_attempts,
+        "parent_score_band": state.parent_score_band,
+        "focus_size": state.focus_size,
+        "allowlist_size": state.identity_allowlist.len(),
         "ant_colony": {
             "pheromone_min": state.ant_colony.pheromone_min,
             "pheromone_weight": state.ant_colony.pheromone_weight,
@@ -721,6 +726,7 @@ async fn grant(
             let record = json!({
                 "identity": lease.identity,
                 "parent_tick": lease.parent_tick,
+                "anchor_tick": lease.anchor_tick,
                 "parent_index": if matches!(
                     parent_reason,
                     ParentReason::BootstrapRoot | ParentReason::Reroot
@@ -733,6 +739,7 @@ async fn grant(
                 "seat_reason": seat_reason,
                 "seat_mode": state.seat_mode.as_str(),
                 "phase": search_plan.map(|plan| plan.phase.clone()),
+                "attempts": search_plan.map(|plan| plan.attempts),
                 "reroot": search_plan.map(|plan| plan.reroot),
                 "arm_l": search_plan.map(|plan| plan.arm_l),
                 "arm_k": search_plan.map(|plan| plan.arm_k),
@@ -1047,15 +1054,16 @@ async fn select_lease(
     .await?;
 
     // A preferred parent must be a verified tree node whose stored parent ANN
-    // is indexed, alive within the anchor freshness window, readable by this
-    // task's shift limit, below the child cap, and without an active child
-    // lease. If none qualifies, the lease stays a virtual-root child.
+    // is indexed and readable by this task's shift limit, below the child cap,
+    // and without an active child lease. Only the child anchor is
+    // freshness-constrained: an older parent network is re-rated by the
+    // verifier on the child's task data. If none qualifies, the lease stays a
+    // virtual-root child.
     let (parent, parent_reason, plateau_signal) = load_parent_node(
         state,
         context.epoch,
         &seat.identity,
         context.tick,
-        context.freshness_window,
         shift_limit,
         context.max_children_per_parent,
         state.explore_this_lease(ordinal),
@@ -1184,8 +1192,7 @@ async fn select_lease(
     let parent_attempts = parent.as_ref().map_or(0, |node| node.attempts.max(0));
     let ticks_since_improvement = parent
         .as_ref()
-        .and_then(|node| node.last_improvement_tick)
-        .map(|improved| context.tick.saturating_sub(improved));
+        .map(|node| context.tick.saturating_sub(node.last_improvement_tick.unwrap_or(node.tick)));
     let lease_nonce_count = if parent.is_some() {
         let full = state.parent_nonce_count;
         if state.successive_halving {
@@ -1478,7 +1485,6 @@ async fn load_parent_node(
     epoch: i64,
     identity: &str,
     tick: i64,
-    freshness_window: i64,
     shift_limit: i64,
     max_children: i64,
     explore: bool,
@@ -1486,7 +1492,6 @@ async fn load_parent_node(
     top_n: usize,
     parent_attempts: i64,
 ) -> Result<(Option<ParentNode>, ParentReason, bool), GrantError> {
-    let min_anchor = tick.saturating_sub(freshness_window.max(0));
     // Fetch parents up to twice the plateau budget so Rust can label an
     // exhausted parent as a reroot instead of silently treating it as an
     // identity with no tree at all.
@@ -1510,7 +1515,11 @@ async fn load_parent_node(
                     AND child.parent_tick = n.self_tick
                     AND child.parent_index = n.self_index
                     AND child.score IS NOT NULL
-                    AND child.score < n.score) AS last_improvement_tick
+                    AND child.shift IS NOT NULL
+                    AND (
+                        child.shift > n.shift
+                        OR (child.shift = n.shift AND child.score < n.score)
+                    )) AS last_improvement_tick
            FROM tree_nodes n
            JOIN parent_anns p
              ON p.epoch = n.epoch
@@ -1519,25 +1528,25 @@ async fn load_parent_node(
           WHERE n.epoch = $1
             AND n.identity = $2
             AND NOT (n.self_tick = 0 AND n.self_index = 4294967295)
-            AND n.self_tick <= $4
+            AND n.self_tick <= $3
             AND n.anchor_tick IS NOT NULL
-            AND n.anchor_tick <= $4
+            AND n.anchor_tick <= $3
             AND n.shift IS NOT NULL
             AND n.shift >= 0
-            AND n.shift <= $5
+            AND n.shift <= $4
             AND n.score IS NOT NULL
-            AND ($6 = 0 OR COALESCE(n.child_count, 0) < $6)
+            AND ($5 = 0 OR COALESCE(n.child_count, 0) < $5)
             AND p.status = 'ok'
             AND p.ann_hex IS NOT NULL
             AND (
-                $8 = 0
+                $7 = 0
                 OR (
                     SELECT count(*)
                       FROM leases attempted
                      WHERE attempted.epoch = n.epoch
                        AND attempted.parent_tick = n.self_tick
                        AND attempted.parent_index = n.self_index
-                ) < $8
+                ) < $7
             )
             AND NOT EXISTS (
                 SELECT 1 FROM leases l
@@ -1545,21 +1554,20 @@ async fn load_parent_node(
                    AND l.parent_tick = n.self_tick
                    AND l.parent_index = n.self_index
                    AND l.status IN ('issued', 'active', 'submitted', 'settled')
-                   AND l.expires_at_tick > $4
+                   AND l.expires_at_tick > $3
             )
             AND NOT EXISTS (
                 SELECT 1 FROM lease_reservations r
                  WHERE r.epoch = n.epoch
                    AND r.parent_tick = n.self_tick
                    AND r.parent_index = n.self_index
-                   AND r.expires_at_tick > $4
+                   AND r.expires_at_tick > $3
             )
           ORDER BY n.shift DESC, n.score ASC, n.self_tick DESC, n.self_index DESC
-          LIMIT $7",
+          LIMIT $6",
     )
     .bind(epoch)
     .bind(identity)
-    .bind(min_anchor)
     .bind(tick)
     .bind(shift_limit)
     .bind(max_children)
@@ -1658,14 +1666,13 @@ async fn load_parent_node(
     }
 
     // Smart reroot: drop parents that have consumed their attempt budget or
-    // have not improved for the plateau tick window. If every candidate is
-    // stale, the lease becomes a fresh virtual-root child instead of looping
-    // on the same exhausted node.
+    // have not improved for the plateau tick window. A parent that has never
+    // produced an improving child ages from its own acceptance tick; otherwise
+    // `None` would make such a dead end immortal under the default policy.
     let mut viable = Vec::with_capacity(nodes.len());
     for node in nodes {
-        let ticks_since_improvement = node
-            .last_improvement_tick
-            .map(|improved| tick.saturating_sub(improved));
+        let since = tick.saturating_sub(node.last_improvement_tick.unwrap_or(node.tick));
+        let ticks_since_improvement = Some(since);
         if !policy::plateaued(
             node.attempts,
             parent_attempts,

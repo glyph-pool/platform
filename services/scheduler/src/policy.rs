@@ -623,7 +623,9 @@ pub fn parse_lk_arm(value: &str) -> Option<(u8, u8)> {
 ///
 /// A parent is abandoned when it has been attempted `plateau_attempts` times,
 /// or when at least two attempts have not improved it for `plateau_ticks`.
-/// Fresh parents (zero or one attempt) are never rerooted.
+/// Fresh parents (zero or one attempt) are never rerooted. The caller supplies
+/// `ticks_since_improvement`; a parent that never improved passes the age since
+/// its own acceptance tick, not `None`.
 pub fn plateaued(
     attempts: i64,
     plateau_attempts: i64,

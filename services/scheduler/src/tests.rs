@@ -222,6 +222,45 @@ fn app_with_ant_colony(
     )
 }
 
+/// Router configured like the live focus experiment: one allowlisted identity,
+/// one frontier slot, no exploration/UCT, a fixed L/K arm, and the live plateau
+/// knobs passed explicitly so tests can shrink them.
+fn app_with_focus_policy(
+    pool: PgPool,
+    parent_attempts: i64,
+    plateau_ticks: i64,
+    parent_score_band: i64,
+) -> Router {
+    let ant_colony = AntColonyConfig {
+        plateau_ticks,
+        stats_refresh_secs: 0,
+        ..AntColonyConfig::default()
+    };
+    router(
+        SchedulerState::new(
+            pool,
+            TOKEN,
+            Duration::from_secs(180),
+            &Metrics::new("scheduler"),
+        )
+        .with_identity_allowlist(vec!["A".repeat(60)])
+        .with_focus(
+            None,
+            0,
+            1,
+            32,
+            parent_attempts,
+            parent_score_band,
+            vec![(1, 0)],
+            0.0,
+            false,
+            false,
+        )
+        .with_seat_policy(SeatMode::Incumbent, 0, 1)
+        .with_ant_colony(ant_colony),
+    )
+}
+
 async fn grant(app: &Router, token: Option<&str>, worker_id: &str) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method("POST")
@@ -380,6 +419,98 @@ async fn seed_parent_full(
     .bind(shift)
     .bind(child_count)
     .bind(hex32("ee"))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_tree_node(
+    pool: &PgPool,
+    identity: &str,
+    tick: i64,
+    index: i64,
+    parent_tick: i64,
+    parent_index: i64,
+    anchor_tick: i64,
+    depth: i64,
+    score: i64,
+    shift: i64,
+    ann: &str,
+) {
+    let ann_bytes = hex_decode(ann);
+    let sha = super::sha256_hex(&ann_bytes);
+    sqlx::query(
+        "INSERT INTO parent_anns (
+            epoch, tick, index, status, ann_bytes, ann_sha256, ann_hex,
+            raw_sha256, raw_bytes, raw
+         ) VALUES (242, $1, $2, 'ok', $3, $4, $5, $4, '{}'::bytea, '{}'::jsonb)",
+    )
+    .bind(tick)
+    .bind(index)
+    .bind(ann_bytes.len() as i64)
+    .bind(&sha)
+    .bind(ann)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tree_nodes (
+            epoch, identity, self_tick, self_index, parent_tick, parent_index,
+            anchor_tick, depth, score, shift, child_count, nonce,
+            raw, raw_bytes, raw_sha256
+         ) VALUES (242, $1, $2, $3, $4, $5, $6, $7, $8, $9, 0, 'aa',
+                   '{}'::jsonb, '{}'::bytea, $10)",
+    )
+    .bind(identity)
+    .bind(tick)
+    .bind(index)
+    .bind(parent_tick)
+    .bind(parent_index)
+    .bind(anchor_tick)
+    .bind(depth)
+    .bind(score)
+    .bind(shift)
+    .bind(hex32("ee"))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Seed `count` historical leases against one parent. The plateau policy counts
+/// leases regardless of status, so this reproduces an exhausted attempt budget
+/// without tripping the one-in-flight indexes.
+async fn seed_attempt_leases(
+    pool: &PgPool,
+    identity: &str,
+    parent_tick: i64,
+    parent_index: i64,
+    count: i64,
+    status: &str,
+) {
+    sqlx::query(
+        "INSERT INTO workers (worker_id, name, version, token_hash)
+         VALUES ('w_plateau', 'worker', '0.1.0', 'hash-plateau')
+         ON CONFLICT (worker_id) DO NOTHING",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO leases (
+            lease_id, worker_id, identity, epoch, anchor_tick, nonce_start,
+            nonce_count, task_hash, status, expires_at_tick, parent_tick,
+            parent_index, task
+         ) SELECT 'l_attempt_' || g, w.id, $1, 242, 1000, 0, 16, 'task', $2,
+                  1, $3, $4, '{}'::jsonb
+             FROM workers w, generate_series(1, $5) g
+            WHERE w.worker_id = 'w_plateau'",
+    )
+    .bind(identity)
+    .bind(status)
+    .bind(parent_tick)
+    .bind(parent_index)
+    .bind(count)
     .execute(pool)
     .await
     .unwrap();
@@ -810,6 +941,10 @@ async fn status_exposes_the_seat_policy_and_last_selection() {
     assert_eq!(body["seat_mode"], "balanced");
     assert_eq!(body["explore_percent"], 100);
     assert_eq!(body["frontier_top_n"], 3);
+    assert_eq!(body["parent_attempts"], 0);
+    assert_eq!(body["parent_score_band"], 8760);
+    assert_eq!(body["focus_size"], 0);
+    assert_eq!(body["allowlist_size"], 0);
     assert_eq!(body["last_selection"]["identity"], "A".repeat(60));
     assert_eq!(body["last_selection"]["parent_reason"], "bootstrap_root");
     assert_eq!(body["last_selection"]["seat_reason"], "balanced_bootstrap");
@@ -1163,6 +1298,256 @@ async fn an_exhausted_parent_cap_triggers_a_root_reroot() {
     assert_eq!(body["lease"]["parent_reason"], "reroot");
     assert_eq!(body["lease"]["task"]["search_plan"]["phase"], "root");
     assert_eq!(body["lease"]["task"]["search_plan"]["reroot"], false);
+}
+
+#[tokio::test]
+async fn live_shape_keeps_the_dead_end_parent_and_reanchors() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    // Mirror the live 4067 plateau: the best node was accepted 20k ticks ago on
+    // an anchor that has since left the 15k freshness window. A worse sibling
+    // in the same shift is present and excluded by the zero score band. The
+    // 175 historical leases produced no candidate, so the miner's strict
+    // improvement gate can never satisfy this parent.
+    let parent_anchor = 92_884_979; // 92_900_000 - 15_021, just stale
+    seed_tree_node(
+        &pool,
+        &a,
+        92_880_000,
+        32,
+        92_000_000,
+        7,
+        parent_anchor,
+        8,
+        4067,
+        0,
+        "3b03",
+    )
+    .await;
+    seed_tree_node(
+        &pool,
+        &a,
+        92_881_000,
+        8,
+        92_000_000,
+        7,
+        parent_anchor + 500,
+        8,
+        4090,
+        0,
+        "3b04",
+    )
+    .await;
+    seed_attempt_leases(&pool, &a, 92_880_000, 32, 175, "released").await;
+
+    let app = app_with_focus_policy(pool.clone(), 1000, 1_000_000, 0);
+    let (status, body) = grant(&app, Some(TOKEN), "w_live").await;
+    assert_eq!(status, StatusCode::OK);
+    let lease = &body["lease"];
+    assert_eq!(lease["parent_tick"], 92_880_000);
+    assert_eq!(lease["parent_index"], 32);
+    assert_eq!(lease["task"]["parent_score"], 4067);
+    assert_eq!(lease["task"]["parent_shift"], 0);
+    let plan = &lease["task"]["search_plan"];
+    assert_eq!(plan["phase"], "tune");
+    assert_eq!(plan["attempts"], 175);
+    assert_eq!(plan["reroot"], false);
+    // The parent anchor is stale, so the child is re-anchored on the newest
+    // indexed task instead of reusing 92_884_979.
+    assert_eq!(lease["anchor_tick"], 1000);
+    let candidates: i64 = sqlx::query_scalar("SELECT count(*) FROM candidates")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(candidates, 0);
+
+    let (status, body) = get(&app, "/v1/scheduler/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["parent_attempts"], 1000);
+    assert_eq!(body["parent_score_band"], 0);
+    assert_eq!(body["focus_size"], 1);
+    assert_eq!(body["allowlist_size"], 1);
+    assert_eq!(body["last_selection"]["attempts"], 175);
+    assert_eq!(body["last_selection"]["anchor_tick"], 1000);
+}
+
+#[tokio::test]
+async fn a_never_improved_parent_ages_out_and_reroots() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    // Two attempts and no improving child ever. The parent has not improved for
+    // far longer than one plateau tick, so it must not be immortal.
+    seed_tree_node(&pool, &a, 500, 1, 400, 2, 1000, 1, 5000, 0, "aa").await;
+    seed_attempt_leases(&pool, &a, 500, 1, 2, "released").await;
+
+    let app = app_with_focus_policy(pool, 0, 1, 64);
+    let (status, body) = grant(&app, Some(TOKEN), "w_stale").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 0);
+    assert_eq!(body["lease"]["parent_reason"], "reroot");
+}
+
+#[tokio::test]
+async fn a_higher_shift_child_counts_as_a_recent_improvement() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    // The parent is old, but a child advanced one shift (a protocol improvement
+    // even though its error is higher). That recent improvement must keep the
+    // parent out of the no-improvement age bucket.
+    seed_tree_node(&pool, &a, 500, 1, 400, 2, 1000, 1, 5000, 0, "aa").await;
+    seed_tree_node(
+        &pool,
+        &a,
+        92_900_000,
+        2,
+        500,
+        1,
+        1000,
+        2,
+        6000,
+        69,
+        "bb",
+    )
+    .await;
+    seed_attempt_leases(&pool, &a, 500, 1, 2, "released").await;
+
+    let app = app_with_focus_policy(pool, 10, 1, 64);
+    let (status, body) = grant(&app, Some(TOKEN), "w_shift").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 500);
+    assert_eq!(body["lease"]["parent_index"], 1);
+    assert_eq!(body["lease"]["task"]["search_plan"]["attempts"], 2);
+}
+
+#[tokio::test]
+async fn a_fresh_parent_anchor_is_reused_for_the_child() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    let anchor_tick = 92_899_000;
+    sqlx::query(
+        "INSERT INTO anchors (epoch, tick, status, digest, raw, raw_bytes, raw_sha256)
+         VALUES (242, $1, 'ok', $2, '{}'::jsonb, '{}'::bytea, $3)",
+    )
+    .bind(anchor_tick)
+    .bind(hex32("44"))
+    .bind(hex32("cc"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO task_data (
+            epoch, anchor_tick, valid, tick, base_hour, shift_limit, targets,
+            data_hash, payload_hash, raw, raw_bytes
+         ) VALUES (242, $1, true, 92900000, 92800000, 68, $2, $3, $4,
+                   '{}'::jsonb, '{}'::bytea)",
+    )
+    .bind(anchor_tick)
+    .bind(targets_bits(68))
+    .bind(hex32("44"))
+    .bind(hex32("dd"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    seed_tree_node(
+        &pool,
+        &a,
+        92_880_000,
+        1,
+        92_000_000,
+        7,
+        anchor_tick,
+        3,
+        5000,
+        0,
+        "aa",
+    )
+    .await;
+
+    let app = app(pool);
+    let (status, body) = grant(&app, Some(TOKEN), "w_reuse").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["anchor_tick"], anchor_tick);
+    assert_eq!(body["lease"]["task"]["parent_ann"], "aa");
+    assert_eq!(body["lease"]["task"]["shift_limit"], 68);
+}
+
+#[tokio::test]
+async fn the_allowlist_binds_over_the_focus_shortlist() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    let b = "B".repeat(60);
+    seed_identity(&pool, 242, &b, true).await;
+    seed_root(&pool, 242, &b).await;
+
+    // Focus ranks A first (identity tie break), but the operator allowlist must
+    // restrict the seat lane to B.
+    let app = router(
+        SchedulerState::new(
+            pool,
+            TOKEN,
+            Duration::from_secs(180),
+            &Metrics::new("scheduler"),
+        )
+        .with_identity_allowlist(vec![b.clone()])
+        .with_focus(None, 196, 1, 32, 0, 64, Vec::new(), 0.0, false, false)
+        .with_seat_policy(SeatMode::Incumbent, 0, 4),
+    );
+    let (status, body) = grant(&app, Some(TOKEN), "w_allow").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["identity"], b);
+    assert_ne!(body["lease"]["identity"], a);
+}
+
+#[tokio::test]
+async fn focus_excludes_an_identity_already_below_the_safe_line() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    let b = "B".repeat(60);
+    seed_identity(&pool, 242, &b, true).await;
+    seed_root(&pool, 242, &b).await;
+    // B has the best tree score but it is already below the safe line
+    // (advance_threshold 3504 + margin 196), so focus must not start a new
+    // root there. A has no scored node and remains the only focus candidate.
+    seed_tree_node(&pool, &b, 500, 1, 400, 2, 1000, 1, 1000, 0, "aa").await;
+
+    let app = router(
+        SchedulerState::new(
+            pool,
+            TOKEN,
+            Duration::from_secs(180),
+            &Metrics::new("scheduler"),
+        )
+        .with_focus(None, 196, 1, 32, 0, 64, Vec::new(), 0.0, false, false)
+        .with_seat_policy(SeatMode::Incumbent, 0, 4),
+    );
+    let (status, body) = grant(&app, Some(TOKEN), "w_safe").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["identity"], a);
+    assert_ne!(body["lease"]["identity"], b);
 }
 
 fn hex_decode(value: &str) -> Vec<u8> {
