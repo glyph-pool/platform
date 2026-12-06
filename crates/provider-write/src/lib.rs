@@ -355,10 +355,29 @@ fn error_detail(body: &[u8]) -> String {
     struct Problem {
         title: Option<String>,
         detail: Option<String>,
+        errors: Option<Vec<ProblemField>>,
+    }
+    #[derive(Deserialize)]
+    struct ProblemField {
+        location: Option<String>,
+        message: Option<String>,
     }
     if let Ok(problem) = serde_json::from_slice::<Problem>(body) {
         if let Some(detail) = problem.detail {
             return sanitize(&detail);
+        }
+        // Provider 422s carry the actionable text in `errors[]` (one entry per
+        // rejected field); a generic `title` would otherwise hide it.
+        if let Some(field) = problem.errors.as_deref().and_then(|errors| errors.first()) {
+            let text = match (&field.location, &field.message) {
+                (Some(location), Some(message)) => format!("{location}: {message}"),
+                (Some(location), None) => location.clone(),
+                (None, Some(message)) => message.clone(),
+                (None, None) => String::new(),
+            };
+            if !text.is_empty() {
+                return sanitize(&text);
+            }
         }
         if let Some(title) = problem.title {
             return sanitize(&title);

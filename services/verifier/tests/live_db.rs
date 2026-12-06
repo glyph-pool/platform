@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use base64::Engine as _;
-use glyph_pool_scorer::{k12, Engine, GpConfig, Scorer};
+use glyph_pool_scorer::{ann_bytes, k12, Engine, GpConfig, Scorer};
 use glyph_pool_verifier::app;
 use glyph_pool_verifier::live::{self, LiveRequest};
 use glyph_pool_verifier::verify::Service;
@@ -423,6 +423,24 @@ async fn live_accepts_exact_claim_and_rejects_mutated_claim() {
     assert_eq!(
         ok.recomputed.as_ref().unwrap().child_ann_hash,
         seeded.ann_hash
+    );
+    // The accepted live replay retains the exact child ANN so the submitter
+    // can publish it as an extendable parent before the next indexer poll.
+    let recomputed = ok.recomputed.as_ref().unwrap();
+    let child_hex = recomputed
+        .child_ann_hex
+        .as_deref()
+        .expect("accepted live verdict carries child_ann_hex");
+    let child_ann = unhex(child_hex);
+    assert_eq!(child_ann.len(), ann_bytes());
+    let digest = k12(&child_ann);
+    assert_eq!(hex(&digest), recomputed.ann_digest);
+    assert_eq!(
+        recomputed.child_ann_hash,
+        format!(
+            "{:08x}",
+            u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
+        )
     );
 
     let wrong_score = live::verify(
@@ -1054,4 +1072,24 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+fn unhex(value: &str) -> Vec<u8> {
+    let value: Vec<u8> = value
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .collect();
+    value
+        .chunks(2)
+        .map(|pair| (hex_digit(pair[0]) << 4) | hex_digit(pair[1]))
+        .collect()
+}
+
+fn hex_digit(byte: u8) -> u8 {
+    match byte {
+        b'0'..=b'9' => byte - b'0',
+        b'a'..=b'f' => byte - b'a' + 10,
+        b'A'..=b'F' => byte - b'A' + 10,
+        _ => panic!("invalid hex digit"),
+    }
 }

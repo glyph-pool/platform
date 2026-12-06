@@ -354,6 +354,72 @@ mod database {
     }
 
     #[tokio::test]
+    async fn accepted_child_ann_is_published_with_exact_hashes() {
+        let Some(pool) = test_pool().await else {
+            eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+            return;
+        };
+        // The verifier retains the child ANN; only its exact bytes and their
+        // SHA-256 may reach `parent_anns`, never the K12 folded digest.
+        let ann_hex = "deadbeef";
+        seed(
+            &pool,
+            json!({
+                "status": "accepted",
+                "admissible": true,
+                "verdict": "accepted",
+                "recomputed": {"child_ann_hex": ann_hex}
+            }),
+        )
+        .await;
+
+        let server = MockServer::start().await;
+        mount_submit(&server, verdict("accepted", "accepted", 0, "ant-1")).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/ant/solutions/ant-1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(solution("ant-1", true, true)))
+            .mount(&server)
+            .await;
+
+        let state = with_providers(
+            state(config(SubmitterMode::Canary, &identity('A'))).with_database(pool.clone()),
+            &server,
+        );
+        state.initialize().await.unwrap();
+        let (status, body) = call(
+            router(state),
+            "POST",
+            "/v1/submitter/run",
+            Some("internal-token"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+
+        let row = sqlx::query(
+            "SELECT ann_bytes, ann_hex, ann_sha256, raw_sha256, raw_bytes
+               FROM parent_anns
+              WHERE epoch = 242 AND tick = 92900020 AND index = 4",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.get::<Option<i64>, _>("ann_bytes"), Some(4));
+        assert_eq!(
+            row.get::<Option<String>, _>("ann_hex").as_deref(),
+            Some(ann_hex)
+        );
+        assert_eq!(
+            row.get::<Option<String>, _>("ann_sha256").as_deref(),
+            Some("5f78c33274e43fa9de5659265c1d917e25c03722dcb0b8d27db8d5feaa813953")
+        );
+        assert_eq!(
+            row.get::<String, _>("raw_sha256"),
+            "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+        );
+        assert_eq!(row.get::<Vec<u8>, _>("raw_bytes"), b"{}");
+    }
+
+    #[tokio::test]
     async fn canary_gate_skips_identities_outside_the_csv() {
         let Some(pool) = test_pool().await else {
             eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");

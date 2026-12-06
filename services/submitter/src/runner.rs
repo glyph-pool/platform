@@ -128,7 +128,7 @@ pub async fn run(state: &SubmitterState) -> Result<RunOutcome, RunError> {
             candidate.anchor_tick,
             candidate.context_tick,
             candidate.freshness_window,
-        ) || candidate.score <= 0
+        ) || !score_is_submittable(candidate.score)
             || !valid_identity(&candidate.identity)
         {
             outcome.skipped += 1;
@@ -532,6 +532,13 @@ fn is_fresh(anchor_tick: i64, context_tick: i64, freshness_window: i64) -> bool 
         && context_tick - anchor_tick <= freshness_window
 }
 
+/// `claimedScore` is an error count, so 0 (a frame with no wrong trits) is a
+/// legal claim — the provider schema sets `minimum: 0`. Only a negative value
+/// is impossible.
+fn score_is_submittable(score: i64) -> bool {
+    score >= 0
+}
+
 fn retry_body(retry: &Retryable) -> SolutionSubmission {
     SolutionSubmission {
         epoch: retry.epoch,
@@ -694,5 +701,64 @@ mod tests {
         let mut budget = FailureBudget::new(2);
         assert!(!budget.conflict());
         assert!(budget.conflict());
+    }
+
+    #[test]
+    fn zero_error_is_a_legal_claimed_score() {
+        assert!(score_is_submittable(0));
+        assert!(score_is_submittable(4067));
+        assert!(!score_is_submittable(-1));
+    }
+
+    #[test]
+    fn freshness_matches_the_provider_window() {
+        assert!(is_fresh(100, 100, 15_000));
+        assert!(is_fresh(100, 15_100, 15_000));
+        assert!(!is_fresh(100, 15_101, 15_000));
+        // The indexed context may lag the anchor; skipping is the safe side.
+        assert!(!is_fresh(101, 100, 15_000));
+        assert!(!is_fresh(100, 100, 0));
+        assert!(!is_fresh(0, 100, 15_000));
+    }
+
+    #[test]
+    fn write_statuses_follow_the_provider_contract() {
+        let mut failures = FailureBudget::new(3);
+        // 422 is schema/anchor validation: refused before durable publish.
+        assert_eq!(
+            classify_write_error(
+                &WriteError::Status {
+                    status: 422,
+                    detail: "body.anchorTick: outside the freshness window".into(),
+                },
+                &mut failures,
+            ),
+            ("rejected", None)
+        );
+        // 429/5xx are transient; the identical body is re-POSTed.
+        assert_eq!(
+            classify_write_error(
+                &WriteError::Status {
+                    status: 429,
+                    detail: String::new(),
+                },
+                &mut failures,
+            ),
+            ("retryable", None)
+        );
+        assert_eq!(
+            classify_write_error(
+                &WriteError::Status {
+                    status: 503,
+                    detail: String::new(),
+                },
+                &mut failures,
+            ),
+            ("retryable", None)
+        );
+        assert_eq!(
+            classify_write_error(&WriteError::Unauthorized, &mut failures),
+            ("retryable", Some("auth_failed"))
+        );
     }
 }

@@ -1030,7 +1030,7 @@ async fn replay(
                 &input.pubkey,
                 &input.nonce,
                 &input.anchor,
-                false,
+                true,
             )
             .map_err(ReplayFailure::Refused)?;
         let re_rated_parent = if input.parent_ann.len() == ann_bytes() {

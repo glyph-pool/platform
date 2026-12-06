@@ -143,6 +143,47 @@ async fn conflict_surfaces_without_retry() {
 }
 
 #[tokio::test]
+async fn validation_problem_surfaces_the_field_error() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/ant/solutions"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(json!({
+            "title": "Unprocessable Entity",
+            "status": 422,
+            "errors": [
+                {"location": "body.anchorTick", "message": "outside the freshness window"}
+            ]
+        })))
+        .mount(&server)
+        .await;
+
+    let error = writer(&server, 0).submit(&submission()).await.unwrap_err();
+    match error {
+        WriteError::Status { status, detail } => {
+            assert_eq!(status, 422);
+            assert_eq!(detail, "body.anchorTick: outside the freshness window");
+        }
+        other => panic!("expected status error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn verdict_extra_fields_are_ignored() {
+    let server = MockServer::start().await;
+    let mut body = verdict_body();
+    body["$schema"] = json!("https://qubic-sol-submit.minerlab.io/schemas/AntVerdictBody.json");
+    Mock::given(method("POST"))
+        .and(path("/v1/ant/solutions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&server)
+        .await;
+
+    let verdict = writer(&server, 0).submit(&submission()).await.unwrap();
+    assert_eq!(verdict.dedup_id, "ant-00000000000000ff");
+    assert_eq!(verdict.status, "accepted");
+}
+
+#[tokio::test]
 async fn no_claim_or_release_endpoint_is_ever_called() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

@@ -251,12 +251,14 @@ async fn persist_verified_ann(
     };
     sqlx::query(
         "INSERT INTO parent_anns (
-            epoch, tick, index, status, ann_bytes, ann_hex, raw_sha256, raw_bytes, raw
+            epoch, tick, index, status, ann_bytes, ann_hex, ann_sha256,
+            raw_sha256, raw_bytes, raw
          )
          SELECT s.epoch, $2, $3, 'ok',
                 length(decode(c.verifier #>> '{recomputed,child_ann_hex}', 'hex')),
                 c.verifier #>> '{recomputed,child_ann_hex}',
-                COALESCE(c.verifier #>> '{recomputed,ann_digest}', ''),
+                encode(sha256(decode(c.verifier #>> '{recomputed,child_ann_hex}', 'hex')), 'hex'),
+                encode(sha256('{}'::bytea), 'hex'),
                 '{}'::bytea, '{}'::jsonb
            FROM submissions s
            JOIN candidates c ON c.id = s.candidate_id
@@ -266,6 +268,7 @@ async fn persist_verified_ann(
             SET status = EXCLUDED.status,
                 ann_bytes = EXCLUDED.ann_bytes,
                 ann_hex = EXCLUDED.ann_hex,
+                ann_sha256 = EXCLUDED.ann_sha256,
                 raw_sha256 = EXCLUDED.raw_sha256,
                 fetched_at = now()",
     )
