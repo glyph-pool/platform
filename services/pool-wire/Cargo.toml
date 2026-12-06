@@ -1,0 +1,37 @@
+[package]
+name = "glyph-pool-wire"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "QLI/Jetski-compatible external miner adapter for Glyph Pool"
+
+[lib]
+name = "glyph_pool_wire"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pool-wire"
+path = "src/main.rs"
+
+# This slice owns only `services/pool-wire/**`. The crate is therefore its own
+# workspace until the workspace owner adds it to the root `members` list; that
+# keeps the slice independently buildable without touching shared manifests.
+[workspace]
+
+[dependencies]
+glyph-pool-common = { path = "../../crates/common" }
+glyph-pool-protocol = { path = "../../crates/protocol" }
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio-tungstenite = "0.29"
