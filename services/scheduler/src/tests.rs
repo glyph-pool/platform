@@ -17,7 +17,8 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower::ServiceExt;
 
 use crate::{
-    policy::SeatMode, router, targets_from_bits, AntColonyConfig, SchedulerState, WINDOW_WIDTH,
+    policy::SeatMode, router, targets_from_bits, AntColonyConfig, PhaseArmConfig, SchedulerState,
+    WINDOW_WIDTH,
 };
 
 const TOKEN: &str = "sched-secret";
@@ -219,6 +220,19 @@ fn app_with_ant_colony(
             false,
         )
         .with_ant_colony(ant_colony),
+    )
+}
+
+/// Router with phase-specific L/K arm selection and no other overrides.
+fn app_with_phase_arms(pool: PgPool, arm_phases: PhaseArmConfig) -> Router {
+    router(
+        SchedulerState::new(
+            pool,
+            TOKEN,
+            Duration::from_secs(180),
+            &Metrics::new("scheduler"),
+        )
+        .with_phase_arms(true, arm_phases),
     )
 }
 
@@ -577,7 +591,15 @@ async fn grant_returns_task_bearing_lease() {
         return;
     };
     seed_index(&pool, 242, "now()").await;
-    let app = app(pool.clone());
+    // Keep the first grant on the plain root probe so this vector checks the
+    // canonical L10/K0 root arm rather than the bounded K36 bootstrap.
+    let app = app_with_phase_arms(
+        pool.clone(),
+        PhaseArmConfig {
+            root_bootstrap_percent: 0,
+            ..PhaseArmConfig::default()
+        },
+    );
 
     let (status, body) = grant(&app, Some(TOKEN), "w_test").await;
     assert_eq!(status, StatusCode::OK);
@@ -604,13 +626,113 @@ async fn grant_returns_task_bearing_lease() {
     let nonce = hex_decode(nonce_hex);
     assert_eq!(nonce.len(), 32);
     assert_eq!(nonce[0], 1);
-    assert_eq!(nonce[1], 0x21);
+    // Phase root probe: L10 with K0 (0x20 | 10).
+    assert_eq!(nonce[1], 0x2a);
     assert_eq!(nonce[2], 0);
     assert_eq!(lease["nonce_start"].as_u64().unwrap(), 0);
     assert_eq!(&nonce[24..], &[0u8; 8]);
 
     let public_key = task["public_key"].as_str().unwrap();
     assert_eq!(public_key, hex_encode(&[0x42u8; 32]));
+}
+
+#[tokio::test]
+async fn root_probe_uses_l10_k0() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let app = app_with_phase_arms(
+        pool,
+        PhaseArmConfig {
+            root_bootstrap_percent: 0,
+            ..PhaseArmConfig::default()
+        },
+    );
+    let (status, body) = grant(&app, Some(TOKEN), "w_root").await;
+    assert_eq!(status, StatusCode::OK);
+    let plan = &body["lease"]["task"]["search_plan"];
+    assert_eq!(plan["arm_l"], 10);
+    assert_eq!(plan["arm_k"], 0);
+}
+
+#[tokio::test]
+async fn root_bootstrap_uses_l10_k36() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let app = app_with_phase_arms(
+        pool,
+        PhaseArmConfig {
+            root_bootstrap_percent: 100,
+            ..PhaseArmConfig::default()
+        },
+    );
+    let (status, body) = grant(&app, Some(TOKEN), "w_boot").await;
+    assert_eq!(status, StatusCode::OK);
+    let plan = &body["lease"]["task"]["search_plan"];
+    assert_eq!(plan["arm_l"], 10);
+    assert_eq!(plan["arm_k"], 36);
+}
+
+#[tokio::test]
+async fn chain_leases_use_l1_k0() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    seed_parent(&pool, &a, 500, 1, 0, 5_000, 0, "aa").await;
+
+    let app = app_with_phase_arms(
+        pool,
+        PhaseArmConfig {
+            frontier_shift: 5,
+            ..PhaseArmConfig::default()
+        },
+    );
+    let (status, body) = grant(&app, Some(TOKEN), "w_chain").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 500);
+    let plan = &body["lease"]["task"]["search_plan"];
+    assert_eq!(plan["arm_l"], 1);
+    assert_eq!(plan["arm_k"], 0);
+}
+
+#[tokio::test]
+async fn frontier_shift_crossing_uses_l1_k1() {
+    let Some(pool) = test_pool().await else {
+        eprintln!("skipping: DATABASE_URL/TEST_DATABASE_URL not set");
+        return;
+    };
+    seed_index(&pool, 242, "now()").await;
+    let a = "A".repeat(60);
+    // The parent sits at the configured frontier shift, so the child probes the
+    // barrier with the K-wandering arm instead of the chain exploitation arm.
+    seed_parent(&pool, &a, 500, 1, 5, 5_000, 0, "aa").await;
+
+    let app = app_with_phase_arms(
+        pool,
+        PhaseArmConfig {
+            frontier_shift: 5,
+            ..PhaseArmConfig::default()
+        },
+    );
+    let (status, body) = grant(&app, Some(TOKEN), "w_frontier").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["lease"]["parent_tick"], 500);
+    let plan = &body["lease"]["task"]["search_plan"];
+    assert_eq!(plan["arm_l"], 1);
+    assert_eq!(plan["arm_k"], 1);
+
+    let (status, status_body) = get(&app, "/v1/scheduler/status").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status_body["last_selection"]["arm_phase"], "frontier");
+    assert_eq!(status_body["phase_arms"]["frontier"], "1:1");
 }
 
 #[tokio::test]

@@ -363,6 +363,90 @@ pub fn clamp_explore_percent(value: u64) -> u8 {
     value.min(100) as u8
 }
 
+/// Phase bucket that drives L/K arm selection.
+///
+/// Measured provider policy: `L10/K0` root probes with a bounded `L10/K36`
+/// root bootstrap, `L1/K0` chain exploitation, and `L1/K1` probes once a chain
+/// has crossed into the high-shift frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmPhase {
+    Root,
+    RootBootstrap,
+    Chain,
+    Frontier,
+}
+
+impl ArmPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::RootBootstrap => "root_bootstrap",
+            Self::Chain => "chain",
+            Self::Frontier => "frontier",
+        }
+    }
+}
+
+/// Phase-specific L/K arms, read from `SCHEDULER_ARM_*` variables.
+///
+/// `root_bootstrap_percent` bounds the share of root leases that spend the
+/// K-wandering bootstrap arm; the rest use the plain root probe. A
+/// `frontier_shift` of zero keeps every parented lease on the chain arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhaseArmConfig {
+    pub root: (u8, u8),
+    pub root_bootstrap: (u8, u8),
+    pub root_bootstrap_percent: u8,
+    pub chain: (u8, u8),
+    pub frontier: (u8, u8),
+    pub frontier_shift: i64,
+}
+
+impl Default for PhaseArmConfig {
+    fn default() -> Self {
+        Self {
+            root: (10, 0),
+            root_bootstrap: (10, 36),
+            root_bootstrap_percent: 20,
+            chain: (1, 0),
+            frontier: (1, 1),
+            frontier_shift: 92,
+        }
+    }
+}
+
+impl PhaseArmConfig {
+    /// Bucket one lease by its parent context. Deterministic in `ordinal`, so
+    /// the bootstrap share is reproducible without a mutable counter.
+    pub fn phase_for(&self, has_parent: bool, parent_shift: Option<u32>, ordinal: u64) -> ArmPhase {
+        if !has_parent {
+            if self.root_bootstrap_percent > 0
+                && ordinal % 100 < u64::from(self.root_bootstrap_percent)
+            {
+                ArmPhase::RootBootstrap
+            } else {
+                ArmPhase::Root
+            }
+        } else if self.frontier_shift > 0
+            && parent_shift.is_some_and(|shift| i64::from(shift) >= self.frontier_shift)
+        {
+            ArmPhase::Frontier
+        } else {
+            ArmPhase::Chain
+        }
+    }
+
+    /// Configured `(L, K)` for a phase.
+    pub const fn arm(&self, phase: ArmPhase) -> (u8, u8) {
+        match phase {
+            ArmPhase::Root => self.root,
+            ArmPhase::RootBootstrap => self.root_bootstrap,
+            ArmPhase::Chain => self.chain,
+            ArmPhase::Frontier => self.frontier,
+        }
+    }
+}
+
 /// Knobs for the ant-colony and bandit layer.
 ///
 /// `SchedulerState` starts with the adaptive exploration terms off so the
@@ -934,6 +1018,35 @@ mod tests {
         lanes[1].lane.focus = false;
         let order = rank_lanes(SeatMode::Incumbent, &lanes);
         assert_eq!(identities(&order, &lanes), vec!["A", "B"]);
+    }
+
+    #[test]
+    fn phase_arms_follow_the_measured_root_chain_frontier_policy() {
+        let config = PhaseArmConfig::default();
+        assert_eq!(config.phase_for(false, None, 0), ArmPhase::RootBootstrap);
+        assert_eq!(config.phase_for(false, None, 25), ArmPhase::Root);
+        assert_eq!(config.arm(ArmPhase::Root), (10, 0));
+        assert_eq!(config.arm(ArmPhase::RootBootstrap), (10, 36));
+        assert_eq!(config.phase_for(true, Some(91), 0), ArmPhase::Chain);
+        assert_eq!(config.phase_for(true, Some(92), 0), ArmPhase::Frontier);
+        assert_eq!(config.arm(ArmPhase::Chain), (1, 0));
+        assert_eq!(config.arm(ArmPhase::Frontier), (1, 1));
+        // Operators can disable the bootstrap share, move the frontier
+        // threshold, or replace any phase arm.
+        let custom = PhaseArmConfig {
+            root_bootstrap_percent: 0,
+            frontier_shift: 5,
+            chain: (3, 7),
+            ..config
+        };
+        assert_eq!(custom.phase_for(false, None, 0), ArmPhase::Root);
+        assert_eq!(custom.phase_for(true, Some(5), 0), ArmPhase::Frontier);
+        assert_eq!(custom.arm(ArmPhase::Chain), (3, 7));
+        let no_frontier = PhaseArmConfig {
+            frontier_shift: 0,
+            ..config
+        };
+        assert_eq!(no_frontier.phase_for(true, Some(92), 0), ArmPhase::Chain);
     }
 
     #[test]

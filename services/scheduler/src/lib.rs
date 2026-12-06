@@ -19,8 +19,8 @@ use std::{
 pub mod policy;
 
 pub use policy::{
-    clamp_explore_percent, clamp_frontier_top_n, AntColonyConfig, ParentReason, SeatMode,
-    DEFAULT_EXPLORE_PERCENT, DEFAULT_FRONTIER_TOP_N,
+    clamp_explore_percent, clamp_frontier_top_n, AntColonyConfig, ArmPhase, ParentReason,
+    PhaseArmConfig, SeatMode, DEFAULT_EXPLORE_PERCENT, DEFAULT_FRONTIER_TOP_N,
 };
 use policy::{CandidateFacts, LaneFacts, SeatCandidate};
 
@@ -86,6 +86,8 @@ pub struct SchedulerConfig {
     pub explore_percent: u8,
     pub frontier_top_n: usize,
     pub ant_colony: AntColonyConfig,
+    pub phase_arms: bool,
+    pub arm_phases: PhaseArmConfig,
 }
 
 impl SchedulerConfig {
@@ -256,6 +258,22 @@ impl SchedulerConfig {
             archive_bins: env_i64("SCHEDULER_ARCHIVE_BINS", 6, 1, 32) as usize,
             stats_refresh_secs: env_i64("SCHEDULER_STATS_REFRESH_SECS", 60, 0, 3_600) as u64,
         };
+        // Phase-specific L/K policy measured from the provider's top identity.
+        // An explicit `SCHEDULER_LK_ARMS` portfolio still overrides it.
+        let phase_arms = env::var("SCHEDULER_PHASE_ARMS")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty())
+            .map(|value| !matches!(value.as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(true);
+        let arm_phases = PhaseArmConfig {
+            root: env_arm("SCHEDULER_ARM_ROOT", (10, 0)),
+            root_bootstrap: env_arm("SCHEDULER_ARM_ROOT_BOOTSTRAP", (10, 36)),
+            root_bootstrap_percent: env_i64("SCHEDULER_ROOT_BOOTSTRAP_PERCENT", 20, 0, 100) as u8,
+            chain: env_arm("SCHEDULER_ARM_CHAIN", (1, 0)),
+            frontier: env_arm("SCHEDULER_ARM_FRONTIER", (1, 1)),
+            frontier_shift: env_i64("SCHEDULER_FRONTIER_SHIFT", 92, 0, 100_000),
+        };
         Ok(Self {
             database_url,
             token,
@@ -281,8 +299,24 @@ impl SchedulerConfig {
             explore_percent,
             frontier_top_n,
             ant_colony,
+            phase_arms,
+            arm_phases,
         })
     }
+}
+
+fn env_arm(name: &str, default: (u8, u8)) -> (u8, u8) {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .and_then(|value| {
+            let (l, k) = value.split_once(':')?;
+            let l = l.trim().parse::<u8>().ok()?;
+            let k = k.trim().parse::<u8>().ok()?;
+            (1..=15).contains(&l).then_some((l, k))
+        })
+        .unwrap_or(default)
 }
 
 fn env_f64(name: &str, default: f64, min: f64, max: f64) -> f64 {
@@ -334,6 +368,8 @@ pub struct SchedulerState {
     explore_percent: u8,
     frontier_top_n: usize,
     ant_colony: AntColonyConfig,
+    phase_arms: bool,
+    arm_phases: PhaseArmConfig,
     last_stats_refresh: Arc<Mutex<Option<Instant>>>,
     last_selection: Arc<Mutex<Option<Value>>>,
     counter: Arc<AtomicU64>,
@@ -377,6 +413,8 @@ impl SchedulerState {
             explore_percent: DEFAULT_EXPLORE_PERCENT,
             frontier_top_n: DEFAULT_FRONTIER_TOP_N,
             ant_colony: AntColonyConfig::default(),
+            phase_arms: true,
+            arm_phases: PhaseArmConfig::default(),
             last_stats_refresh: Arc::new(Mutex::new(None)),
             last_selection: Arc::new(Mutex::new(None)),
             counter: Arc::new(AtomicU64::new(0)),
@@ -478,6 +516,14 @@ impl SchedulerState {
         self
     }
 
+    /// Enable phase-specific L/K arm selection. An explicit `arms` portfolio
+    /// set through [`Self::with_focus`] still overrides the phase policy.
+    pub fn with_phase_arms(mut self, enabled: bool, arm_phases: PhaseArmConfig) -> Self {
+        self.phase_arms = enabled;
+        self.arm_phases = arm_phases;
+        self
+    }
+
     fn explore_this_lease(&self, ordinal: u64) -> bool {
         self.explore_percent > 0 && ordinal % 100 < u64::from(self.explore_percent)
     }
@@ -539,6 +585,21 @@ async fn status(State(state): State<SchedulerState>) -> Json<Value> {
             "arm_ucb_c": state.ant_colony.arm_ucb_c,
             "plateau_ticks": state.ant_colony.plateau_ticks,
             "archive_bins": state.ant_colony.archive_bins,
+        },
+        "phase_arms": {
+            "enabled": state.phase_arms,
+            "root": format!("{}:{}", state.arm_phases.root.0, state.arm_phases.root.1),
+            "root_bootstrap": format!(
+                "{}:{}",
+                state.arm_phases.root_bootstrap.0, state.arm_phases.root_bootstrap.1
+            ),
+            "root_bootstrap_percent": state.arm_phases.root_bootstrap_percent,
+            "chain": format!("{}:{}", state.arm_phases.chain.0, state.arm_phases.chain.1),
+            "frontier": format!(
+                "{}:{}",
+                state.arm_phases.frontier.0, state.arm_phases.frontier.1
+            ),
+            "frontier_shift": state.arm_phases.frontier_shift,
         },
         "last_selection": last_selection,
     }))
@@ -717,6 +778,7 @@ async fn grant(
             lease,
             parent_reason,
             seat_reason,
+            arm_phase,
         }) => {
             state.granted.inc();
             let search_plan = lease
@@ -738,6 +800,7 @@ async fn grant(
                 "parent_reason": parent_reason.as_str(),
                 "seat_reason": seat_reason,
                 "seat_mode": state.seat_mode.as_str(),
+                "arm_phase": arm_phase.as_str(),
                 "phase": search_plan.map(|plan| plan.phase.clone()),
                 "attempts": search_plan.map(|plan| plan.attempts),
                 "reroot": search_plan.map(|plan| plan.reroot),
@@ -839,6 +902,7 @@ struct SelectedLease {
     lease: Lease,
     parent_reason: ParentReason,
     seat_reason: &'static str,
+    arm_phase: ArmPhase,
 }
 
 struct SeatSelection {
@@ -1093,7 +1157,8 @@ async fn select_lease(
     })?;
     let k = if parent.is_some() { k_min } else { 0 };
     // Byte 0 is the algorithm and byte 1 packs mode 2 with L. A virtual-root
-    // child needs K = 0; an ant child draws K from the epoch rules.
+    // child defaults to K = 0; the root-bootstrap phase may pick a K-wandering
+    // arm inside the epoch rules. An ant child draws K from the epoch rules.
     if !(1..=15).contains(&l_min)
         || l_min > l_max
         || !(0..=255).contains(&k_min)
@@ -1116,6 +1181,15 @@ async fn select_lease(
     }
 
     let lease_id = format!("l_{}_{}", context.epoch, Uuid::new_v4().simple());
+    // Phase-specific arm policy measured from the provider's top identity.
+    // Root probes use L10/K0 with a bounded L10/K36 bootstrap share; chain
+    // leases exploit at L1/K0; a parent at or above the frontier shift crosses
+    // barriers with L1/K1. An explicit operator portfolio still overrides it.
+    let arm_phase = state.arm_phases.phase_for(
+        parent.is_some(),
+        parent.as_ref().map(|node| node.shift),
+        ordinal,
+    );
     // L and K are excluded from the walk seed, so a pool can tune them without
     // changing candidate identity. The defaults preserve the provider rules;
     // operators can set a non-greedy explore profile (for example L=3, K=64)
@@ -1145,9 +1219,28 @@ async fn select_lease(
             arm.0.clamp(l_min as u8, l_max as u8),
             arm.1.clamp(k_min as u8, k_max as u8),
         )
+    } else if state.phase_arms {
+        let (l, k) = if state.randomize_nonce {
+            random_nonce_knobs(
+                worker_id,
+                &lease_id,
+                ordinal,
+                context.epoch,
+                l_min as u8,
+                l_max as u8,
+                k_min as u8,
+                k_max as u8,
+            )
+        } else {
+            state.arm_phases.arm(arm_phase)
+        };
+        (
+            l.clamp(l_min as u8, l_max as u8),
+            k.clamp(k_min as u8, k_max as u8),
+        )
     } else if let Some(arm) = observed_lk_choice(&arm_stats, state.ant_colony.arm_ucb_c, ordinal) {
-        // No operator portfolio: follow the L/K arms that actually produced
-        // accepted improvements for this epoch.
+        // No phase policy or operator portfolio: follow the L/K arms that
+        // actually produced accepted improvements for this epoch.
         (
             arm.0.clamp(l_min as u8, l_max as u8),
             arm.1.clamp(k_min as u8, k_max as u8),
@@ -1275,6 +1368,7 @@ async fn select_lease(
         },
         parent_reason,
         seat_reason: seat.reason,
+        arm_phase,
     })
 }
 
@@ -2237,8 +2331,9 @@ fn random_nonce_knobs(
 
 /// Canonical nonce bytes: algo 1, mode 2 + L, K, then 29 hash bytes.
 ///
-/// The hash input is `worker_id|lease_id|counter|epoch`. A virtual-root child
-/// carries K = 0; an ant child uses the epoch's minimum K.
+/// The hash input is `worker_id|lease_id|counter|epoch`. A plain virtual-root
+/// child carries K = 0; the root-bootstrap arm may carry a wandering K, and an
+/// ant child uses the epoch's minimum K.
 fn canonical_nonce(
     worker_id: &str,
     lease_id: &str,
