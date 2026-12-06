@@ -15,6 +15,7 @@ members = [
     "services/payout",
     "services/governance",
     "services/coordinator",
+    "services/queue",
 ]
 
 [workspace.package]

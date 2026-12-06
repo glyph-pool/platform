@@ -1,0 +1,31 @@
+[package]
+name = "glyph-pool-queue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Glyph Pool durable verify/submit/receipt queues"
+
+[lib]
+name = "glyph_pool_queue"
+path = "src/lib.rs"
+
+[[bin]]
+name = "queue"
+path = "src/main.rs"
+
+[dependencies]
+glyph-pool-common.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+http-body-util.workspace = true
+tower.workspace = true
