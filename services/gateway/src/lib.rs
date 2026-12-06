@@ -15,7 +15,7 @@ use std::{
 
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade},
         Path, State,
     },
     http::{header, HeaderMap, StatusCode},
@@ -26,6 +26,7 @@ use axum::{
 use chrono::Utc;
 use glyph_pool_common::{Counter, Metrics};
 use glyph_pool_protocol::{
+    proto::{self, envelope::Body as ProtoBody, ErrorCode},
     CandidateStatus, CandidateSubmitRequest, CandidateSubmitResponse, ErrorResponse, Fees, Lease,
     LeaseGrantRequest, LeasePullRequest, LeasePullResponse, PoolSummary, Seats,
     WorkerRegisterRequest, WorkerRegisterResponse,
@@ -64,6 +65,9 @@ pub struct GatewayState {
     scheduler: Option<SchedulerView>,
     verifier: Option<VerifierView>,
     http: reqwest::Client,
+    /// Test/rig override for the local HTTP contract. Production reads
+    /// `GATEWAY_LOOPBACK_URL` at request time.
+    loopback_url: Option<String>,
     demo_leases: bool,
     gates: KeyedGate,
     workers_registered: Counter,
@@ -211,6 +215,7 @@ impl GatewayState {
             scheduler: None,
             verifier: None,
             http: reqwest::Client::new(),
+            loopback_url: None,
             demo_leases: true,
             gates: KeyedGate::default(),
             inner: Arc::new(RwLock::new(Inner {
@@ -251,6 +256,13 @@ impl GatewayState {
             url: url.into(),
             token: token.into(),
         });
+        self
+    }
+
+    /// Point the WebSocket forwarder at a specific HTTP contract instance.
+    /// Production leaves this unset and reads `GATEWAY_LOOPBACK_URL`.
+    pub fn with_loopback_url(mut self, url: impl Into<String>) -> Self {
+        self.loopback_url = Some(url.into());
         self
     }
 
@@ -352,6 +364,7 @@ pub fn router(state: GatewayState) -> Router {
         .route("/v1/leases/{lease_id}/release", post(release_lease))
         .route("/v1/candidates", post(submit_candidate))
         .route("/ws/miner", get(ws_miner))
+        .route("/v1/stream", get(ws_stream))
         .route("/v1/pool/summary", get(pool_summary))
         .route("/v1/governance/proposals", get(governance_proposals))
         .with_state(state)
@@ -380,6 +393,332 @@ async fn ws_miner(
         Err(response) => return response,
     };
     ws.on_upgrade(move |socket| ws_session(state, socket, token, worker.worker_id))
+}
+
+/// Miner-facing binary WebSocket on `/v1/stream`. Auth happens at upgrade and
+/// every frame is forwarded to the same loopback HTTP contract as `/ws/miner`,
+/// so lease/verifier/accounting behavior stays single-sourced.
+async fn ws_stream(
+    State(state): State<GatewayState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let token = match headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_bearer_token)
+    {
+        Some(token) => token.to_owned(),
+        None => return api_error(StatusCode::UNAUTHORIZED, "missing_bearer_token"),
+    };
+    let worker = match authenticate(&state, &headers).await {
+        Ok(worker) => worker,
+        Err(response) => return response,
+    };
+    ws.protocols([proto::SUBPROTOCOL])
+        .on_upgrade(move |socket| ws_binary_session(state, socket, token, worker.worker_id))
+}
+
+async fn ws_binary_session(
+    state: GatewayState,
+    mut socket: WebSocket,
+    token: String,
+    worker_id: String,
+) {
+    let mut seq = 0u64;
+    let welcome = proto::Envelope::new(
+        seq,
+        ProtoBody::Welcome(proto::Welcome {
+            proto: proto::PROTO_VERSION,
+            min_supported: proto::MIN_SUPPORTED_PROTO,
+        }),
+    );
+    if !send_proto(&mut socket, welcome).await {
+        return;
+    }
+
+    loop {
+        let Some(Ok(message)) = socket.recv().await else {
+            break;
+        };
+        match message {
+            Message::Binary(bytes) => {
+                if bytes.len() > proto::MAX_FRAME_BYTES {
+                    fail_proto_session(
+                        &mut socket,
+                        seq,
+                        "",
+                        ErrorCode::InvalidFrame,
+                        "frame_too_large",
+                    )
+                    .await;
+                    return;
+                }
+                let envelope = match proto::Envelope::decode_frame(&bytes) {
+                    Ok(envelope) => envelope,
+                    Err(_) => {
+                        fail_proto_session(
+                            &mut socket,
+                            seq,
+                            "",
+                            ErrorCode::InvalidFrame,
+                            "malformed_frame",
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                let correlation = envelope.correlation_id.clone();
+                if let Err(proto::CodecError::UnsupportedProtocol(proto)) =
+                    envelope.validate_proto()
+                {
+                    fail_proto_session(
+                        &mut socket,
+                        seq,
+                        &correlation,
+                        ErrorCode::UnsupportedProtocol,
+                        &format!("unsupported protocol {proto}"),
+                    )
+                    .await;
+                    return;
+                }
+                let Some(body) = envelope.body else {
+                    fail_proto_session(
+                        &mut socket,
+                        seq,
+                        &correlation,
+                        ErrorCode::InvalidFrame,
+                        "missing_body",
+                    )
+                    .await;
+                    return;
+                };
+
+                match body {
+                    ProtoBody::LeaseRequest(request) => {
+                        seq = seq.wrapping_add(1);
+                        let body = serde_json::json!({
+                            "worker_id": worker_id,
+                            "max_leases": request.want.max(1),
+                        });
+                        let payload = match serde_json::to_vec(&body) {
+                            Ok(payload) => payload,
+                            Err(_) => {
+                                let _ = send_ws_error(
+                                    &mut socket,
+                                    seq,
+                                    &correlation,
+                                    ErrorCode::Internal,
+                                    "internal",
+                                    false,
+                                )
+                                .await;
+                                continue;
+                            }
+                        };
+                        match ws_forward_bytes(&state, &token, "/v1/leases:pull", payload).await {
+                            Ok(None) => {
+                                let mut reply = proto::Envelope::new(
+                                    seq,
+                                    ProtoBody::NoLease(proto::NoLease { retry_after_ms: 0 }),
+                                );
+                                reply.correlation_id = correlation;
+                                let _ = send_proto(&mut socket, reply).await;
+                            }
+                            Ok(Some(bytes)) => {
+                                let Some(lease_json) = extract_lease_json(&bytes) else {
+                                    let _ = send_ws_error(
+                                        &mut socket,
+                                        seq,
+                                        &correlation,
+                                        ErrorCode::Internal,
+                                        "backend_malformed",
+                                        false,
+                                    )
+                                    .await;
+                                    continue;
+                                };
+                                let mut reply = proto::Envelope::new(
+                                    seq,
+                                    ProtoBody::LeaseGrant(proto::LeaseGrant { lease_json }),
+                                );
+                                reply.correlation_id = correlation;
+                                let _ = send_proto(&mut socket, reply).await;
+                            }
+                            Err(code) => {
+                                let code = proto_error_code(code);
+                                let _ = send_ws_error(
+                                    &mut socket,
+                                    seq,
+                                    &correlation,
+                                    code,
+                                    code.as_str(),
+                                    false,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    ProtoBody::Submit(submit) => {
+                        seq = seq.wrapping_add(1);
+                        if serde_json::from_slice::<serde_json::Value>(&submit.candidate_json)
+                            .is_err()
+                        {
+                            fail_proto_session(
+                                &mut socket,
+                                seq,
+                                &correlation,
+                                ErrorCode::InvalidFrame,
+                                "candidate_json_invalid",
+                            )
+                            .await;
+                            return;
+                        }
+                        match ws_forward_bytes(
+                            &state,
+                            &token,
+                            "/v1/candidates",
+                            submit.candidate_json,
+                        )
+                        .await
+                        {
+                            Ok(Some(verdict_json)) => {
+                                let mut reply = proto::Envelope::new(
+                                    seq,
+                                    ProtoBody::Verdict(proto::Verdict { verdict_json }),
+                                );
+                                reply.correlation_id = correlation;
+                                let _ = send_proto(&mut socket, reply).await;
+                            }
+                            Ok(None) => {
+                                let _ = send_ws_error(
+                                    &mut socket,
+                                    seq,
+                                    &correlation,
+                                    ErrorCode::Internal,
+                                    "backend_no_verdict",
+                                    false,
+                                )
+                                .await;
+                            }
+                            Err(code) => {
+                                let code = proto_error_code(code);
+                                let _ = send_ws_error(
+                                    &mut socket,
+                                    seq,
+                                    &correlation,
+                                    code,
+                                    code.as_str(),
+                                    false,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    ProtoBody::Ping(ping) => {
+                        seq = seq.wrapping_add(1);
+                        let mut reply = proto::Envelope::new(
+                            seq,
+                            ProtoBody::Pong(proto::Pong {
+                                ts_tick: ping.ts_tick,
+                            }),
+                        );
+                        reply.correlation_id = correlation;
+                        let _ = send_proto(&mut socket, reply).await;
+                    }
+                    ProtoBody::Pong(_) => {}
+                    _ => {
+                        fail_proto_session(
+                            &mut socket,
+                            seq,
+                            &correlation,
+                            ErrorCode::InvalidFrame,
+                            "unexpected_body",
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            }
+            Message::Text(_) => {
+                fail_proto_session(&mut socket, seq, "", ErrorCode::InvalidFrame, "text_frame")
+                    .await;
+                return;
+            }
+            Message::Ping(bytes) => {
+                let _ = socket.send(Message::Pong(bytes)).await;
+            }
+            Message::Pong(_) => {}
+            Message::Close(_) => break,
+        }
+    }
+}
+
+async fn send_proto(socket: &mut WebSocket, envelope: proto::Envelope) -> bool {
+    let Ok(bytes) = envelope.encode_frame() else {
+        return false;
+    };
+    socket.send(Message::Binary(bytes.into())).await.is_ok()
+}
+
+async fn send_ws_error(
+    socket: &mut WebSocket,
+    seq: u64,
+    correlation: &str,
+    code: ErrorCode,
+    message: &str,
+    fatal: bool,
+) -> bool {
+    let mut envelope = proto::Envelope::new(
+        seq,
+        ProtoBody::Error(proto::Error {
+            code: code as i32,
+            message: message.to_owned(),
+            retry_after_ms: 0,
+            fatal,
+            correlation_id: correlation.to_owned(),
+        }),
+    );
+    envelope.correlation_id = correlation.to_owned();
+    send_proto(socket, envelope).await
+}
+
+/// Send a fatal protocol error followed by a protocol-close frame.
+async fn fail_proto_session(
+    socket: &mut WebSocket,
+    seq: u64,
+    correlation: &str,
+    code: ErrorCode,
+    message: &str,
+) {
+    let _ = send_ws_error(socket, seq, correlation, code, message, true).await;
+    let _ = socket
+        .send(Message::Close(Some(CloseFrame {
+            code: close_code::PROTOCOL,
+            reason: code.as_str().into(),
+        })))
+        .await;
+}
+
+fn proto_error_code(code: &'static str) -> ErrorCode {
+    match code {
+        "invalid_token" => ErrorCode::AuthFailed,
+        "backend_unavailable" => ErrorCode::UpstreamUnavailable,
+        _ => ErrorCode::Internal,
+    }
+}
+
+/// Pull the `lease` value out of a `LeasePullResponse` without re-serializing
+/// it. `RawValue` keeps the exact document the HTTP contract produced.
+fn extract_lease_json(bytes: &[u8]) -> Option<Vec<u8>> {
+    #[derive(serde::Deserialize)]
+    struct LeasePull {
+        lease: Box<serde_json::value::RawValue>,
+    }
+
+    let pull: LeasePull = serde_json::from_slice(bytes).ok()?;
+    let lease = pull.lease.get();
+    (lease != "null").then(|| lease.as_bytes().to_vec())
 }
 
 async fn ws_session(state: GatewayState, mut socket: WebSocket, token: String, worker_id: String) {
@@ -515,14 +854,44 @@ async fn ws_forward(
     path: &str,
     body: serde_json::Value,
 ) -> Result<Option<serde_json::Value>, &'static str> {
-    let base =
-        env::var("GATEWAY_LOOPBACK_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_owned());
+    let body = serde_json::to_vec(&body).map_err(|_| "backend_malformed")?;
+    let Some(bytes) = ws_post(state, token, path, body).await? else {
+        return Ok(None);
+    };
+    let value = serde_json::from_slice(&bytes).map_err(|_| "backend_malformed")?;
+    Ok(Some(value))
+}
+
+/// Forward an exact JSON body, returning the loopback response bytes untouched.
+/// The binary transport uses this so `lease_json`/`verdict_json` stay byte
+/// equivalents of the HTTP contract.
+async fn ws_forward_bytes(
+    state: &GatewayState,
+    token: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    ws_post(state, token, path, body).await
+}
+
+async fn ws_post(
+    state: &GatewayState,
+    token: &str,
+    path: &str,
+    body: Vec<u8>,
+) -> Result<Option<Vec<u8>>, &'static str> {
+    let base = state
+        .loopback_url
+        .clone()
+        .or_else(|| env::var("GATEWAY_LOOPBACK_URL").ok())
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
     let response = state
         .http
         .post(format!("{}{path}", base.trim_end_matches('/')))
         .bearer_auth(token)
         .timeout(Duration::from_secs(75))
-        .json(&body)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
         .send()
         .await
         .map_err(|_| "backend_unavailable")?;
@@ -531,7 +900,8 @@ async fn ws_forward(
     }
     if !response.status().is_success() {
         let status = response.status();
-        let value = response.json::<serde_json::Value>().await.ok();
+        let bytes = response.bytes().await.unwrap_or_default();
+        let value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
         let code = value
             .as_ref()
             .and_then(|value| value.get("error"))
@@ -544,8 +914,8 @@ async fn ws_forward(
             "backend_error"
         });
     }
-    let value = response.json().await.map_err(|_| "backend_malformed")?;
-    Ok(Some(value))
+    let bytes = response.bytes().await.map_err(|_| "backend_malformed")?;
+    Ok(Some(bytes.to_vec()))
 }
 
 async fn register_worker(

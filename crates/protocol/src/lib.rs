@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod proto;
+
 /// Request body for `POST /v1/workers/register`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerRegisterRequest {

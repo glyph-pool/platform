@@ -6,6 +6,7 @@ rust-version.workspace = true
 description = "Wire types for the Glyph Pool control-plane contract"
 
 [dependencies]
+prost.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

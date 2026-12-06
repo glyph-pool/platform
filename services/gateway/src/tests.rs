@@ -2012,3 +2012,365 @@ async fn demo_leases_can_be_disabled() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body.unwrap()["error"], "leases_not_configured");
 }
+
+mod stream {
+    use std::time::Duration;
+
+    use axum::Router;
+    use futures_util::{SinkExt, StreamExt};
+    use glyph_pool_common::Metrics;
+    use glyph_pool_protocol::proto::{self, envelope::Body as ProtoBody, ErrorCode};
+    use serde_json::{json, Value};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{client::IntoClientRequest, Message as WsMessage},
+    };
+    use wiremock::{
+        matchers::{method, path},
+        Mock, MockServer, ResponseTemplate,
+    };
+
+    use super::{candidate, register, router, GatewayState};
+
+    type Client = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    fn lease() -> Value {
+        json!({
+            "lease_id": "l_stream_1",
+            "identity": "A".repeat(60),
+            "epoch": 242,
+            "anchor_tick": 7,
+            "nonce_start": 1_000_000,
+            "nonce_count": 1_000,
+            "task_hash": "ab".repeat(32),
+            "expires_at_tick": 120,
+            "parent_tick": 0,
+            "parent_index": 4_294_967_295_u64,
+            "task": {
+                "mining_seed": "11".repeat(32),
+                "public_key": "22".repeat(32),
+                "nonce": "23".repeat(32),
+                "targets": "00".repeat(4),
+                "advance_threshold": 3504,
+                "population_threshold": 1024,
+                "solution_threshold": 4350,
+                "shift_limit": 68
+            }
+        })
+    }
+
+    fn verdict() -> Value {
+        json!({
+            "candidate_id": "c_stream_1",
+            "status": "accepted",
+            "reason": null
+        })
+    }
+
+    async fn mock_http(lease: &Value, verdict: &Value) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/leases:pull"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "lease": lease })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/candidates"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(verdict))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn serve(app: Router) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("ws://{addr}")
+    }
+
+    async fn setup() -> (String, String, String, MockServer) {
+        let lease = lease();
+        let verdict = verdict();
+        let mock = mock_http(&lease, &verdict).await;
+        let app = router(GatewayState::new(Metrics::new("gateway")).with_loopback_url(mock.uri()));
+        let (worker_id, token) = register(&app, "rig-stream").await;
+        let base = serve(app).await;
+        (base, worker_id, token, mock)
+    }
+
+    async fn connect(
+        base: &str,
+        path: &str,
+        token: &str,
+        protocol: Option<&str>,
+    ) -> (Client, Option<String>) {
+        let mut request = format!("{base}{path}")
+            .into_client_request()
+            .expect("valid websocket request");
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        if let Some(protocol) = protocol {
+            request
+                .headers_mut()
+                .insert("sec-websocket-protocol", protocol.parse().unwrap());
+        }
+        let (socket, response) =
+            tokio::time::timeout(Duration::from_secs(5), connect_async(request))
+                .await
+                .expect("handshake timed out")
+                .expect("handshake failed");
+        let selected = response
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        (socket, selected)
+    }
+
+    async fn next_message(socket: &mut Client) -> WsMessage {
+        tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("frame timed out")
+            .expect("socket closed")
+            .expect("websocket error")
+    }
+
+    async fn next_envelope(socket: &mut Client) -> proto::Envelope {
+        loop {
+            match next_message(socket).await {
+                WsMessage::Binary(bytes) => {
+                    return proto::Envelope::decode_frame(&bytes).expect("invalid gateway frame")
+                }
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+                other => panic!("unexpected gateway frame: {other:?}"),
+            }
+        }
+    }
+
+    async fn next_text(socket: &mut Client) -> Value {
+        loop {
+            match next_message(socket).await {
+                WsMessage::Text(text) => return serde_json::from_str(text.as_str()).unwrap(),
+                WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+                other => panic!("unexpected gateway frame: {other:?}"),
+            }
+        }
+    }
+
+    async fn send_envelope(socket: &mut Client, envelope: proto::Envelope) {
+        socket
+            .send(WsMessage::Binary(
+                envelope.encode_frame().expect("encode frame").into(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_requires_bearer_at_upgrade() {
+        let (base, _worker_id, _token, _mock) = setup().await;
+        let request = format!("{base}/v1/stream")
+            .into_client_request()
+            .expect("valid websocket request");
+        let error = connect_async(request).await.expect_err("401 expected");
+        match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status(), 401);
+            }
+            other => panic!("expected HTTP 401, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn binary_stream_grants_lease_and_returns_verdict() {
+        let (base, worker_id, token, mock) = setup().await;
+        let (mut socket, selected) =
+            connect(&base, "/v1/stream", &token, Some(proto::SUBPROTOCOL)).await;
+        assert_eq!(selected.as_deref(), Some(proto::SUBPROTOCOL));
+
+        let welcome = next_envelope(&mut socket).await;
+        assert_eq!(welcome.proto, proto::PROTO_VERSION);
+        match welcome.body {
+            Some(ProtoBody::Welcome(welcome)) => {
+                assert_eq!(welcome.proto, proto::PROTO_VERSION);
+                assert_eq!(welcome.min_supported, proto::MIN_SUPPORTED_PROTO);
+            }
+            other => panic!("expected welcome, got {other:?}"),
+        }
+
+        send_envelope(
+            &mut socket,
+            proto::Envelope::new(
+                1,
+                ProtoBody::LeaseRequest(proto::LeaseRequest {
+                    want: 1,
+                    max_cpu_ms: 0,
+                    epoch: 242,
+                }),
+            ),
+        )
+        .await;
+        let grant = next_envelope(&mut socket).await;
+        let lease_json = match grant.body {
+            Some(ProtoBody::LeaseGrant(grant)) => grant.lease_json,
+            other => panic!("expected lease grant, got {other:?}"),
+        };
+        assert_eq!(lease_json, serde_json::to_vec(&lease()).unwrap());
+        let granted: Value = serde_json::from_slice(&lease_json).unwrap();
+        assert_eq!(granted, lease());
+
+        let lease_for_candidate = granted;
+        let body = candidate(&lease_for_candidate, &worker_id, 1_000_007, 4_400);
+        let submit = proto::Envelope::new(
+            2,
+            ProtoBody::Submit(proto::Submit {
+                candidate_json: serde_json::to_vec(&body).unwrap(),
+            }),
+        );
+        send_envelope(&mut socket, submit).await;
+        let verdict_env = next_envelope(&mut socket).await;
+        let verdict_json = match verdict_env.body {
+            Some(ProtoBody::Verdict(verdict)) => verdict.verdict_json,
+            other => panic!("expected verdict, got {other:?}"),
+        };
+        let returned: Value = serde_json::from_slice(&verdict_json).unwrap();
+        assert_eq!(returned, verdict());
+
+        let requests = mock.received_requests().await.expect("mock requests");
+        let submitted = requests
+            .iter()
+            .find(|request| request.url.path() == "/v1/candidates")
+            .expect("candidate was forwarded");
+        assert_eq!(
+            submitted.headers.get("authorization").unwrap(),
+            &format!("Bearer {token}")
+        );
+        let forwarded: Value = serde_json::from_slice(&submitted.body).unwrap();
+        assert_eq!(forwarded, body);
+    }
+
+    #[tokio::test]
+    async fn legacy_json_websocket_still_works() {
+        let (base, worker_id, token, _mock) = setup().await;
+        let (mut socket, selected) = connect(&base, "/ws/miner", &token, None).await;
+        assert!(selected.is_none());
+
+        let welcome = next_text(&mut socket).await;
+        assert_eq!(welcome["type"], "welcome");
+
+        socket
+            .send(WsMessage::Text(
+                json!({"type": "lease_request", "max_leases": 1})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let grant = next_text(&mut socket).await;
+        assert_eq!(grant["type"], "lease");
+        assert_eq!(grant["lease"], lease());
+
+        let body = candidate(&grant["lease"], &worker_id, 1_000_007, 4_400);
+        socket
+            .send(WsMessage::Text(
+                json!({"type": "candidate", "candidate": body})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let verdict_frame = next_text(&mut socket).await;
+        assert_eq!(verdict_frame["type"], "verdict");
+        assert_eq!(verdict_frame["verdict"], verdict());
+    }
+
+    #[tokio::test]
+    async fn binary_ping_gets_pong() {
+        let (base, _worker_id, token, _mock) = setup().await;
+        let (mut socket, _) = connect(&base, "/v1/stream", &token, None).await;
+        let _ = next_envelope(&mut socket).await;
+
+        send_envelope(
+            &mut socket,
+            proto::Envelope::new(1, ProtoBody::Ping(proto::Ping { ts_tick: 42 })),
+        )
+        .await;
+        let pong = next_envelope(&mut socket).await;
+        match pong.body {
+            Some(ProtoBody::Pong(pong)) => assert_eq!(pong.ts_tick, 42),
+            other => panic!("expected pong, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_binary_frame_is_fatal() {
+        let (base, _worker_id, token, _mock) = setup().await;
+        let (mut socket, _) = connect(&base, "/v1/stream", &token, None).await;
+        let _ = next_envelope(&mut socket).await;
+
+        socket
+            .send(WsMessage::Binary(vec![0xff, 0xff, 0xff].into()))
+            .await
+            .unwrap();
+        let error = next_envelope(&mut socket).await;
+        match error.body {
+            Some(ProtoBody::Error(error)) => {
+                assert_eq!(error.code, ErrorCode::InvalidFrame as i32);
+                assert!(error.fatal);
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+        assert!(matches!(
+            next_message(&mut socket).await,
+            WsMessage::Close(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversized_binary_frame_is_fatal() {
+        let (base, _worker_id, token, _mock) = setup().await;
+        let (mut socket, _) = connect(&base, "/v1/stream", &token, None).await;
+        let _ = next_envelope(&mut socket).await;
+
+        socket
+            .send(WsMessage::Binary(
+                vec![0u8; proto::MAX_FRAME_BYTES + 1].into(),
+            ))
+            .await
+            .unwrap();
+        let error = next_envelope(&mut socket).await;
+        match error.body {
+            Some(ProtoBody::Error(error)) => {
+                assert_eq!(error.code, ErrorCode::InvalidFrame as i32);
+                assert!(error.fatal);
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn unsupported_protocol_version_is_fatal() {
+        let (base, _worker_id, token, _mock) = setup().await;
+        let (mut socket, _) = connect(&base, "/v1/stream", &token, None).await;
+        let _ = next_envelope(&mut socket).await;
+
+        let mut envelope = proto::Envelope::new(1, ProtoBody::Ping(proto::Ping { ts_tick: 1 }));
+        envelope.proto = 2;
+        send_envelope(&mut socket, envelope).await;
+        let error = next_envelope(&mut socket).await;
+        match error.body {
+            Some(ProtoBody::Error(error)) => {
+                assert_eq!(error.code, ErrorCode::UnsupportedProtocol as i32);
+                assert!(error.fatal);
+            }
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+}
